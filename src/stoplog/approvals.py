@@ -6,6 +6,11 @@ with ``stoplog approvals approve <id>`` (an interactive terminal is required, so
 agent driving a non-interactive shell cannot approve its own request). The agent then
 re-sends the same SQL with ``approval_id``. An approval is single-use, bound to the
 agent and to the SQL text, and expires.
+
+Single use holds across threads and processes: consuming an approval first creates
+``<id>.used`` with ``O_CREAT | O_EXCL``, which exactly one caller can do. A caller that
+loses that race is refused. The marker is never removed, so a crash after the claim
+leaves the approval used (fail closed), never reusable.
 """
 
 from __future__ import annotations
@@ -63,6 +68,18 @@ class ApprovalStore:
             raise ApprovalError("malformed approval id")
         return self.dir / f"{approval_id}.json"
 
+    def _used_marker(self, approval_id: str) -> Path:
+        return self._path(approval_id).with_suffix(".used")
+
+    def _claim(self, approval_id: str) -> bool:
+        """Atomically claim an approval for its single use. True for exactly one caller."""
+        try:
+            fd = os.open(self._used_marker(approval_id), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            return False
+        os.close(fd)
+        return True
+
     def _write(self, req: ApprovalRequest) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
         p = self._path(req.id)
@@ -74,7 +91,10 @@ class ApprovalStore:
         p = self._path(approval_id)
         if not p.exists():
             raise ApprovalError(f"approval {approval_id} not found")
-        return ApprovalRequest(**json.loads(p.read_text()))
+        req = ApprovalRequest(**json.loads(p.read_text()))
+        if self._used_marker(approval_id).exists():
+            req.status = "used"
+        return req
 
     def create(self, *, sql: str, agent_id: str, session_id: str, reasons: list[dict], estimate: dict, tables: list[str]) -> ApprovalRequest:
         now = self._clock()
@@ -102,6 +122,8 @@ class ApprovalStore:
                 r = ApprovalRequest(**json.loads(p.read_text()))
             except (ValueError, TypeError):
                 continue
+            if p.with_suffix(".used").exists():
+                r.status = "used"
             if status is None or r.status == status:
                 out.append(r)
         return sorted(out, key=lambda r: r.created_at)
@@ -133,6 +155,8 @@ class ApprovalStore:
         if req.agent_id != agent_id:
             raise ApprovalError("approval belongs to a different agent")
         if mark_used:
+            if not self._claim(approval_id):
+                raise ApprovalError(f"approval {approval_id} is used")
             req.status = "used"
             self._write(req)
         return req

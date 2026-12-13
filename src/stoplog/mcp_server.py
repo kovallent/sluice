@@ -13,6 +13,8 @@ process is one session; over streamable HTTP the MCP session id is used.
 
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import json
 import os
 import uuid
@@ -98,10 +100,85 @@ def _version() -> str:
     return __version__
 
 
+TOKEN_ENV = "STOPLOG_HTTP_TOKEN"
+MIN_TOKEN_LENGTH = 32
+
+
+class HTTPAuthError(RuntimeError):
+    """The HTTP server would start without the authentication it needs."""
+
+
+def is_loopback(host: str) -> bool:
+    if host.strip().lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False  # any other hostname may resolve to a public interface
+
+
+def http_token(host: str, environ: dict | None = None) -> str | None:
+    """The bearer token the HTTP server must require, or None on loopback without one.
+
+    Raises HTTPAuthError when a non-loopback bind has no token, or the token is too short.
+    """
+    env = os.environ if environ is None else environ
+    token = (env.get(TOKEN_ENV) or "").strip() or None
+    if token is not None and len(token) < MIN_TOKEN_LENGTH:
+        raise HTTPAuthError(f"{TOKEN_ENV} must be at least {MIN_TOKEN_LENGTH} characters.")
+    if token is None and not is_loopback(host):
+        raise HTTPAuthError(
+            f"Refusing to serve streamable HTTP on {host} without authentication. "
+            f"Set {TOKEN_ENV} (at least {MIN_TOKEN_LENGTH} characters, for example from "
+            "`python -c 'import secrets; print(secrets.token_urlsafe(32))'`), or bind to 127.0.0.1."
+        )
+    return token
+
+
+class BearerAuth:
+    """ASGI middleware: every HTTP request must carry ``Authorization: Bearer <token>``."""
+
+    def __init__(self, app, token: str):
+        self.app = app
+        self._expected = f"Bearer {token}".encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        got = b""
+        for k, v in scope.get("headers", []):
+            if k.lower() == b"authorization":
+                got = v
+                break
+        if not hmac.compare_digest(got, self._expected):
+            body = b'{"error": "unauthorized"}'
+            await send({
+                "type": "http.response.start",
+                "status": 401,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"www-authenticate", b'Bearer realm="stoplog"'),
+                    (b"content-length", str(len(body)).encode()),
+                ],
+            })
+            await send({"type": "http.response.body", "body": body})
+            return
+        return await self.app(scope, receive, send)
+
+
+def build_http_app(server, *, host: str, environ: dict | None = None):
+    """The streamable HTTP ASGI app, wrapped in bearer auth where required."""
+    token = http_token(host, environ)
+    app = server.streamable_http_app(host=host)
+    return BearerAuth(app, token) if token else app
+
+
 def serve(policy_path: str | None, *, transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765, agent_id: str | None = None) -> None:
     from .config import build_adapter, load_connection
     from .policy import load_policy
 
+    if transport != "stdio":
+        http_token(host)  # refuse an unauthenticated public bind before touching the warehouse
     policy = load_policy(policy_path)
     adapter = build_adapter(load_connection(policy_path))
     adapter.preflight()  # refuses admin roles / write grants before serving anything
@@ -110,4 +187,6 @@ def serve(policy_path: str | None, *, transport: str = "stdio", host: str = "127
     if transport == "stdio":
         server.run("stdio")
     else:
-        server.run("streamable-http", host=host, port=port)
+        import uvicorn
+
+        uvicorn.run(build_http_app(server, host=host), host=host, port=port, log_level="info")

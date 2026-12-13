@@ -66,9 +66,13 @@ def cmd_check_or_run(args, execute: bool) -> int:
 
 
 def cmd_serve(args) -> int:
-    from .mcp_server import serve
+    from .mcp_server import HTTPAuthError, serve
 
-    serve(args.policy, transport=args.transport, host=args.host, port=args.port, agent_id=args.agent)
+    try:
+        serve(args.policy, transport=args.transport, host=args.host, port=args.port, agent_id=args.agent)
+    except HTTPAuthError as e:
+        print(f"stoplog: {e}", file=sys.stderr)
+        return 2
     return 0
 
 

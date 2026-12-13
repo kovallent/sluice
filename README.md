@@ -59,7 +59,7 @@ Claude Desktop (`claude_desktop_config.json`):
 }
 ```
 
-The server exposes five tools: `query_warehouse`, `explain_query`, `list_tables`, `describe_table` and `check_approval`. `stoplog serve --transport streamable-http` serves the same tools over HTTP on `127.0.0.1:8765`. v0.1 has no HTTP authentication, so keep it on localhost.
+The server exposes five tools: `query_warehouse`, `explain_query`, `list_tables`, `describe_table` and `check_approval`. `stoplog serve --transport streamable-http` serves the same tools over HTTP on `127.0.0.1:8765`. To bind anywhere other than a loopback address, set `STOPLOG_HTTP_TOKEN` to a secret of at least 32 characters; the server refuses to start without one, and clients must send `Authorization: Bearer <token>`. When the token is set it is required on localhost too.
 
 > **Give the agent no other way in.** Stoplog v0.1 governs only the queries that go through it. An agent that also holds warehouse credentials, a JDBC tool or a shell with `snowsql` can bypass it. Give Stoplog its own least-privilege identity and give the agent nothing else.
 
@@ -115,7 +115,7 @@ stoplog approvals list --policy policies.yaml
 stoplog approvals approve 3f9a1c2b7d10 --policy policies.yaml   # needs an interactive terminal
 ```
 
-The agent then re-sends the same SQL with `approval_id`. An approval is single-use, bound to the exact SQL and the agent, and expires (60 minutes by default). `approvals.webhook_url` posts each hold to a URL as a notification. The approve command refuses to run without an interactive terminal, so an agent driving a non-interactive shell cannot approve its own query; an agent with a real terminal on the same machine could, so run the approver somewhere the agent cannot reach.
+The agent then re-sends the same SQL with `approval_id`. An approval is single-use (even when several requests carry it at once, or several servers share the approval store), bound to the exact SQL and the agent, and expires (60 minutes by default). `approvals.webhook_url` posts each hold to a URL as a notification. The approve command refuses to run without an interactive terminal, so an agent driving a non-interactive shell cannot approve its own query; an agent with a real terminal on the same machine could, so run the approver somewhere the agent cannot reach.
 
 ## Safe identities
 
