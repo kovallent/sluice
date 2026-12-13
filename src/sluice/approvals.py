@@ -1,0 +1,151 @@
+"""Cost-aware approval holds.
+
+A held query is written to a file store as a pending request that carries the exact
+SQL hash, the cost estimate and the rules that fired. A human approves it out of band
+with ``sluice approvals approve <id>`` (an interactive terminal is required, so an
+agent driving a non-interactive shell cannot approve its own request). The agent then
+re-sends the same SQL with ``approval_id``. An approval is single-use, bound to the
+agent and to the SQL text, and expires.
+"""
+
+from __future__ import annotations
+
+import getpass
+import hashlib
+import json
+import os
+import secrets
+import time
+import urllib.request
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from .policy import ApprovalRules
+
+
+def sql_hash(sql: str) -> str:
+    return hashlib.sha256(sql.strip().encode()).hexdigest()
+
+
+@dataclass
+class ApprovalRequest:
+    id: str
+    sql: str
+    sql_sha256: str
+    agent_id: str
+    session_id: str
+    reasons: list[dict]
+    estimate: dict
+    created_at: float
+    expires_at: float
+    status: str = "pending"  # pending | approved | denied | used
+    decided_by: str | None = None
+    decided_at: float | None = None
+    note: str | None = None
+    tables: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+class ApprovalError(Exception):
+    pass
+
+
+class ApprovalStore:
+    def __init__(self, rules: ApprovalRules, *, clock=time.time):
+        self.rules = rules
+        self.dir = Path(rules.store_dir)
+        self._clock = clock
+
+    def _path(self, approval_id: str) -> Path:
+        if not approval_id.isalnum():
+            raise ApprovalError("malformed approval id")
+        return self.dir / f"{approval_id}.json"
+
+    def _write(self, req: ApprovalRequest) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        p = self._path(req.id)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(req.to_dict(), indent=2))
+        os.replace(tmp, p)
+
+    def get(self, approval_id: str) -> ApprovalRequest:
+        p = self._path(approval_id)
+        if not p.exists():
+            raise ApprovalError(f"approval {approval_id} not found")
+        return ApprovalRequest(**json.loads(p.read_text()))
+
+    def create(self, *, sql: str, agent_id: str, session_id: str, reasons: list[dict], estimate: dict, tables: list[str]) -> ApprovalRequest:
+        now = self._clock()
+        req = ApprovalRequest(
+            id=secrets.token_hex(6),
+            sql=sql,
+            sql_sha256=sql_hash(sql),
+            agent_id=agent_id,
+            session_id=session_id,
+            reasons=reasons,
+            estimate=estimate,
+            created_at=now,
+            expires_at=now + self.rules.ttl_minutes * 60,
+            tables=tables,
+        )
+        self._write(req)
+        return req
+
+    def list(self, status: str | None = None) -> list[ApprovalRequest]:
+        if not self.dir.exists():
+            return []
+        out = []
+        for p in sorted(self.dir.glob("*.json")):
+            try:
+                r = ApprovalRequest(**json.loads(p.read_text()))
+            except (ValueError, TypeError):
+                continue
+            if status is None or r.status == status:
+                out.append(r)
+        return sorted(out, key=lambda r: r.created_at)
+
+    def decide(self, approval_id: str, approve: bool, *, by: str | None = None, note: str | None = None) -> ApprovalRequest:
+        req = self.get(approval_id)
+        if req.status != "pending":
+            raise ApprovalError(f"approval {approval_id} is already {req.status}")
+        if self._clock() > req.expires_at:
+            raise ApprovalError(f"approval {approval_id} has expired")
+        req.status = "approved" if approve else "denied"
+        req.decided_by = by or getpass.getuser()
+        req.decided_at = self._clock()
+        req.note = note
+        self._write(req)
+        return req
+
+    def consume(self, approval_id: str, *, sql: str, agent_id: str, mark_used: bool = True) -> ApprovalRequest:
+        """Validate an approval and (by default) mark it used. Raises ApprovalError on any mismatch."""
+        req = self.get(approval_id)
+        if req.status == "pending":
+            raise ApprovalError(f"approval {approval_id} is still pending")
+        if req.status != "approved":
+            raise ApprovalError(f"approval {approval_id} is {req.status}")
+        if self._clock() > req.expires_at:
+            raise ApprovalError(f"approval {approval_id} has expired")
+        if req.sql_sha256 != sql_hash(sql):
+            raise ApprovalError("SQL differs from the approved SQL; re-submit for a new approval")
+        if req.agent_id != agent_id:
+            raise ApprovalError("approval belongs to a different agent")
+        if mark_used:
+            req.status = "used"
+            self._write(req)
+        return req
+
+    def notify(self, req: ApprovalRequest) -> str | None:
+        """POST the hold to the webhook. Returns an error string, or None on success."""
+        if not self.rules.webhook_url:
+            return None
+        body = json.dumps({"type": "sluice.approval_requested", "approval": req.to_dict()}).encode()
+        r = urllib.request.Request(self.rules.webhook_url, data=body, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(r, timeout=5) as resp:  # noqa: S310 (operator-configured URL)
+                resp.read(1)
+            return None
+        except Exception as e:  # notification failure never releases a hold
+            return f"{type(e).__name__}: {e}"

@@ -1,0 +1,46 @@
+# Architecture
+
+```
+MCP client ─▶ mcp_server.py ─┐
+CLI        ─▶ cli.py ────────┼─▶ engine.Guard.run()
+                             │     1. ast_guard.analyze()      parse, walk every node and scope
+                             │     2. policy.static_decision() block on any finding
+                             │     3. ast_guard.enforce_limit() outer LIMIT only
+                             │     4. approvals.consume()      validate approval_id, if any
+                             │     5. adapter.estimate()       EXPLAIN / dry run → CostEstimate
+                             │     6. policy.cost_decision()   cap · hold · route · allow
+                             │     7. budget.check/reserve()   session and agent spend
+                             │     8. audit "decision"         fsync before execution
+                             │     9. adapter.execute()        timeout, row cap, tags, byte backstop
+                             │    10. budget.settle(), audit "result"
+                             └─▶ adapters/{duckdb,snowflake,bigquery,databricks}.py
+```
+
+## Decisions and their order
+
+1. Any static finding (statement type, opaque statement, parse error, table/column/function rule, cartesian join, required filter, non-literal LIMIT) blocks.
+2. An `approval_id` that is not approved, expired, already used, or bound to other SQL or another agent blocks.
+3. A dry-run error, a missing estimate while any cost rule is on, or an estimate below `min_accuracy` blocks. A warehouse-reported statement type other than SELECT blocks a read-only query.
+4. Estimate above `max_usd` or `max_bytes` blocks, approval or not.
+5. Estimate above `approval_usd` or `approval_bytes`, or an allowlisted write, holds. If the budget would refuse the query anyway, it blocks instead, so nobody is asked to approve something that cannot run.
+6. Estimate above the routing threshold routes to the capped warehouse; on an adapter that cannot route, it blocks.
+7. Budgets reserve the estimate; over budget blocks.
+8. Otherwise allow (or rewrite, if the LIMIT changed).
+
+## Identity
+
+The agent id is set by the operator (`--agent` / `SLUICE_AGENT_ID`), never by the agent. A stdio server process is one session; over streamable HTTP the MCP session id is used. End-user identity (on-behalf-of) is not in v0.1.
+
+## State
+
+- Budgets: in memory, plus `budgets.state_file` (JSON) for per-agent spend across restarts. A corrupt state file stops startup rather than resetting budgets.
+- Approvals: one JSON file per request under `approvals.store_dir`.
+- Audit: append-only JSONL, one `decision` and one `result` record per executed query, one `query` record per blocked or held query, plus records for schema tools.
+
+## Known limits in v0.1
+
+- MCP-only: agents with other credentials can bypass Sluice.
+- Column rules match unqualified columns conservatively: a blocked column name blocks the query if any table in the same scope has that blocked column.
+- Required filters are satisfied by any WHERE predicate that references the column; the predicate's selectivity is not checked.
+- Cost estimates for Snowflake and Databricks are heuristics; tune the throughput settings from query history.
+- No HTTP authentication on the streamable-HTTP transport.
