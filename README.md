@@ -1,6 +1,13 @@
-# Stoplog
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/lockup-dark.svg">
+    <img src="docs/assets/lockup-light.svg" alt="Stoplog" height="44">
+  </picture>
+</h1>
 
-**A fail-closed MCP gateway that puts cost and safety guardrails between AI agents and your data warehouse.**
+**Know what a query costs before it runs.**
+
+A fail-closed MCP gateway that puts cost and safety guardrails between AI agents and your data warehouse.
 
 Stoplog sits between an agent (Claude Code, Claude Desktop, any MCP client) and Snowflake, BigQuery, Databricks or DuckDB. Before a query runs, it parses the SQL, checks it against one policy file, asks the warehouse what the query will cost, and then allows it, rewrites it, routes it to a capped warehouse, holds it for a human, or blocks it. Every decision goes to a JSON audit log.
 
