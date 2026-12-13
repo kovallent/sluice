@@ -1,0 +1,113 @@
+"""Governed MCP server. Every tool goes through the same Guard as the CLI.
+
+Tools:
+- ``query_warehouse(sql, approval_id?)``: inspect, estimate, decide, then execute.
+- ``explain_query(sql)``: the decision and cost estimate, without executing.
+- ``list_tables()`` / ``describe_table(table)``: schema discovery, filtered by policy.
+- ``check_approval(approval_id)``: status of a held query.
+
+The agent id is fixed by the operator (``--agent`` or ``SLUICE_AGENT_ID``), never taken
+from the agent, so an agent cannot dodge its own budget by renaming itself. Each stdio
+process is one session; over streamable HTTP the MCP session id is used.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from typing import Any
+
+import anyio
+from mcp.server.mcpserver import Context, MCPServer
+
+from .engine import Guard
+
+INSTRUCTIONS = """\
+This server runs SQL on a data warehouse under a deterministic, fail-closed policy.
+Results: status is allowed, rewritten (a LIMIT was added), routed (run on a capped
+warehouse), held (waiting for a human; tell the user the approval id and stop), or
+blocked (read the reasons and change the query; do not retry the same SQL).
+Use explain_query to see the cost estimate before running something large.
+Filter large tables, select only the columns you need, and aggregate in SQL."""
+
+
+def build_server(guard: Guard, *, agent_id: str | None = None, name: str = "sluice"):
+    agent = agent_id or os.environ.get("SLUICE_AGENT_ID") or "mcp-agent"
+    process_session = f"mcp-{uuid.uuid4().hex[:12]}"
+    server = MCPServer(name=name, instructions=INSTRUCTIONS, version=_version())
+
+    def session_of(ctx: Context | None) -> str:
+        try:
+            headers = ctx.headers if ctx is not None else None
+            if headers:
+                sid = headers.get("mcp-session-id")
+                if sid:
+                    return f"http-{sid}"
+        except Exception:
+            pass
+        return process_session
+
+    def dump(obj: Any) -> str:
+        return json.dumps(obj, default=str, indent=1)
+
+    @server.tool(description="Run one SQL query under Sluice policy. Read-only by default; large or risky queries are blocked or held for human approval. Pass approval_id only after a person approved a held query.")
+    async def query_warehouse(sql: str, approval_id: str | None = None, ctx: Context = None) -> str:  # type: ignore[assignment]
+        sid = session_of(ctx)
+        o = await anyio.to_thread.run_sync(lambda: guard.run(sql, agent_id=agent, session_id=sid, approval_id=approval_id, tool="query_warehouse"))
+        return dump(o.to_dict())
+
+    @server.tool(description="Show the policy decision and pre-flight cost estimate for a query without running it.")
+    async def explain_query(sql: str, ctx: Context = None) -> str:  # type: ignore[assignment]
+        sid = session_of(ctx)
+        o = await anyio.to_thread.run_sync(lambda: guard.run(sql, agent_id=agent, session_id=sid, execute=False, tool="explain_query"))
+        d = o.to_dict(include_rows=False)
+        if guard.policy.budgets.active:
+            d["budget"] = guard.budgets.snapshot(agent, sid)
+        return dump(d)
+
+    @server.tool(description="List the tables this agent may query.")
+    async def list_tables(ctx: Context = None) -> str:  # type: ignore[assignment]
+        sid = session_of(ctx)
+        return dump(await anyio.to_thread.run_sync(lambda: guard.list_tables(agent_id=agent, session_id=sid)))
+
+    @server.tool(description="List the columns of a table (blocked columns are hidden).")
+    async def describe_table(table: str, ctx: Context = None) -> str:  # type: ignore[assignment]
+        sid = session_of(ctx)
+        return dump(await anyio.to_thread.run_sync(lambda: guard.describe_table(table, agent_id=agent, session_id=sid)))
+
+    @server.tool(description="Check whether a held query has been approved or denied by a person.")
+    async def check_approval(approval_id: str, ctx: Context = None) -> str:  # type: ignore[assignment]
+        from .approvals import ApprovalError
+
+        try:
+            r = guard.approvals.get(approval_id)
+        except ApprovalError as e:
+            return dump({"error": str(e)})
+        if r.agent_id != agent:
+            return dump({"error": "approval belongs to a different agent"})
+        guard.audit.write("check_approval", tool="check_approval", agent_id=agent, session_id=session_of(ctx), approval_id=approval_id, status=r.status)
+        return dump({"approval_id": r.id, "status": r.status, "estimate": r.estimate, "expires_at": r.expires_at})
+
+    return server
+
+
+def _version() -> str:
+    from . import __version__
+
+    return __version__
+
+
+def serve(policy_path: str | None, *, transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765, agent_id: str | None = None) -> None:
+    from .config import build_adapter, load_connection
+    from .policy import load_policy
+
+    policy = load_policy(policy_path)
+    adapter = build_adapter(load_connection(policy_path))
+    adapter.preflight()  # refuses admin roles / write grants before serving anything
+    guard = Guard(policy, adapter)
+    server = build_server(guard, agent_id=agent_id)
+    if transport == "stdio":
+        server.run("stdio")
+    else:
+        server.run("streamable-http", host=host, port=port)
