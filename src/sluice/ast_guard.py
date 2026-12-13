@@ -1,0 +1,573 @@
+"""Deterministic SQL inspection and safe rewrites, built on sqlglot.
+
+Everything here is pure and deterministic: the same SQL, dialect and rules always
+produce the same findings. No network, no LLM, no warehouse access.
+
+Security invariants (see CLAUDE.md):
+- Fail closed: a parse error, an unknown statement or anything ambiguous is a finding
+  that blocks execution.
+- The whole tree is inspected, including CTEs, subqueries, set operations and joins,
+  not just the outer statement.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Iterable
+
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+from sqlglot.optimizer.scope import Scope, traverse_scope
+
+# sqlglot logs a warning and falls back to exp.Command for syntax it does not
+# understand. We block Command, so silence the noise rather than the behaviour.
+logging.getLogger("sqlglot").setLevel(logging.ERROR)
+
+#: Statement kinds Sluice understands. Anything else is reported as "unknown".
+READ_KINDS = {"select"}
+WRITE_KINDS = {
+    "insert",
+    "update",
+    "delete",
+    "merge",
+    "create",
+    "drop",
+    "alter",
+    "truncate",
+    "grant",
+    "revoke",
+    "copy",
+    "select_into",
+}
+
+# Root expression types that are read queries.
+_QUERY_ROOTS: tuple[type[exp.Expression], ...] = (exp.Select, exp.SetOperation, exp.Subquery)
+
+# Node type -> statement kind, for anything that writes, changes state or runs
+# something we cannot inspect. Checked at EVERY depth of the tree.
+_STATEMENT_NODES: list[tuple[type[exp.Expression], str]] = [
+    (exp.Insert, "insert"),
+    (exp.Update, "update"),
+    (exp.Delete, "delete"),
+    (exp.Merge, "merge"),
+    (exp.Create, "create"),
+    (exp.Drop, "drop"),
+    (exp.Alter, "alter"),
+    (exp.TruncateTable, "truncate"),
+    (exp.Grant, "grant"),
+    (exp.Revoke, "revoke"),
+    (exp.Copy, "copy"),
+    (exp.Into, "select_into"),
+]
+_OPAQUE_NODES: list[tuple[type[exp.Expression], str]] = [
+    (exp.Command, "command"),
+    (exp.Attach, "attach"),
+    (exp.Detach, "detach"),
+    (exp.Pragma, "pragma"),
+    (exp.Set, "set"),
+    (exp.Use, "use"),
+    (exp.Transaction, "transaction"),
+    (exp.Commit, "commit"),
+    (exp.Rollback, "rollback"),
+    (exp.Execute, "execute"),
+    (exp.Export, "export"),
+    (exp.LoadData, "load_data"),
+    (exp.Put, "put"),
+    (exp.Get, "get"),
+    (exp.Install, "install"),
+    (exp.Kill, "kill"),
+    (exp.Cache, "cache"),
+    (exp.Refresh, "refresh"),
+    (exp.Comment, "comment"),
+    (exp.Undrop, "undrop"),
+    (exp.Analyze, "analyze"),
+    (exp.Optimize, "optimize"),
+    (exp.Show, "show"),
+    (exp.Describe, "describe"),
+    (exp.Lock, "row_lock"),  # SELECT ... FOR UPDATE takes locks
+]
+for _name, _kind in (("ExecuteSql", "execute"), ("ExecuteImmediate", "execute"), ("LockingStatement", "lock")):
+    if hasattr(exp, _name):
+        _OPAQUE_NODES.append((getattr(exp, _name), _kind))
+
+
+@dataclass(frozen=True)
+class TableRef:
+    """A table read by the query, as written (catalog/db may be empty)."""
+
+    name: str
+    db: str = ""
+    catalog: str = ""
+    is_function: bool = False  # table-valued function such as read_csv(...)
+    is_path: bool = False  # quoted file path used as a table: FROM 'x.csv'
+
+    @property
+    def qualified(self) -> str:
+        return ".".join(p for p in (self.catalog, self.db, self.name) if p)
+
+
+@dataclass
+class Finding:
+    """One rule result. severity "block" stops execution; "info" is recorded only."""
+
+    rule: str
+    message: str
+    severity: str = "block"
+
+    def to_dict(self) -> dict:
+        return {"rule": self.rule, "message": self.message, "severity": self.severity}
+
+
+@dataclass
+class Analysis:
+    sql: str
+    dialect: str
+    parsed: exp.Expression | None = None
+    statement_count: int = 0
+    kinds: set[str] = field(default_factory=set)
+    tables: list[TableRef] = field(default_factory=list)
+    functions: set[str] = field(default_factory=set)
+    has_star: bool = False
+    findings: list[Finding] = field(default_factory=list)
+
+    @property
+    def is_read_only(self) -> bool:
+        return bool(self.kinds) and self.kinds <= READ_KINDS
+
+    @property
+    def blocked(self) -> bool:
+        return any(f.severity == "block" for f in self.findings)
+
+    def block(self, rule: str, message: str) -> None:
+        self.findings.append(Finding(rule, message, "block"))
+
+    def info(self, rule: str, message: str) -> None:
+        self.findings.append(Finding(rule, message, "info"))
+
+
+@dataclass
+class GuardRules:
+    """The subset of policy the AST guard needs. Built from `policy.Policy`."""
+
+    allowed_kinds: set[str] = field(default_factory=lambda: {"select"})
+    allow_multiple_statements: bool = False
+    table_allow: list[str] = field(default_factory=list)  # empty = all tables allowed
+    table_block: list[str] = field(default_factory=list)
+    column_block: list[str] = field(default_factory=list)  # "table.column" globs
+    function_block: list[str] = field(default_factory=list)
+    allow_table_functions: list[str] = field(default_factory=list)
+    block_cartesian_joins: bool = True
+    allow_recursive_ctes: bool = False
+    required_filters: dict[str, list[str]] = field(default_factory=dict)  # table glob -> columns
+    default_catalog: str = ""
+    default_db: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Name matching
+# ---------------------------------------------------------------------------
+
+
+def _norm(s: str) -> str:
+    return (s or "").strip().lower()
+
+
+def table_matches(ref: TableRef, pattern: str, rules: GuardRules, *, unknown_matches: bool) -> bool:
+    """Match a table reference against a glob such as `users_pii`, `analytics.*` or
+    `prod.analytics.events`.
+
+    Pattern parts align from the right. Parts missing from the reference are filled
+    from the connection defaults. If a part is still unknown, `unknown_matches`
+    decides: True for block lists (conservative) and False for allow lists.
+    """
+    pparts = [_norm(p) for p in pattern.split(".")]
+    rparts = [_norm(ref.catalog or rules.default_catalog), _norm(ref.db or rules.default_db), _norm(ref.name)]
+    rparts = rparts[-len(pparts):] if len(pparts) <= 3 else rparts
+    if len(pparts) > 3:
+        return False
+    for pp, rp in zip(pparts, rparts):
+        if not rp:
+            if pp == "*":
+                continue
+            return unknown_matches
+        if not fnmatch.fnmatchcase(rp, pp):
+            return False
+    return True
+
+
+def _any_match(ref: TableRef, patterns: Iterable[str], rules: GuardRules, *, unknown_matches: bool) -> bool:
+    return any(table_matches(ref, p, rules, unknown_matches=unknown_matches) for p in patterns)
+
+
+# ---------------------------------------------------------------------------
+# Analysis
+# ---------------------------------------------------------------------------
+
+
+def _table_ref(t: exp.Table) -> TableRef:
+    this = t.this
+    if isinstance(this, exp.Func) or (this is not None and not isinstance(this, exp.Identifier)):
+        fname = this.sql_name() if isinstance(this, exp.Func) else type(this).__name__
+        if isinstance(this, exp.Anonymous):
+            fname = str(this.this)
+        return TableRef(name=_norm(fname), is_function=True)
+    name = t.name
+    is_path = isinstance(this, exp.Identifier) and this.quoted and any(c in name for c in "/\\") or (
+        isinstance(this, exp.Identifier)
+        and this.quoted
+        and name.lower().endswith((".csv", ".parquet", ".json", ".jsonl", ".ndjson", ".tsv", ".txt", ".db", ".duckdb"))
+    )
+    return TableRef(name=name, db=t.db, catalog=t.catalog, is_path=bool(is_path))
+
+
+def _function_name(f: exp.Func) -> str:
+    if isinstance(f, exp.Anonymous):
+        return _norm(str(f.this))
+    return _norm(f.sql_name())
+
+
+def _statement_kind(root: exp.Expression) -> str:
+    if isinstance(root, _QUERY_ROOTS):
+        return "select"
+    for typ, kind in _STATEMENT_NODES + _OPAQUE_NODES:
+        if isinstance(root, typ):
+            return kind
+    return "unknown"
+
+
+def _scopes(root: exp.Expression) -> list[Scope] | None:
+    try:
+        return list(traverse_scope(root))
+    except Exception:  # sqlglot raises several error types for odd trees
+        return None
+
+
+def _is_single_row_subquery(node: exp.Expression) -> bool:
+    """A CROSS JOIN against an un-grouped aggregate subquery returns one row: not cartesian."""
+    if not isinstance(node, exp.Subquery):
+        return False
+    inner = node.this
+    if not isinstance(inner, exp.Select) or inner.args.get("group") or inner.args.get("joins"):
+        return False
+    return bool(inner.expressions) and all(e.find(exp.AggFunc) is not None for e in inner.expressions)
+
+
+def _join_alias(join: exp.Join) -> str:
+    return _norm(join.this.alias_or_name)
+
+
+def _links_join(where: exp.Expression | None, alias: str) -> bool:
+    """Does WHERE contain `alias.col = other.col` for an explicitly qualified other side?"""
+    if where is None:
+        return False
+    for eq in where.find_all(exp.EQ):
+        left, right = eq.this, eq.expression
+        if not (isinstance(left, exp.Column) and isinstance(right, exp.Column)):
+            continue
+        lt, rt = _norm(left.table), _norm(right.table)
+        if lt and rt and lt != rt and alias in (lt, rt):
+            return True
+    return False
+
+
+def _check_cartesian(select: exp.Select, analysis: Analysis) -> None:
+    for join in select.args.get("joins") or []:
+        if join.args.get("on") or join.args.get("using"):
+            continue
+        kind = _norm(join.args.get("kind") or "")
+        if kind in ("semi", "anti"):
+            continue
+        target = join.this
+        if isinstance(target, (exp.Unnest, exp.Lateral)) or isinstance(getattr(target, "this", None), exp.Func):
+            continue  # UNNEST / LATERAL FLATTEN / table functions correlate with the left side
+        if _is_single_row_subquery(target):
+            continue
+        alias = _join_alias(join)
+        if kind != "cross" and _links_join(select.args.get("where"), alias):
+            continue  # implicit join: FROM a, b WHERE a.id = b.id
+        analysis.block(
+            "cartesian_join",
+            f"Join to '{target.sql()}' has no join condition (cartesian product). "
+            "Add an ON clause, or qualify both sides of the WHERE equality (a.id = b.id).",
+        )
+
+
+def _where_refs(select: exp.Select, alias: str, column: str) -> bool:
+    where = select.args.get("where")
+    if where is None:
+        return False
+    for col in where.find_all(exp.Column):
+        if _norm(col.name) == _norm(column) and _norm(col.table) in ("", alias):
+            return True
+    return False
+
+
+def analyze(sql: str, dialect: str, rules: GuardRules | None = None) -> Analysis:
+    """Parse and inspect `sql`. Never raises for bad SQL: problems become findings."""
+    rules = rules or GuardRules()
+    a = Analysis(sql=sql, dialect=dialect)
+
+    if not sql or not sql.strip():
+        a.block("parse_error", "Empty SQL.")
+        return a
+    try:
+        statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
+    except SqlglotError as e:
+        msg = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).splitlines()[0][:300]
+        a.block("parse_error", f"SQL could not be parsed as {dialect}; blocked (fail-closed): {msg}")
+        return a
+    except Exception as e:  # defensive: any parser crash is a block, never a pass
+        a.block("parse_error", f"Parser failure; blocked (fail-closed): {type(e).__name__}")
+        return a
+
+    a.statement_count = len(statements)
+    if not statements:
+        a.block("parse_error", "No SQL statement found.")
+        return a
+    if len(statements) > 1 and not rules.allow_multiple_statements:
+        a.block("multiple_statements", f"{len(statements)} statements in one call; send one statement at a time.")
+
+    for root in statements:
+        _analyze_statement(root, a, rules)
+
+    a.parsed = statements[0] if len(statements) == 1 else None
+    return a
+
+
+def _analyze_statement(root: exp.Expression, a: Analysis, rules: GuardRules) -> None:
+    root_kind = _statement_kind(root)
+    a.kinds.add(root_kind)
+
+    # 1. Every node, at every depth: writes, DDL and opaque commands.
+    for node in root.walk():
+        for typ, kind in _STATEMENT_NODES:
+            if isinstance(node, typ):
+                a.kinds.add(kind)
+        for typ, kind in _OPAQUE_NODES:
+            if isinstance(node, typ):
+                a.kinds.add(kind)
+
+    for kind in sorted(a.kinds):
+        if kind == "unknown":
+            a.block("unknown_statement", f"Unrecognised statement type '{type(root).__name__}'; blocked (fail-closed).")
+        elif kind in WRITE_KINDS or kind in READ_KINDS:
+            if kind not in rules.allowed_kinds:
+                where = "" if kind == root_kind else " (nested inside the query)"
+                a.block("statement_type", f"'{kind.upper()}' statements are not allowed by policy{where}.")
+        else:
+            a.block("opaque_statement", f"'{kind.upper()}' cannot be inspected or changes session state; blocked.")
+
+    # 2. Tables (via scopes so CTE names are not mistaken for tables).
+    scopes = _scopes(root)
+    table_nodes: list[tuple[exp.Table, Scope | None]] = []
+    if scopes is None:
+        # Fallback is the conservative direction: every Table node counts as a real table.
+        a.info("scope_fallback", "Could not resolve query scopes; treating every table reference as a real table.")
+        table_nodes = [(t, None) for t in root.find_all(exp.Table)]
+    else:
+        seen: set[int] = set()
+        for scope in scopes:
+            for _alias, src in scope.sources.items():
+                if isinstance(src, exp.Table) and id(src) not in seen:
+                    seen.add(id(src))
+                    table_nodes.append((src, scope))
+        # Tables outside any SELECT scope (e.g. the target of an INSERT or DROP).
+        for t in root.find_all(exp.Table):
+            if id(t) not in seen and not _is_cte_reference(t, root):
+                seen.add(id(t))
+                table_nodes.append((t, None))
+
+    for t, _scope in table_nodes:
+        ref = _table_ref(t)
+        a.tables.append(ref)
+        if ref.is_path:
+            a.block("file_access", f"Reading files directly ('{ref.name}') is not allowed.")
+            continue
+        if ref.is_function:
+            if not any(fnmatch.fnmatchcase(ref.name, _norm(p)) for p in rules.allow_table_functions):
+                a.block("table_function", f"Table function '{ref.name}(...)' is not allowed by policy.")
+            continue
+        if _any_match(ref, rules.table_block, rules, unknown_matches=True):
+            a.block("table_blocked", f"Table '{ref.qualified}' is blocked by policy.")
+        elif rules.table_allow and not _any_match(ref, rules.table_allow, rules, unknown_matches=False):
+            a.block("table_not_allowed", f"Table '{ref.qualified}' is not in the policy allowlist.")
+
+    # 2b. FROM/JOIN sources that are not plain tables: fail closed on anything unknown.
+    for holder in list(root.find_all(exp.From)) + list(root.find_all(exp.Join)):
+        src = holder.this
+        if isinstance(src, (exp.Table, exp.Subquery, exp.Unnest, exp.Lateral, exp.Values)):
+            continue
+        if isinstance(src, exp.TableFromRows):
+            fn = src.this
+            name = _function_name(fn) if isinstance(fn, exp.Func) else type(fn).__name__.lower()
+            if not any(fnmatch.fnmatchcase(name, _norm(p)) for p in rules.allow_table_functions):
+                a.block("table_function", f"Table function 'TABLE({name}(...))' is not allowed by policy.")
+            continue
+        a.block("unknown_source", f"Unrecognised FROM source '{type(src).__name__}'; blocked (fail-closed).")
+
+    # 2c. Recursive CTEs can run until the timeout.
+    if not rules.allow_recursive_ctes:
+        for w in root.find_all(exp.With):
+            if w.args.get("recursive"):
+                a.block("recursive_cte", "Recursive CTEs are not allowed by policy (they can run unbounded).")
+                break
+
+    # 3. Functions anywhere in the tree.
+    for f in root.find_all(exp.Func):
+        if isinstance(f, exp.Table):
+            continue
+        name = _function_name(f)
+        a.functions.add(name)
+        if any(fnmatch.fnmatchcase(name, _norm(p)) for p in rules.function_block):
+            a.block("function_blocked", f"Function '{name}' is blocked by policy.")
+
+    # 4. Per-scope checks: columns, stars, cartesian joins, required filters.
+    if scopes is not None:
+        for scope in scopes:
+            _check_scope(scope, a, rules)
+    else:
+        if rules.column_block or rules.required_filters:
+            a.block("scope_unresolved", "Column and filter rules could not be verified for this query; blocked.")
+        for sel in root.find_all(exp.Select):
+            if rules.block_cartesian_joins:
+                _check_cartesian(sel, a)
+
+
+def _is_cte_reference(t: exp.Table, root: exp.Expression) -> bool:
+    if t.db or t.catalog:
+        return False
+    names = {_norm(c.alias) for c in root.find_all(exp.CTE)}
+    return _norm(t.name) in names
+
+
+def _blocked_columns_for(ref: TableRef, rules: GuardRules) -> list[str]:
+    out = []
+    for pat in rules.column_block:
+        if "." not in pat:
+            continue
+        tpat, cpat = pat.rsplit(".", 1)
+        if table_matches(ref, tpat, rules, unknown_matches=True):
+            out.append(cpat)
+    return out
+
+
+def _check_scope(scope: Scope, a: Analysis, rules: GuardRules) -> None:
+    expr = scope.expression
+    if not isinstance(expr, exp.Select):
+        return
+    table_sources = {
+        _norm(alias): (src, _table_ref(src))
+        for alias, src in scope.sources.items()
+        if isinstance(src, exp.Table) and not _table_ref(src).is_function
+    }
+
+    # Columns
+    if rules.column_block and table_sources:
+        blocked = {alias: _blocked_columns_for(ref, rules) for alias, (_s, ref) in table_sources.items()}
+        for col in scope.columns:
+            q = _norm(col.table)
+            candidates = [q] if q in blocked else ([] if q else list(blocked))
+            if q and q not in table_sources:
+                continue  # qualified by a CTE/derived table: inspected in its own scope
+            for alias in candidates:
+                if any(fnmatch.fnmatchcase(_norm(col.name), _norm(c)) for c in blocked[alias]):
+                    a.block(
+                        "column_blocked",
+                        f"Column '{col.name}' of '{table_sources[alias][1].qualified}' is blocked by policy.",
+                    )
+        # SELECT * / t.* would expose blocked columns.
+        for proj in expr.expressions:
+            star_alias = None
+            if isinstance(proj, exp.Star):
+                star_alias = ""
+            elif isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
+                star_alias = _norm(proj.table)
+            if star_alias is None:
+                continue
+            for alias, cols in blocked.items():
+                if cols and (star_alias == "" or star_alias == alias):
+                    a.block(
+                        "column_blocked",
+                        f"SELECT * on '{table_sources[alias][1].qualified}' would expose blocked columns "
+                        f"({', '.join(cols)}); list the columns you need.",
+                    )
+
+    if any(isinstance(p, exp.Star) or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star)) for p in expr.expressions):
+        a.has_star = True
+
+    if rules.block_cartesian_joins:
+        _check_cartesian(expr, a)
+
+    # Required filters (e.g. partition column on a large fact table)
+    for alias, (_src, ref) in table_sources.items():
+        for tpat, cols in rules.required_filters.items():
+            if table_matches(ref, tpat, rules, unknown_matches=True):
+                if not any(_where_refs(expr, alias, c) for c in cols):
+                    a.block(
+                        "required_filter",
+                        f"Queries on '{ref.qualified}' must filter on {' or '.join(cols)} in WHERE.",
+                    )
+
+
+# ---------------------------------------------------------------------------
+# Rewrites
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Rewrite:
+    sql: str
+    changed: bool
+    notes: list[str] = field(default_factory=list)
+    error: str | None = None
+
+
+def enforce_limit(analysis: Analysis, max_rows: int) -> Rewrite:
+    """Inject or clamp the OUTERMOST LIMIT of a read query.
+
+    Only the outer query is touched, so CTEs, subqueries and aggregations keep their
+    meaning; the result is the same rows, truncated. The original SQL is returned
+    verbatim when no change is needed, so sqlglot never regenerates SQL unnecessarily.
+    """
+    root = analysis.parsed
+    if root is None or not isinstance(root, _QUERY_ROOTS):
+        return Rewrite(analysis.sql, False, error="LIMIT can only be enforced on a single read query.")
+    if max_rows <= 0:
+        return Rewrite(analysis.sql, False)
+
+    target = root
+    while isinstance(target, exp.Subquery) and not target.args.get("limit"):
+        target = target.this  # (SELECT ...) -> SELECT ...
+
+    existing = target.args.get("limit")
+    if existing is None:
+        new = target.copy() if target is root else root.copy()
+        if target is root:
+            new = new.limit(max_rows)
+        else:
+            new = exp.select("*").from_(root.copy().subquery("sluice_limited")).limit(max_rows)
+        return Rewrite(new.sql(dialect=analysis.dialect), True, [f"Added LIMIT {max_rows}."])
+
+    if isinstance(existing, exp.Fetch):
+        count = existing.args.get("count")
+    else:
+        count = existing.expression
+    if not (isinstance(count, exp.Literal) and not count.is_string and count.this.isdigit()):
+        return Rewrite(analysis.sql, False, error="LIMIT is not an integer literal; cannot verify the row cap.")
+    n = int(count.this)
+    if n <= max_rows:
+        return Rewrite(analysis.sql, False)
+    new = root.copy()
+    t = new
+    while isinstance(t, exp.Subquery) and not t.args.get("limit"):
+        t = t.this
+    lim = t.args["limit"]
+    if isinstance(lim, exp.Fetch):
+        lim.set("count", exp.Literal.number(max_rows))
+    else:
+        lim.set("expression", exp.Literal.number(max_rows))
+    return Rewrite(new.sql(dialect=analysis.dialect), True, [f"Lowered LIMIT {n} to {max_rows}."])
