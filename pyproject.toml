@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "stoplog"
-version = "0.1.0"
+version = "0.1.0a1"
 description = "A fail-closed MCP gateway that puts deterministic cost and safety guardrails between AI agents and data warehouses."
 readme = "README.md"
 license = "Apache-2.0"
@@ -14,8 +14,13 @@ authors = [{ name = "Stoplog contributors" }]
 keywords = ["mcp", "sql", "guardrails", "snowflake", "bigquery", "databricks", "finops", "ai-agents"]
 classifiers = [
   "Development Status :: 3 - Alpha",
-  "License :: OSI Approved :: Apache Software License",
+  "Intended Audience :: Developers",
+  "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "Topic :: Database",
   "Topic :: Security",
 ]
@@ -26,6 +31,12 @@ dependencies = [
   "PyYAML>=6",
   "duckdb>=1.1",
 ]
+
+[project.urls]
+Homepage = "https://github.com/kovallent/stoplog"
+Source = "https://github.com/kovallent/stoplog"
+Issues = "https://github.com/kovallent/stoplog/issues"
+Changelog = "https://github.com/kovallent/stoplog/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 snowflake = ["snowflake-connector-python>=3.10"]
@@ -39,6 +50,9 @@ stoplog = "stoplog.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/stoplog"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/stoplog", "tests", "scripts", "docs", "README.md", "CHANGELOG.md", "LICENSE", "policies.example.yaml", "pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
