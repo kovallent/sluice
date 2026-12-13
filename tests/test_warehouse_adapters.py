@@ -1,0 +1,348 @@
+"""Snowflake, BigQuery and Databricks adapters against MOCKED clients.
+
+No real warehouse credentials are used here. These tests pin down the SQL each adapter
+sends, how it reads dry-run output, and that unsafe identities are refused. They do
+not prove behaviour against a live warehouse; see docs/TESTING.md.
+"""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from sluice.adapters.base import PreflightError
+from sluice.adapters.bigquery import BigQueryAdapter
+from sluice.adapters.databricks import DatabricksAdapter, parse_explain_cost
+from sluice.adapters.snowflake import SnowflakeAdapter
+from sluice.config import BigQueryConnection, DatabricksConnection, SnowflakeConnection, load_connection
+from sluice.engine import Guard
+
+
+class FakeCursor:
+    def __init__(self, conn):
+        self.conn = conn
+        self.description = None
+        self._rows: list = []
+        self.sfqid = "01abc"
+        self.query_id = "dbq-1"
+
+    def execute(self, sql, params=None):
+        self.conn.log.append((sql, params))
+        for pattern, (cols, rows) in self.conn.responses.items():
+            if sql.startswith(pattern):
+                if isinstance(rows, Exception):
+                    raise rows
+                self.description = [(c,) for c in cols]
+                self._rows = list(rows)
+                return self
+        self.description, self._rows = [], []
+        return self
+
+    def fetchall(self):
+        return self._rows
+
+    def fetchmany(self, n):
+        return self._rows[:n]
+
+    def close(self):
+        pass
+
+
+class FakeConn:
+    def __init__(self, responses, name=None):
+        self.responses = responses
+        self.log: list = []
+        self.name = name
+
+    def cursor(self):
+        return FakeCursor(self)
+
+    def close(self):
+        pass
+
+
+# ---------------------------------------------------------------- Snowflake
+
+
+def sf_conf(**kw):
+    base = dict(type="snowflake", account="acme", user="agent", role="AGENT_RO", warehouse="AGENT_WH", warehouse_size="X-SMALL", credit_usd=3.0)
+    base.update(kw)
+    return SnowflakeConnection.model_validate(base)
+
+
+def sf_adapter(responses, **kw):
+    conns: dict = {}
+
+    def connect(wh):
+        conns[wh] = FakeConn(responses, wh)
+        return conns[wh]
+
+    return SnowflakeAdapter(sf_conf(**kw), connect), conns
+
+
+SF_OK = {
+    "SELECT CURRENT_ROLE()": (["R", "W"], [("AGENT_RO", "AGENT_WH")]),
+    'SHOW GRANTS TO ROLE "AGENT_RO"': (["created_on", "privilege", "granted_on", "name"], [("x", "USAGE", "WAREHOUSE", "AGENT_WH"), ("x", "SELECT", "TABLE", "DB.S.ORDERS"), ("x", "USAGE", "ROLE", "READER")]),
+    'SHOW GRANTS TO ROLE "READER"': (["created_on", "privilege", "granted_on", "name"], [("x", "SELECT", "VIEW", "DB.S.V")]),
+}
+
+
+def test_snowflake_role_is_required():
+    with pytest.raises(Exception):
+        SnowflakeConnection.model_validate(dict(type="snowflake", account="a", user="u", warehouse="w"))
+
+
+def test_snowflake_preflight_accepts_read_only_role():
+    ad, _ = sf_adapter(SF_OK)
+    assert ad.preflight() == []
+
+
+@pytest.mark.parametrize("role", ["ACCOUNTADMIN", "SYSADMIN", "SECURITYADMIN"])
+def test_snowflake_preflight_refuses_admin_roles(role):
+    ad, _ = sf_adapter({"SELECT CURRENT_ROLE()": (["R", "W"], [(role, "W")])}, role=role)
+    with pytest.raises(PreflightError, match="admin"):
+        ad.preflight()
+
+
+def test_snowflake_preflight_refuses_inherited_write_grants():
+    resp = dict(SF_OK)
+    resp['SHOW GRANTS TO ROLE "READER"'] = (["created_on", "privilege", "granted_on", "name"], [("x", "DELETE", "TABLE", "DB.S.ORDERS")])
+    ad, _ = sf_adapter(resp)
+    with pytest.raises(PreflightError, match="DELETE"):
+        ad.preflight()
+
+
+def test_snowflake_preflight_refuses_inherited_admin_role():
+    resp = dict(SF_OK)
+    resp['SHOW GRANTS TO ROLE "READER"'] = (["created_on", "privilege", "granted_on", "name"], [("x", "USAGE", "ROLE", "SYSADMIN")])
+    resp['SHOW GRANTS TO ROLE "SYSADMIN"'] = (["created_on", "privilege", "granted_on", "name"], [])
+    ad, _ = sf_adapter(resp)
+    with pytest.raises(PreflightError, match="SYSADMIN"):
+        ad.preflight()
+
+
+def test_snowflake_preflight_fails_closed_on_error():
+    ad, _ = sf_adapter({"SELECT CURRENT_ROLE()": ([], RuntimeError("network"))})
+    with pytest.raises(PreflightError, match="fail-closed"):
+        ad.preflight()
+
+
+def test_snowflake_estimate_from_explain_json():
+    plan = {"GlobalStats": {"partitionsTotal": 1000, "partitionsAssigned": 40, "bytesAssigned": 200 * 1024**3}, "Operations": []}
+    ad, conns = sf_adapter({"EXPLAIN USING JSON": (["plan"], [(json.dumps(plan),)])})
+    e = ad.estimate("SELECT id FROM orders")
+    assert e.ok and e.source == "snowflake.explain" and e.accuracy == "heuristic"
+    assert e.bytes == 200 * 1024**3
+    assert e.details["partitions_assigned"] == 40 and e.details["bytes_accuracy"] == "upper_bound"
+    # 200 GiB at 200 MiB/s per credit-hour on X-SMALL (1 credit/h): 1024 s ≈ 0.284 credits ≈ $0.85
+    assert e.usd == pytest.approx(0.8533, rel=0.01)
+    assert conns[None].log[0][0] == "EXPLAIN USING JSON SELECT id FROM orders"
+
+
+def test_snowflake_estimate_errors_are_failed_estimates():
+    ad, _ = sf_adapter({"EXPLAIN USING JSON": ([], RuntimeError("SQL compilation error: Object 'X' does not exist"))})
+    e = ad.estimate("SELECT * FROM x")
+    assert not e.ok and "does not exist" in e.error
+
+
+def test_snowflake_execute_sets_timeout_tag_and_routes():
+    ad, conns = sf_adapter({"SELECT id": (["ID"], [(1,), (2,), (3,)])})
+    r = ad.execute("SELECT id FROM t LIMIT 2", timeout_seconds=45, max_rows=2, tags={"agent_id": "a1"})
+    log = conns[None].log
+    assert log[0] == ("ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = %s", (45,))
+    assert log[1][0] == "ALTER SESSION SET QUERY_TAG = %s" and json.loads(log[1][1][0])["agent_id"] == "a1"
+    assert r.rows == [[1], [2]] and r.truncated and r.query_id == "01abc"
+    ad.execute("SELECT id FROM t", timeout_seconds=120, max_rows=10, warehouse="AGENT_CAPPED_XS")
+    assert "AGENT_CAPPED_XS" in conns  # separate connection bound to the capped warehouse
+
+
+def test_snowflake_guard_routes_heavy_query(policy_factory):
+    plan = {"GlobalStats": {"partitionsTotal": 10, "partitionsAssigned": 10, "bytesAssigned": 500 * 1024**3}}
+    ad, conns = sf_adapter({"EXPLAIN USING JSON": (["plan"], [(json.dumps(plan),)]), "SELECT": (["N"], [(1,)])})
+    p = policy_factory(routing={"heavy_query_usd": 1.0, "warehouse": "AGENT_CAPPED_XS"}, cost={"approval_usd": 5, "max_usd": 10})
+    o = Guard(p, ad).run("SELECT count(*) AS n FROM orders", agent_id="a", session_id="s")
+    assert o.status == "routed" and "AGENT_CAPPED_XS" in conns
+
+
+# ----------------------------------------------------------------- BigQuery
+
+
+class FakeBQJob:
+    def __init__(self, bytes_processed=0, statement_type="SELECT", rows=None, billed=None):
+        self.total_bytes_processed = bytes_processed
+        self.statement_type = statement_type
+        self.total_bytes_billed = billed
+        self.job_id = "job_1"
+        self._rows = rows or []
+
+    def result(self, max_results=None, timeout=None):
+        return _Iter(self._rows[:max_results])
+
+
+class _Iter(list):
+    schema = [SimpleNamespace(name="n")]
+
+
+class FakeBQClient:
+    def __init__(self, dry=None, real=None, raise_on_dry=None):
+        self.calls: list = []
+        self.dry, self.real, self.raise_on_dry = dry, real, raise_on_dry
+
+    def query(self, sql, job_config=None):
+        self.calls.append((sql, job_config))
+        if job_config.dry_run:
+            if self.raise_on_dry:
+                raise self.raise_on_dry
+            return self.dry
+        return self.real
+
+
+def bq_adapter(client, **kw):
+    from google.cloud import bigquery
+
+    conf = BigQueryConnection.model_validate({"type": "bigquery", "project": "proj", "default_dataset": "sales", **kw})
+    return BigQueryAdapter(conf, client, bigquery)
+
+
+bq = pytest.importorskip("google.cloud.bigquery")
+
+
+def test_bigquery_dry_run_estimate_is_exact():
+    client = FakeBQClient(dry=FakeBQJob(bytes_processed=2 * 1024**4))
+    e = bq_adapter(client).estimate("SELECT * FROM events")
+    assert e.accuracy == "exact" and e.bytes == 2 * 1024**4 and e.usd == pytest.approx(12.5)
+    cfg = client.calls[0][1]
+    assert cfg.dry_run is True and cfg.use_query_cache is False
+    assert cfg.default_dataset.dataset_id == "sales"
+
+
+def test_bigquery_minimum_billing():
+    e = bq_adapter(FakeBQClient(dry=FakeBQJob(bytes_processed=1))).estimate("SELECT 1 FROM t")
+    assert e.usd == pytest.approx(10 * 1024**2 / 1024**4 * 6.25, rel=0.01)
+
+
+def test_bigquery_dry_run_error_fails():
+    e = bq_adapter(FakeBQClient(raise_on_dry=RuntimeError("Not found: Table proj:sales.x"))).estimate("SELECT 1 FROM x")
+    assert not e.ok and "Not found" in e.error
+
+
+def test_bigquery_execute_sets_byte_cap_timeout_and_labels():
+    real = FakeBQJob(billed=20 * 1024**2)
+    real._rows = _Iter([SimpleNamespace(values=lambda: [1]), SimpleNamespace(values=lambda: [2])])
+    client = FakeBQClient(real=real)
+    r = bq_adapter(client).execute("SELECT n FROM t", timeout_seconds=30, max_rows=1, tags={"agent_id": "Claude Desktop"}, max_bytes_billed=12345)
+    cfg = client.calls[0][1]
+    assert int(cfg.maximum_bytes_billed) == 12345 and int(cfg.job_timeout_ms) == 30000
+    assert cfg.labels["agent_id"] == "claude_desktop"
+    assert r.rows == [[1]] and r.truncated and r.actual_bytes == 20 * 1024**2 and r.actual_usd is not None
+
+
+def test_bigquery_guard_blocks_non_select_statement_type(policy_factory):
+    client = FakeBQClient(dry=FakeBQJob(bytes_processed=100, statement_type="SCRIPT"))
+    ad = bq_adapter(client)
+    o = Guard(policy_factory(), ad).run("SELECT 1 AS a", agent_id="a", session_id="s")
+    assert o.status == "blocked" and len(client.calls) == 1  # only the dry run
+
+
+def test_bigquery_guard_end_to_end_with_backstop(policy_factory):
+    real = FakeBQJob(billed=10 * 1024**2)
+    real._rows = _Iter([SimpleNamespace(values=lambda: [7])])
+    client = FakeBQClient(dry=FakeBQJob(bytes_processed=1024**3), real=real)
+    o = Guard(policy_factory(), bq_adapter(client)).run("SELECT count(*) AS n FROM `proj.sales.orders`", agent_id="a", session_id="s")
+    assert o.status == "rewritten" and o.result.rows == [[7]]
+    real_cfg = client.calls[1][1]
+    assert real_cfg.maximum_bytes_billed == int(1024**3 * 1.2) + 10 * 1024**2
+
+
+def test_bigquery_cannot_route(policy_factory):
+    client = FakeBQClient(dry=FakeBQJob(bytes_processed=1024**4))
+    p = policy_factory(routing={"heavy_query_usd": 1, "warehouse": "x"}, cost={"approval_usd": 9, "max_usd": 10})
+    assert Guard(p, bq_adapter(client)).run("SELECT 1 AS a", agent_id="a", session_id="s").status == "blocked"
+
+
+# --------------------------------------------------------------- Databricks
+
+EXPLAIN_COST = """== Optimized Logical Plan ==
+Aggregate [status#1], [status#1, count(1) AS n#2L], Statistics(sizeInBytes=1.2 KiB, rowCount=3)
++- Project [status#1], Statistics(sizeInBytes=1.5 GiB)
+   +- Relation main.sales.orders[order_id#0L,status#1] parquet, Statistics(sizeInBytes=12.0 GiB, rowCount=9.1E+8)
+
+== Physical Plan ==
+AdaptiveSparkPlan isFinalPlan=false
+"""
+
+
+def test_parse_explain_cost_sums_leaf_relations():
+    total, leaves = parse_explain_cost(EXPLAIN_COST)
+    assert leaves == [12 * 1024**3] and total == 12 * 1024**3
+    join = EXPLAIN_COST.replace(
+        "   +- Relation main.sales.orders",
+        "   +- Relation main.sales.customers[c#3] parquet, Statistics(sizeInBytes=2.0 GiB)\n   +- Relation main.sales.orders",
+    )
+    assert parse_explain_cost(join)[0] == 14 * 1024**3
+
+
+def db_adapter(responses, **kw):
+    conns: dict = {}
+
+    def connect(path):
+        conns[path] = FakeConn(responses, path)
+        return conns[path]
+
+    conf = DatabricksConnection.model_validate({"type": "databricks", "server_hostname": "h", "http_path": "/main", "access_token": "t", "routing_http_path": "/capped", **kw})
+    return DatabricksAdapter(conf, connect), conns
+
+
+def test_databricks_estimate():
+    ad, conns = db_adapter({"EXPLAIN COST": (["plan"], [(EXPLAIN_COST,)])})
+    e = ad.estimate("SELECT status, count(*) FROM orders GROUP BY status")
+    assert e.ok and e.accuracy == "heuristic" and e.bytes == 12 * 1024**3
+    # 12 GiB / 500 MiB/s = 24.6 s at 12 DBU/h × $0.70 ≈ $0.057
+    assert e.usd == pytest.approx(0.0573, rel=0.02)
+    assert conns["/main"].log[0][0].startswith("EXPLAIN COST SELECT")
+
+
+def test_databricks_missing_stats_fail_closed():
+    plan = EXPLAIN_COST.replace("12.0 GiB, rowCount=9.1E+8", "8.0 EiB")
+    ad, _ = db_adapter({"EXPLAIN COST": (["plan"], [(plan,)])})
+    e = ad.estimate("SELECT 1 FROM orders")
+    assert not e.ok and "ANALYZE TABLE" in e.error
+
+
+def test_databricks_planning_error_fails():
+    ad, _ = db_adapter({"EXPLAIN COST": (["plan"], [("Error occurred during query planning: \n[TABLE_OR_VIEW_NOT_FOUND] x",)])})
+    assert not ad.estimate("SELECT 1 FROM x").ok
+
+
+def test_databricks_preflight_refuses_admins():
+    ad, _ = db_adapter({"SELECT current_user()": (["u", "a"], [("me@corp.com", True)])})
+    with pytest.raises(PreflightError, match="admin"):
+        ad.preflight()
+    ad2, _ = db_adapter({"SELECT current_user()": (["u", "a"], [("sp-agent", False)])})
+    assert ad2.preflight() == []
+
+
+def test_databricks_execute_sets_timeout_and_routes():
+    ad, conns = db_adapter({"SELECT": (["n"], [(1,)])})
+    ad.execute("SELECT 1 AS n", timeout_seconds=30, max_rows=10)
+    assert conns["/main"].log[0] == ("SET STATEMENT_TIMEOUT = 30", None)
+    ad.execute("SELECT 1 AS n", timeout_seconds=90, max_rows=10, warehouse="capped")
+    assert conns["/capped"].log[0] == ("SET STATEMENT_TIMEOUT = 90", None)
+
+
+# ------------------------------------------------------------------- config
+
+
+def test_env_secrets_and_strict_connection_config(tmp_path, monkeypatch):
+    f = tmp_path / "p.yaml"
+    f.write_text("connection:\n  type: databricks\n  server_hostname: h\n  http_path: /p\n  access_token: env:DBX_TOKEN\n")
+    monkeypatch.setenv("DBX_TOKEN", "secret")
+    assert load_connection(f).access_token == "secret"
+    monkeypatch.delenv("DBX_TOKEN")
+    with pytest.raises(Exception, match="DBX_TOKEN"):
+        load_connection(f)
+    f.write_text("connection:\n  type: duckdb\n  pth: x\n")
+    with pytest.raises(Exception):
+        load_connection(f)
