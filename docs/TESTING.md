@@ -1,10 +1,23 @@
 # Testing
 
 ```bash
-pip install -e ".[dev]"
-pytest                 # ~200 tests, a few seconds
-stoplog bench -v        # the dangerous-SQL corpus on its own
+pip install -e ".[all,dev]"   # all adapter extras, so no test is skipped
+pytest -rs                    # 263 tests, a few seconds; -rs lists any skips
+stoplog bench -v              # the dangerous-SQL corpus on its own
 ```
+
+Without an extra (for example `google-cloud-bigquery`), the tests for that adapter are skipped, not failed. Check the skip count as well as the pass count.
+
+## CI
+
+`.github/workflows/ci.yml` runs on every pull request and every push to `main`:
+
+- `pytest` on Python 3.11, 3.12 and 3.13 (Linux) with every adapter extra installed (`.[all,dev]`).
+- `scripts/ci_test_report.py` reads the JUnit report, writes the totals to the run summary with progress toward the 10,000-case launch gate, and **fails the job if any test is skipped**, failed or errored, or if no tests ran.
+- `stoplog bench` over the dangerous-SQL corpus.
+- A wheel and sdist build, then `stoplog demo` from the wheel in a clean virtualenv.
+
+Actions are pinned by commit SHA and the workflow has read-only `contents` permission. The warehouse tests in CI are still mocked; live tests are not in CI yet.
 
 | Area | File | Against |
 |---|---|---|
