@@ -1,0 +1,76 @@
+# Stoplog policy. Every setting left out keeps its strict default:
+# read-only, LIMIT 1000, cartesian joins blocked, cost caps on, budgets on, audit on.
+# Unknown keys are an error, so a typo can never switch a rule off.
+version: 1
+
+connection:
+  type: duckdb
+  path: .stoplog/demo/demo.duckdb
+  # --- Snowflake -------------------------------------------------------------
+  # type: snowflake
+  # account: myorg-myaccount
+  # user: STOPLOG_AGENT
+  # role: AGENT_READONLY          # required; ACCOUNTADMIN/SYSADMIN/... are refused
+  # warehouse: AGENT_WH
+  # warehouse_size: X-SMALL
+  # password: env:SNOWFLAKE_PASSWORD
+  # credit_usd: 3.0               # your contract's $/credit
+  # --- BigQuery --------------------------------------------------------------
+  # type: bigquery
+  # project: my-project
+  # usd_per_tib: 6.25             # your on-demand rate
+  # --- Databricks ------------------------------------------------------------
+  # type: databricks
+  # server_hostname: dbc-123.cloud.databricks.com
+  # http_path: /sql/1.0/warehouses/abc
+  # access_token: env:DATABRICKS_TOKEN
+  # routing_http_path: /sql/1.0/warehouses/capped
+
+statements:
+  allow: [select]                 # add e.g. insert to allow writes (they still need approval)
+  writes_require_approval: true
+
+tables:
+  allow: []                       # empty = every table not blocked; e.g. ["analytics.*"]
+  block: [users_pii]
+  required_filters:               # partition pruning on big fact tables
+    events: [event_date]
+
+columns:
+  block: [customers.email]        # table.column globs; SELECT * on these tables is refused
+
+limits:
+  max_rows: 1000                  # outer LIMIT injected or lowered
+  block_cartesian_joins: true
+  allow_recursive_ctes: false
+  statement_timeout_seconds: 60
+  max_concurrent_queries: 4
+  max_result_bytes: 1000000       # keep results inside the agent's context window
+
+cost:
+  approval_usd: 1.00              # hold for a human above this estimate
+  max_usd: 10.00                  # block above this estimate, approval or not
+  # approval_bytes: 107374182400  # 100 GiB
+  # max_bytes: 1099511627776      # 1 TiB
+  require_estimate: true          # no estimate -> blocked
+  min_accuracy: heuristic         # exact | upper_bound | heuristic
+
+budgets:
+  per_session_usd: 25.00
+  per_agent_usd: 100.00
+  agent_window_hours: 24
+  state_file: .stoplog/budgets.json
+
+routing:                          # Snowflake and Databricks only
+  # heavy_query_usd: 2.00
+  # warehouse: AGENT_CAPPED_XS
+  statement_timeout_seconds: 120
+
+approvals:
+  store_dir: .stoplog/approvals
+  ttl_minutes: 60
+  # webhook_url: https://hooks.example.com/stoplog   # notification only
+
+audit:
+  path: stoplog-audit.jsonl
+  stderr: false

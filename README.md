@@ -1,1 +1,150 @@
-# sluice
+# Stoplog
+
+**A fail-closed MCP gateway that puts cost and safety guardrails between AI agents and your data warehouse.**
+
+Stoplog sits between an agent (Claude Code, Claude Desktop, any MCP client) and Snowflake, BigQuery, Databricks or DuckDB. Before a query runs, it parses the SQL, checks it against one policy file, asks the warehouse what the query will cost, and then allows it, rewrites it, routes it to a capped warehouse, holds it for a human, or blocks it. Every decision goes to a JSON audit log.
+
+```
+agent ──MCP──▶ Stoplog ──▶ warehouse
+               1. parse the SQL (sqlglot), walk the whole tree
+               2. policy: statements, tables, columns, functions, joins, filters
+               3. rewrite: inject or lower the outer LIMIT
+               4. pre-flight cost: EXPLAIN / dry run, with an accuracy tier
+               5. decide: allow · rewrite · route · hold for approval · block
+               6. budgets: per-session and per-agent running spend
+               7. audit, then execute with a statement timeout
+```
+
+Status: **v0.1, alpha.** Licensed under [Apache 2.0](LICENSE).
+
+## Quickstart (30 seconds, no credentials)
+
+```bash
+pip install "git+https://github.com/kovallent/stoplog"
+stoplog demo
+```
+
+The demo builds a local DuckDB database and runs a scripted agent session against it. You will see a normal query get a `LIMIT`, a `DELETE`, a stacked `DROP`, PII read through a CTE, a cartesian join and a file read get blocked, an expensive scan get blocked by the per-query cap, a cheaper one get held for approval, approved, and run, and the next one stopped by the session budget. Cost in the demo is simulated (DuckDB is free); see [`docs/COST_ESTIMATES.md`](docs/COST_ESTIMATES.md).
+
+## Use it from Claude Code or Claude Desktop
+
+```bash
+stoplog init                       # writes policies.yaml with strict defaults
+stoplog doctor --policy policies.yaml
+```
+
+Claude Code:
+
+```bash
+claude mcp add stoplog -- stoplog serve --policy /abs/path/policies.yaml --agent claude-code
+```
+
+Claude Desktop (`claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "stoplog": {
+      "command": "stoplog",
+      "args": ["serve", "--policy", "/abs/path/policies.yaml", "--agent", "claude-desktop"]
+    }
+  }
+}
+```
+
+The server exposes five tools: `query_warehouse`, `explain_query`, `list_tables`, `describe_table` and `check_approval`. `stoplog serve --transport streamable-http` serves the same tools over HTTP on `127.0.0.1:8765`. v0.1 has no HTTP authentication, so keep it on localhost.
+
+> **Give the agent no other way in.** Stoplog v0.1 governs only the queries that go through it. An agent that also holds warehouse credentials, a JDBC tool or a shell with `snowsql` can bypass it. Give Stoplog its own least-privilege identity and give the agent nothing else.
+
+## What it enforces
+
+Everything is on by default. Leaving a section out of the policy keeps the strict default; an unknown key is an error, so a typo cannot switch a rule off.
+
+| Rule | Default | Notes |
+|---|---|---|
+| Read-only | `SELECT` only | `INSERT`/`UPDATE`/`DELETE`/`MERGE`/DDL/`GRANT`/`COPY`/`SELECT INTO` blocked at any depth, including writes inside CTEs. Allowlisted writes still need approval. |
+| Opaque statements | blocked | `CALL`, `EXECUTE IMMEDIATE`, `USE`, `SET`, `ALTER SESSION`, `ATTACH`, `PRAGMA`, `SHOW`, `SELECT … FOR UPDATE`, and anything sqlglot cannot classify. |
+| Stacked statements | blocked | `SELECT 1; DROP TABLE t` |
+| Parse failure | blocked | No text-prefix fallback. |
+| Tables | allow and block globs | `analytics.*`, `prod.*.events`. CTE names are resolved and never confused with tables. Unqualified names use the connection's default schema; if still unknown, block lists match and allow lists don't. |
+| Columns | `table.column` block globs | `SELECT *` or `t.*` on a table with blocked columns is refused. Hidden from `describe_table`. |
+| Functions | file, network and side-effect functions blocked | `read_*`, `getenv`, `pg_sleep`, `pg_read_file`, `SYSTEM$*`, `GET_DDL`, `dblink`… Table functions, `TABLE(...)`, `IDENTIFIER(...)` and stage reads blocked unless allowlisted. |
+| Cartesian joins | blocked | `CROSS JOIN` and comma joins without a qualified join predicate. `UNNEST`/`LATERAL FLATTEN` and single-row aggregate subqueries are fine. |
+| Recursive CTEs | blocked | They can run until the timeout. |
+| Required filters | per table | e.g. `events` must filter on `event_date`, checked in the same scope. |
+| Row cap | `LIMIT 1000` | Outer `LIMIT` injected or lowered; inner CTE/subquery limits untouched. Unchanged SQL runs verbatim. |
+| Per-query cost | hold above $1, block above $10 | Approval can never override the hard cap. Bytes caps too. |
+| Missing estimate | blocked | If any cost rule is on and the warehouse cannot estimate, the query does not run. |
+| Budgets | $25 per session, $100 per agent per 24 h | Reserved before a query runs, settled to the actual cost when the warehouse reports one. Persisted across restarts. |
+| Routing | off | Above a threshold, run on a separate capped warehouse with its own timeout (Snowflake, Databricks). |
+| Statement timeout | 60 s | Set on the warehouse session (Snowflake, Databricks), the job (BigQuery) or by interrupt (DuckDB). |
+| Concurrency | 4 queries | Per server. |
+| Result size | 1 MB | Rows beyond it are cut so results fit the agent's context. |
+| Audit | `stoplog-audit.jsonl` | Cannot be disabled. A decision record is written and fsynced before execution; if it can't be written, nothing runs. |
+
+The dollar defaults are conservative starting points, not recommendations; set them to your own limits.
+
+See [`policies.example.yaml`](policies.example.yaml) for every setting.
+
+## Cost estimates and accuracy
+
+Every estimate carries an accuracy tier, shown to the agent, the approver and the audit log.
+
+| Warehouse | Source | Tier | Hard backstop at run time |
+|---|---|---|---|
+| BigQuery | dry-run job `total_bytes_processed` | `exact` (on-demand pricing) | `maximum_bytes_billed` set just above the estimate |
+| Snowflake | `EXPLAIN USING JSON` `bytesAssigned`, credits from warehouse size | `heuristic` (bytes are an upper bound) | `STATEMENT_TIMEOUT_IN_SECONDS`, optional capped routing warehouse |
+| Databricks | `EXPLAIN COST` `sizeInBytes`, DBUs from throughput | `heuristic` | `STATEMENT_TIMEOUT`, optional capped routing warehouse |
+| DuckDB | `EXPLAIN (FORMAT JSON)` + table stats | `heuristic` (simulated pricing) | interrupt on timeout |
+
+Rates (`credit_usd`, `usd_per_tib`, `dbu_usd`) come from your connection config: set them to your contract. Details in [`docs/COST_ESTIMATES.md`](docs/COST_ESTIMATES.md).
+
+## Approvals
+
+A held query returns `status: "held"` with an `approval_id`, the estimate and the rules that fired. A person reviews and approves it:
+
+```bash
+stoplog approvals list --policy policies.yaml
+stoplog approvals approve 3f9a1c2b7d10 --policy policies.yaml   # needs an interactive terminal
+```
+
+The agent then re-sends the same SQL with `approval_id`. An approval is single-use, bound to the exact SQL and the agent, and expires (60 minutes by default). `approvals.webhook_url` posts each hold to a URL as a notification. The approve command refuses to run without an interactive terminal, so an agent driving a non-interactive shell cannot approve its own query; an agent with a real terminal on the same machine could, so run the approver somewhere the agent cannot reach.
+
+## Safe identities
+
+Stoplog refuses to start with an over-privileged identity:
+
+- **Snowflake:** `role` is required (no default role). `ACCOUNTADMIN`, `SYSADMIN`, `SECURITYADMIN`, `USERADMIN` and `ORGADMIN` are refused, and so is any role that holds write, ownership or `CREATE` grants directly or through granted roles, unless `allow_write_grants: true`.
+- **Databricks:** workspace admins are refused unless `allow_admin: true`.
+- **BigQuery:** IAM is not verified at startup; `stoplog doctor` warns. Use a service account with `roles/bigquery.dataViewer` and `roles/bigquery.jobUser`. The dry-run statement type must be `SELECT`.
+- **DuckDB:** opened read-only with external access disabled and configuration locked.
+
+Secrets are never read from YAML: write `password: env:SNOWFLAKE_PASSWORD`.
+
+## Warehouse support in v0.1
+
+| Adapter | Install | Tested against |
+|---|---|---|
+| DuckDB | included | real DuckDB in CI |
+| Snowflake | `pip install "stoplog[snowflake]"` | mocked connector only |
+| BigQuery | `pip install "stoplog[bigquery]"` | mocked client (real `QueryJobConfig`) only |
+| Databricks | `pip install "stoplog[databricks]"` | mocked connector only |
+
+The Snowflake, BigQuery and Databricks adapters have not yet been run against live accounts. See [`docs/TESTING.md`](docs/TESTING.md) for what the mocks cover and the live checks still to do.
+
+## Dangerous-SQL benchmark
+
+`stoplog bench` runs 69 agent-failure cases (destructive writes, writes hidden in CTEs, stacked statements, opaque commands, file and stage reads, secret and side-effect functions, dynamic identifiers, PII through CTEs, unions and subqueries, cartesian joins, recursive CTEs, missing partition filters, unparseable SQL) and 19 valid complex queries that must pass. The corpus is [`src/stoplog/data/dangerous_sql.yaml`](src/stoplog/data/dangerous_sql.yaml), plain YAML that other tools can run too. AST and policy checks take well under a millisecond per query at p50.
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
+
+See [`CLAUDE.md`](CLAUDE.md) for the security invariants every change must keep, and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for how the pieces fit.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
