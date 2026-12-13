@@ -6,7 +6,7 @@ Tools:
 - ``list_tables()`` / ``describe_table(table)``: schema discovery, filtered by policy.
 - ``check_approval(approval_id)``: status of a held query.
 
-The agent id is fixed by the operator (``--agent`` or ``SLUICE_AGENT_ID``), never taken
+The agent id is fixed by the operator (``--agent`` or ``STOPLOG_AGENT_ID``), never taken
 from the agent, so an agent cannot dodge its own budget by renaming itself. Each stdio
 process is one session; over streamable HTTP the MCP session id is used.
 """
@@ -32,8 +32,8 @@ Use explain_query to see the cost estimate before running something large.
 Filter large tables, select only the columns you need, and aggregate in SQL."""
 
 
-def build_server(guard: Guard, *, agent_id: str | None = None, name: str = "sluice"):
-    agent = agent_id or os.environ.get("SLUICE_AGENT_ID") or "mcp-agent"
+def build_server(guard: Guard, *, agent_id: str | None = None, name: str = "stoplog"):
+    agent = agent_id or os.environ.get("STOPLOG_AGENT_ID") or "mcp-agent"
     process_session = f"mcp-{uuid.uuid4().hex[:12]}"
     server = MCPServer(name=name, instructions=INSTRUCTIONS, version=_version())
 
@@ -51,7 +51,7 @@ def build_server(guard: Guard, *, agent_id: str | None = None, name: str = "slui
     def dump(obj: Any) -> str:
         return json.dumps(obj, default=str, indent=1)
 
-    @server.tool(description="Run one SQL query under Sluice policy. Read-only by default; large or risky queries are blocked or held for human approval. Pass approval_id only after a person approved a held query.")
+    @server.tool(description="Run one SQL query under Stoplog policy. Read-only by default; large or risky queries are blocked or held for human approval. Pass approval_id only after a person approved a held query.")
     async def query_warehouse(sql: str, approval_id: str | None = None, ctx: Context = None) -> str:  # type: ignore[assignment]
         sid = session_of(ctx)
         o = await anyio.to_thread.run_sync(lambda: guard.run(sql, agent_id=agent, session_id=sid, approval_id=approval_id, tool="query_warehouse"))

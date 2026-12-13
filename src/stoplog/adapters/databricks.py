@@ -1,7 +1,7 @@
 """Databricks SQL warehouse adapter.
 
 - Pre-flight estimate: ``EXPLAIN COST`` returns the optimized plan with
-  ``Statistics(sizeInBytes=...)`` per node. Sluice sums the leaf relation sizes and
+  ``Statistics(sizeInBytes=...)`` per node. Stoplog sums the leaf relation sizes and
   converts to DBUs with a throughput heuristic, so the tier is ``heuristic``. Spark
   reports ~8 EiB when it has no statistics; that is treated as "no estimate" and
   blocked when cost rules are on (fail-closed). Run ``ANALYZE TABLE ... COMPUTE
@@ -65,11 +65,11 @@ class DatabricksAdapter(Adapter):
         try:
             from databricks import sql as dbsql  # type: ignore
         except ImportError as e:  # pragma: no cover
-            raise AdapterError("install the Databricks extra: pip install 'sluice-gateway[databricks]'") from e
+            raise AdapterError("install the Databricks extra: pip install 'stoplog[databricks]'") from e
 
         def connect_fn(http_path: str):
             kw = dict(server_hostname=conf.server_hostname, http_path=http_path, access_token=conf.access_token,
-                      catalog=conf.catalog, schema=conf.schema_, user_agent_entry="sluice")
+                      catalog=conf.catalog, schema=conf.schema_, user_agent_entry="stoplog")
             return dbsql.connect(**{k: v for k, v in kw.items() if v is not None})
 
         return cls(conf, connect_fn)

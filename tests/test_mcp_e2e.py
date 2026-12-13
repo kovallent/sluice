@@ -7,11 +7,11 @@ import json
 
 import pytest
 
-from sluice.adapters.duckdb import DuckDBAdapter
-from sluice.approvals import ApprovalStore
-from sluice.demo import create_demo_db
-from sluice.engine import Guard
-from sluice.mcp_server import build_server
+from stoplog.adapters.duckdb import DuckDBAdapter
+from stoplog.approvals import ApprovalStore
+from stoplog.demo import create_demo_db
+from stoplog.engine import Guard
+from stoplog.mcp_server import build_server
 
 mcp = pytest.importorskip("mcp")
 from mcp import Client  # noqa: E402
@@ -81,21 +81,21 @@ def test_explain_and_schema_tools(server):
 
 
 def test_stdio_server_subprocess(tmp_path):
-    """`sluice serve` over stdio, as Claude Desktop / Claude Code would launch it."""
+    """`stoplog serve` over stdio, as Claude Desktop / Claude Code would launch it."""
     import os
     import sys
     from pathlib import Path
 
     from mcp.client.stdio import StdioServerParameters
 
-    from sluice.demo import DEMO_POLICY
+    from stoplog.demo import DEMO_POLICY
 
     db = create_demo_db(tmp_path / "demo.duckdb")
     pol = tmp_path / "policy.yaml"
     pol.write_text(DEMO_POLICY.format(db=db, scale=1, dir=tmp_path))
     params = StdioServerParameters(
         command=sys.executable,
-        args=["-m", "sluice.cli", "serve", "--policy", str(pol), "--agent", "stdio-test"],
+        args=["-m", "stoplog.cli", "serve", "--policy", str(pol), "--agent", "stdio-test"],
         cwd=str(tmp_path),
         env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
     )

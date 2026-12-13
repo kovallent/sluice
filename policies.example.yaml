@@ -1,15 +1,15 @@
-# Sluice policy. Every setting left out keeps its strict default:
+# Stoplog policy. Every setting left out keeps its strict default:
 # read-only, LIMIT 1000, cartesian joins blocked, cost caps on, budgets on, audit on.
 # Unknown keys are an error, so a typo can never switch a rule off.
 version: 1
 
 connection:
   type: duckdb
-  path: .sluice/demo/demo.duckdb
+  path: .stoplog/demo/demo.duckdb
   # --- Snowflake -------------------------------------------------------------
   # type: snowflake
   # account: myorg-myaccount
-  # user: SLUICE_AGENT
+  # user: STOPLOG_AGENT
   # role: AGENT_READONLY          # required; ACCOUNTADMIN/SYSADMIN/... are refused
   # warehouse: AGENT_WH
   # warehouse_size: X-SMALL
@@ -59,7 +59,7 @@ budgets:
   per_session_usd: 25.00
   per_agent_usd: 100.00
   agent_window_hours: 24
-  state_file: .sluice/budgets.json
+  state_file: .stoplog/budgets.json
 
 routing:                          # Snowflake and Databricks only
   # heavy_query_usd: 2.00
@@ -67,10 +67,10 @@ routing:                          # Snowflake and Databricks only
   statement_timeout_seconds: 120
 
 approvals:
-  store_dir: .sluice/approvals
+  store_dir: .stoplog/approvals
   ttl_minutes: 60
-  # webhook_url: https://hooks.example.com/sluice   # notification only
+  # webhook_url: https://hooks.example.com/stoplog   # notification only
 
 audit:
-  path: sluice-audit.jsonl
+  path: stoplog-audit.jsonl
   stderr: false

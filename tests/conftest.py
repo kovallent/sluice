@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import pytest
 
-from sluice.adapters.base import Adapter, QueryResult
-from sluice.cost import CostEstimate
-from sluice.policy import Policy
+from stoplog.adapters.base import Adapter, QueryResult
+from stoplog.cost import CostEstimate
+from stoplog.policy import Policy
 
 
 class FakeAdapter(Adapter):

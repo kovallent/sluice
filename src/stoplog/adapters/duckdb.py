@@ -31,7 +31,7 @@ class DuckDBAdapter(Adapter):
         import duckdb
 
         if not Path(path).exists():
-            raise AdapterError(f"DuckDB database {path} does not exist (run `sluice demo` to create one)")
+            raise AdapterError(f"DuckDB database {path} does not exist (run `stoplog demo` to create one)")
         self.path = path
         self.usd_per_tib = usd_per_tib
         self.scale_factor = scale_factor

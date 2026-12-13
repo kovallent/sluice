@@ -12,12 +12,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from sluice.adapters.base import PreflightError
-from sluice.adapters.bigquery import BigQueryAdapter
-from sluice.adapters.databricks import DatabricksAdapter, parse_explain_cost
-from sluice.adapters.snowflake import SnowflakeAdapter
-from sluice.config import BigQueryConnection, DatabricksConnection, SnowflakeConnection, load_connection
-from sluice.engine import Guard
+from stoplog.adapters.base import PreflightError
+from stoplog.adapters.bigquery import BigQueryAdapter
+from stoplog.adapters.databricks import DatabricksAdapter, parse_explain_cost
+from stoplog.adapters.snowflake import SnowflakeAdapter
+from stoplog.config import BigQueryConnection, DatabricksConnection, SnowflakeConnection, load_connection
+from stoplog.engine import Guard
 
 
 class FakeCursor:

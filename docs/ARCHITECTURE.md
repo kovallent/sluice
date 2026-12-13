@@ -29,7 +29,7 @@ CLI        ─▶ cli.py ────────┼─▶ engine.Guard.run()
 
 ## Identity
 
-The agent id is set by the operator (`--agent` / `SLUICE_AGENT_ID`), never by the agent. A stdio server process is one session; over streamable HTTP the MCP session id is used. End-user identity (on-behalf-of) is not in v0.1.
+The agent id is set by the operator (`--agent` / `STOPLOG_AGENT_ID`), never by the agent. A stdio server process is one session; over streamable HTTP the MCP session id is used. End-user identity (on-behalf-of) is not in v0.1.
 
 ## State
 
@@ -39,7 +39,7 @@ The agent id is set by the operator (`--agent` / `SLUICE_AGENT_ID`), never by th
 
 ## Known limits in v0.1
 
-- MCP-only: agents with other credentials can bypass Sluice.
+- MCP-only: agents with other credentials can bypass Stoplog.
 - Column rules match unqualified columns conservatively: a blocked column name blocks the query if any table in the same scope has that blocked column.
 - Required filters are satisfied by any WHERE predicate that references the column; the predicate's selectivity is not checked.
 - Cost estimates for Snowflake and Databricks are heuristics; tune the throughput settings from query history.

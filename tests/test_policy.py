@@ -4,9 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from sluice.ast_guard import analyze
-from sluice.cost import CostEstimate
-from sluice.policy import Action, Policy, PolicyError, cost_decision, load_policy
+from stoplog.ast_guard import analyze
+from stoplog.cost import CostEstimate
+from stoplog.policy import Action, Policy, PolicyError, cost_decision, load_policy
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -62,7 +62,7 @@ def test_bad_yaml_rejected(tmp_path):
 
 def test_example_policy_loads_and_copies_match():
     root = ROOT / "policies.example.yaml"
-    pkg = ROOT / "src" / "sluice" / "policies.example.yaml"
+    pkg = ROOT / "src" / "stoplog" / "policies.example.yaml"
     assert root.read_text() == pkg.read_text()
     p = load_policy(root)
     assert p.tables.block == ["users_pii"]

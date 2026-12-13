@@ -27,7 +27,7 @@ from sqlglot.optimizer.scope import Scope, traverse_scope
 # understand. We block Command, so silence the noise rather than the behaviour.
 logging.getLogger("sqlglot").setLevel(logging.ERROR)
 
-#: Statement kinds Sluice understands. Anything else is reported as "unknown".
+#: Statement kinds Stoplog understands. Anything else is reported as "unknown".
 READ_KINDS = {"select"}
 WRITE_KINDS = {
     "insert",
@@ -549,7 +549,7 @@ def enforce_limit(analysis: Analysis, max_rows: int) -> Rewrite:
         if target is root:
             new = new.limit(max_rows)
         else:
-            new = exp.select("*").from_(root.copy().subquery("sluice_limited")).limit(max_rows)
+            new = exp.select("*").from_(root.copy().subquery("stoplog_limited")).limit(max_rows)
         return Rewrite(new.sql(dialect=analysis.dialect), True, [f"Added LIMIT {max_rows}."])
 
     if isinstance(existing, exp.Fetch):

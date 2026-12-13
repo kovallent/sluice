@@ -124,7 +124,7 @@ class BudgetRules(_Strict):
     per_agent_usd: float | None = Field(default=100.0, ge=0)
     agent_window_hours: float = Field(default=24.0, gt=0)
     #: JSON file that keeps agent spend across restarts. None = in memory only.
-    state_file: str | None = ".sluice/budgets.json"
+    state_file: str | None = ".stoplog/budgets.json"
 
     @property
     def active(self) -> bool:
@@ -151,14 +151,14 @@ class RoutingRules(_Strict):
 
 
 class ApprovalRules(_Strict):
-    store_dir: str = ".sluice/approvals"
+    store_dir: str = ".stoplog/approvals"
     ttl_minutes: int = Field(default=60, ge=1)
     #: Optional URL that receives a JSON notification for each hold (notification only).
     webhook_url: str | None = None
 
 
 class AuditRules(_Strict):
-    path: str = "sluice-audit.jsonl"
+    path: str = "stoplog-audit.jsonl"
     stderr: bool = False
 
 

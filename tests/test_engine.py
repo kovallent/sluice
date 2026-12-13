@@ -8,10 +8,10 @@ import threading
 
 import pytest
 
-from sluice.approvals import ApprovalStore
-from sluice.audit import AuditError, AuditLog
-from sluice.budget import BudgetTracker
-from sluice.engine import Guard
+from stoplog.approvals import ApprovalStore
+from stoplog.audit import AuditError, AuditLog
+from stoplog.budget import BudgetTracker
+from stoplog.engine import Guard
 
 from .conftest import FakeAdapter
 
@@ -285,7 +285,7 @@ def test_concurrency_cap(policy_factory):
 
 
 def test_result_truncated_to_byte_budget(policy_factory):
-    from sluice.adapters.base import QueryResult
+    from stoplog.adapters.base import QueryResult
 
     class Wide(FakeAdapter):
         def execute(self, sql, **kw):

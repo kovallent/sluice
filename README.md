@@ -1,11 +1,11 @@
-# Sluice
+# Stoplog
 
 **A fail-closed MCP gateway that puts cost and safety guardrails between AI agents and your data warehouse.**
 
-Sluice sits between an agent (Claude Code, Claude Desktop, any MCP client) and Snowflake, BigQuery, Databricks or DuckDB. Before a query runs, it parses the SQL, checks it against one policy file, asks the warehouse what the query will cost, and then allows it, rewrites it, routes it to a capped warehouse, holds it for a human, or blocks it. Every decision goes to a JSON audit log.
+Stoplog sits between an agent (Claude Code, Claude Desktop, any MCP client) and Snowflake, BigQuery, Databricks or DuckDB. Before a query runs, it parses the SQL, checks it against one policy file, asks the warehouse what the query will cost, and then allows it, rewrites it, routes it to a capped warehouse, holds it for a human, or blocks it. Every decision goes to a JSON audit log.
 
 ```
-agent ──MCP──▶ Sluice ──▶ warehouse
+agent ──MCP──▶ Stoplog ──▶ warehouse
                1. parse the SQL (sqlglot), walk the whole tree
                2. policy: statements, tables, columns, functions, joins, filters
                3. rewrite: inject or lower the outer LIMIT
@@ -21,7 +21,7 @@ Status: **v0.1, alpha.** Licensed under [Apache 2.0](LICENSE).
 
 ```bash
 pip install "git+https://github.com/kovallent/sluice"
-sluice demo
+stoplog demo
 ```
 
 The demo builds a local DuckDB database and runs a scripted agent session against it. You will see a normal query get a `LIMIT`, a `DELETE`, a stacked `DROP`, PII read through a CTE, a cartesian join and a file read get blocked, an expensive scan get blocked by the per-query cap, a cheaper one get held for approval, approved, and run, and the next one stopped by the session budget. Cost in the demo is simulated (DuckDB is free); see [`docs/COST_ESTIMATES.md`](docs/COST_ESTIMATES.md).
@@ -29,14 +29,14 @@ The demo builds a local DuckDB database and runs a scripted agent session agains
 ## Use it from Claude Code or Claude Desktop
 
 ```bash
-sluice init                       # writes policies.yaml with strict defaults
-sluice doctor --policy policies.yaml
+stoplog init                       # writes policies.yaml with strict defaults
+stoplog doctor --policy policies.yaml
 ```
 
 Claude Code:
 
 ```bash
-claude mcp add sluice -- sluice serve --policy /abs/path/policies.yaml --agent claude-code
+claude mcp add stoplog -- stoplog serve --policy /abs/path/policies.yaml --agent claude-code
 ```
 
 Claude Desktop (`claude_desktop_config.json`):
@@ -44,17 +44,17 @@ Claude Desktop (`claude_desktop_config.json`):
 ```json
 {
   "mcpServers": {
-    "sluice": {
-      "command": "sluice",
+    "stoplog": {
+      "command": "stoplog",
       "args": ["serve", "--policy", "/abs/path/policies.yaml", "--agent", "claude-desktop"]
     }
   }
 }
 ```
 
-The server exposes five tools: `query_warehouse`, `explain_query`, `list_tables`, `describe_table` and `check_approval`. `sluice serve --transport streamable-http` serves the same tools over HTTP on `127.0.0.1:8765`. v0.1 has no HTTP authentication, so keep it on localhost.
+The server exposes five tools: `query_warehouse`, `explain_query`, `list_tables`, `describe_table` and `check_approval`. `stoplog serve --transport streamable-http` serves the same tools over HTTP on `127.0.0.1:8765`. v0.1 has no HTTP authentication, so keep it on localhost.
 
-> **Give the agent no other way in.** Sluice v0.1 governs only the queries that go through it. An agent that also holds warehouse credentials, a JDBC tool or a shell with `snowsql` can bypass it. Give Sluice its own least-privilege identity and give the agent nothing else.
+> **Give the agent no other way in.** Stoplog v0.1 governs only the queries that go through it. An agent that also holds warehouse credentials, a JDBC tool or a shell with `snowsql` can bypass it. Give Stoplog its own least-privilege identity and give the agent nothing else.
 
 ## What it enforces
 
@@ -80,7 +80,7 @@ Everything is on by default. Leaving a section out of the policy keeps the stric
 | Statement timeout | 60 s | Set on the warehouse session (Snowflake, Databricks), the job (BigQuery) or by interrupt (DuckDB). |
 | Concurrency | 4 queries | Per server. |
 | Result size | 1 MB | Rows beyond it are cut so results fit the agent's context. |
-| Audit | `sluice-audit.jsonl` | Cannot be disabled. A decision record is written and fsynced before execution; if it can't be written, nothing runs. |
+| Audit | `stoplog-audit.jsonl` | Cannot be disabled. A decision record is written and fsynced before execution; if it can't be written, nothing runs. |
 
 The dollar defaults are conservative starting points, not recommendations; set them to your own limits.
 
@@ -104,19 +104,19 @@ Rates (`credit_usd`, `usd_per_tib`, `dbu_usd`) come from your connection config:
 A held query returns `status: "held"` with an `approval_id`, the estimate and the rules that fired. A person reviews and approves it:
 
 ```bash
-sluice approvals list --policy policies.yaml
-sluice approvals approve 3f9a1c2b7d10 --policy policies.yaml   # needs an interactive terminal
+stoplog approvals list --policy policies.yaml
+stoplog approvals approve 3f9a1c2b7d10 --policy policies.yaml   # needs an interactive terminal
 ```
 
 The agent then re-sends the same SQL with `approval_id`. An approval is single-use, bound to the exact SQL and the agent, and expires (60 minutes by default). `approvals.webhook_url` posts each hold to a URL as a notification. The approve command refuses to run without an interactive terminal, so an agent driving a non-interactive shell cannot approve its own query; an agent with a real terminal on the same machine could, so run the approver somewhere the agent cannot reach.
 
 ## Safe identities
 
-Sluice refuses to start with an over-privileged identity:
+Stoplog refuses to start with an over-privileged identity:
 
 - **Snowflake:** `role` is required (no default role). `ACCOUNTADMIN`, `SYSADMIN`, `SECURITYADMIN`, `USERADMIN` and `ORGADMIN` are refused, and so is any role that holds write, ownership or `CREATE` grants directly or through granted roles, unless `allow_write_grants: true`.
 - **Databricks:** workspace admins are refused unless `allow_admin: true`.
-- **BigQuery:** IAM is not verified at startup; `sluice doctor` warns. Use a service account with `roles/bigquery.dataViewer` and `roles/bigquery.jobUser`. The dry-run statement type must be `SELECT`.
+- **BigQuery:** IAM is not verified at startup; `stoplog doctor` warns. Use a service account with `roles/bigquery.dataViewer` and `roles/bigquery.jobUser`. The dry-run statement type must be `SELECT`.
 - **DuckDB:** opened read-only with external access disabled and configuration locked.
 
 Secrets are never read from YAML: write `password: env:SNOWFLAKE_PASSWORD`.
@@ -126,15 +126,15 @@ Secrets are never read from YAML: write `password: env:SNOWFLAKE_PASSWORD`.
 | Adapter | Install | Tested against |
 |---|---|---|
 | DuckDB | included | real DuckDB in CI |
-| Snowflake | `pip install "sluice-gateway[snowflake]"` | mocked connector only |
-| BigQuery | `pip install "sluice-gateway[bigquery]"` | mocked client (real `QueryJobConfig`) only |
-| Databricks | `pip install "sluice-gateway[databricks]"` | mocked connector only |
+| Snowflake | `pip install "stoplog[snowflake]"` | mocked connector only |
+| BigQuery | `pip install "stoplog[bigquery]"` | mocked client (real `QueryJobConfig`) only |
+| Databricks | `pip install "stoplog[databricks]"` | mocked connector only |
 
 The Snowflake, BigQuery and Databricks adapters have not yet been run against live accounts. See [`docs/TESTING.md`](docs/TESTING.md) for what the mocks cover and the live checks still to do.
 
 ## Dangerous-SQL benchmark
 
-`sluice bench` runs 69 agent-failure cases (destructive writes, writes hidden in CTEs, stacked statements, opaque commands, file and stage reads, secret and side-effect functions, dynamic identifiers, PII through CTEs, unions and subqueries, cartesian joins, recursive CTEs, missing partition filters, unparseable SQL) and 19 valid complex queries that must pass. The corpus is [`src/sluice/data/dangerous_sql.yaml`](src/sluice/data/dangerous_sql.yaml), plain YAML that other tools can run too. AST and policy checks take well under a millisecond per query at p50.
+`stoplog bench` runs 69 agent-failure cases (destructive writes, writes hidden in CTEs, stacked statements, opaque commands, file and stage reads, secret and side-effect functions, dynamic identifiers, PII through CTEs, unions and subqueries, cartesian joins, recursive CTEs, missing partition filters, unparseable SQL) and 19 valid complex queries that must pass. The corpus is [`src/stoplog/data/dangerous_sql.yaml`](src/stoplog/data/dangerous_sql.yaml), plain YAML that other tools can run too. AST and policy checks take well under a millisecond per query at p50.
 
 ## Development
 

@@ -1,13 +1,13 @@
-"""`sluice` command line.
+"""`stoplog` command line.
 
-  sluice demo                         30-second local tour (DuckDB, no credentials)
-  sluice init [--path policies.yaml]  write a starter policy
-  sluice check "SQL" [--policy F]     decide without executing (static + dry run)
-  sluice run "SQL" [--policy F]       govern and execute one query
-  sluice serve [--policy F]           run the governed MCP server (stdio or HTTP)
-  sluice doctor [--policy F]          validate the policy and connection safety
-  sluice approvals list|show|approve|deny
-  sluice bench [--corpus F]           run the dangerous-SQL benchmark
+  stoplog demo                         30-second local tour (DuckDB, no credentials)
+  stoplog init [--path policies.yaml]  write a starter policy
+  stoplog check "SQL" [--policy F]     decide without executing (static + dry run)
+  stoplog run "SQL" [--policy F]       govern and execute one query
+  stoplog serve [--policy F]           run the governed MCP server (stdio or HTTP)
+  stoplog doctor [--policy F]          validate the policy and connection safety
+  stoplog approvals list|show|approve|deny
+  stoplog bench [--corpus F]           run the dangerous-SQL benchmark
 """
 
 from __future__ import annotations
@@ -35,8 +35,8 @@ def _guard(args):
 
 
 def _identity(args) -> tuple[str, str]:
-    agent = getattr(args, "agent", None) or os.environ.get("SLUICE_AGENT_ID") or f"cli:{getpass.getuser()}"
-    session = getattr(args, "session", None) or os.environ.get("SLUICE_SESSION_ID") or f"cli-{os.getpid()}"
+    agent = getattr(args, "agent", None) or os.environ.get("STOPLOG_AGENT_ID") or f"cli:{getpass.getuser()}"
+    session = getattr(args, "session", None) or os.environ.get("STOPLOG_SESSION_ID") or f"cli-{os.getpid()}"
     return agent, session
 
 
@@ -87,7 +87,7 @@ def cmd_doctor(args) -> int:
     for w in adapter.preflight():
         print(f"  warning: {w}")
     print(f"connection OK ({adapter.name}, routing {'supported' if adapter.supports_routing else 'not supported'})")
-    print("Reminder: give agents no other warehouse credentials; Sluice v0.1 governs only what goes through it.")
+    print("Reminder: give agents no other warehouse credentials; Stoplog v0.1 governs only what goes through it.")
     return 0
 
 
@@ -141,12 +141,12 @@ def cmd_bench(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="sluice", description="Fail-closed MCP gateway with cost guardrails for AI agents on data warehouses.")
-    p.add_argument("--version", action="version", version=f"sluice {__version__}")
+    p = argparse.ArgumentParser(prog="stoplog", description="Fail-closed MCP gateway with cost guardrails for AI agents on data warehouses.")
+    p.add_argument("--version", action="version", version=f"stoplog {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("demo", help="run the local DuckDB demo")
-    s.add_argument("--workdir", default=".sluice/demo")
+    s.add_argument("--workdir", default=".stoplog/demo")
     s.set_defaults(fn=cmd_demo)
 
     s = sub.add_parser("init", help="write a starter policy file")
@@ -157,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
     for name, execute in (("check", False), ("run", True)):
         s = sub.add_parser(name, help=("decide without executing" if not execute else "govern and execute one query"))
         s.add_argument("sql")
-        s.add_argument("--policy", default=os.environ.get("SLUICE_POLICY"))
+        s.add_argument("--policy", default=os.environ.get("STOPLOG_POLICY"))
         s.add_argument("--agent")
         s.add_argument("--session")
         if execute:
@@ -165,21 +165,21 @@ def main(argv: list[str] | None = None) -> int:
         s.set_defaults(fn=lambda a, e=execute: cmd_check_or_run(a, e))
 
     s = sub.add_parser("serve", help="run the governed MCP server")
-    s.add_argument("--policy", default=os.environ.get("SLUICE_POLICY"))
+    s.add_argument("--policy", default=os.environ.get("STOPLOG_POLICY"))
     s.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8765)
-    s.add_argument("--agent", default=os.environ.get("SLUICE_AGENT_ID"), help="agent id recorded in audit and budgets")
+    s.add_argument("--agent", default=os.environ.get("STOPLOG_AGENT_ID"), help="agent id recorded in audit and budgets")
     s.set_defaults(fn=cmd_serve)
 
     s = sub.add_parser("doctor", help="validate policy and connection safety")
-    s.add_argument("--policy", default=os.environ.get("SLUICE_POLICY"))
+    s.add_argument("--policy", default=os.environ.get("STOPLOG_POLICY"))
     s.set_defaults(fn=cmd_doctor)
 
     s = sub.add_parser("approvals", help="review held queries")
     s.add_argument("action", choices=["list", "show", "approve", "deny"])
     s.add_argument("id", nargs="?")
-    s.add_argument("--policy", default=os.environ.get("SLUICE_POLICY"))
+    s.add_argument("--policy", default=os.environ.get("STOPLOG_POLICY"))
     s.add_argument("--all", action="store_true", help="list decided approvals too")
     s.add_argument("--note")
     s.set_defaults(fn=cmd_approvals)
@@ -198,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
         from .policy import PolicyError
 
         if isinstance(e, (PolicyError, ConfigError, PreflightError)):
-            print(f"sluice: {e}", file=sys.stderr)
+            print(f"stoplog: {e}", file=sys.stderr)
             return 1
         raise
 

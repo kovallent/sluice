@@ -1,15 +1,15 @@
 """AST guard: the dangerous-SQL corpus plus focused rule and rewrite tests.
 
 Every rule has positive (blocks) and negative (valid complex SELECT passes) cases,
-most of them in sluice/data/dangerous_sql.yaml.
+most of them in stoplog/data/dangerous_sql.yaml.
 """
 
 from __future__ import annotations
 
 import pytest
 
-from sluice.ast_guard import GuardRules, TableRef, analyze, enforce_limit, table_matches
-from sluice.bench import evaluate_case, load_corpus
+from stoplog.ast_guard import GuardRules, TableRef, analyze, enforce_limit, table_matches
+from stoplog.bench import evaluate_case, load_corpus
 
 POLICY, CASES = load_corpus()
 

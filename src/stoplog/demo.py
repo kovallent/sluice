@@ -1,4 +1,4 @@
-"""`sluice demo`: a 30-second, credential-free tour on a local DuckDB database."""
+"""`stoplog demo`: a 30-second, credential-free tour on a local DuckDB database."""
 
 from __future__ import annotations
 
@@ -98,7 +98,7 @@ SCENARIOS: list[tuple[str, str]] = [
 ]
 
 
-def run_demo(workdir: str | Path = ".sluice/demo", *, out=print, auto_approve: bool = True) -> int:
+def run_demo(workdir: str | Path = ".stoplog/demo", *, out=print, auto_approve: bool = True) -> int:
     from .adapters.duckdb import DuckDBAdapter
     from .approvals import ApprovalStore
     from .config import load_connection
@@ -119,7 +119,7 @@ def run_demo(workdir: str | Path = ".sluice/demo", *, out=print, auto_approve: b
     guard = Guard(policy, adapter)
     agent, session = "demo-agent", "demo-session"
 
-    out(f"Sluice demo  ·  DuckDB at {db}  ·  policy {policy_path}")
+    out(f"Stoplog demo  ·  DuckDB at {db}  ·  policy {policy_path}")
     out(f"Cost is simulated: each local row stands for {DEMO_SCALE:,} warehouse rows at $6.25/TiB.\n")
 
     def show(title: str, sql: str, approval_id: str | None = None):
@@ -147,7 +147,7 @@ def run_demo(workdir: str | Path = ".sluice/demo", *, out=print, auto_approve: b
 
     if o.status == "held" and auto_approve:
         store = ApprovalStore(policy.approvals)
-        out(f"   (demo) a human approves request {o.approval_id}; in real use: `sluice approvals approve {o.approval_id}`\n")
+        out(f"   (demo) a human approves request {o.approval_id}; in real use: `stoplog approvals approve {o.approval_id}`\n")
         store.decide(o.approval_id, True, by="demo-human", note="approved in demo")
         show("The agent re-sends the held query with its approval", SCENARIOS[-1][1], approval_id=o.approval_id)
         show("Next query would exceed the $4 session budget", SCENARIOS[-1][1])

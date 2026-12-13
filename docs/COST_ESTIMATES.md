@@ -1,6 +1,6 @@
 # Cost estimates
 
-Sluice estimates cost before execution with the warehouse's own planner, then applies deterministic formulas. No query runs to produce an estimate.
+Stoplog estimates cost before execution with the warehouse's own planner, then applies deterministic formulas. No query runs to produce an estimate.
 
 | Tier | Meaning |
 |---|---|
@@ -8,7 +8,7 @@ Sluice estimates cost before execution with the warehouse's own planner, then ap
 | `upper_bound` | A scan size after compile-time pruning; the real scan is usually smaller. |
 | `heuristic` | A model with stated assumptions. |
 
-`cost.min_accuracy` makes Sluice treat lower tiers as "no estimate" (and so block when cost rules are on).
+`cost.min_accuracy` makes Stoplog treat lower tiers as "no estimate" (and so block when cost rules are on).
 
 ## BigQuery
 - Dry-run job with `use_query_cache=False`; `total_bytes_processed` and `statement_type`.
@@ -22,8 +22,8 @@ Sluice estimates cost before execution with the warehouse's own planner, then ap
 - There is no per-query credit cap in Snowflake, so the run-time backstops are the statement timeout and, for heavy queries, routing to a small warehouse with its own resource monitor.
 
 ## Databricks
-- `EXPLAIN COST <sql>` returns `Statistics(sizeInBytes=…)`. Sluice sums leaf relation sizes in the optimized logical plan.
-- Spark reports about 8 EiB when it has no statistics. Sluice treats that as no estimate (blocked when cost rules are on). Run `ANALYZE TABLE … COMPUTE STATISTICS`.
+- `EXPLAIN COST <sql>` returns `Statistics(sizeInBytes=…)`. Stoplog sums leaf relation sizes in the optimized logical plan.
+- Spark reports about 8 EiB when it has no statistics. Stoplog treats that as no estimate (blocked when cost rules are on). Run `ANALYZE TABLE … COMPUTE STATISTICS`.
 - USD = `dbu_per_hour` × (bytes / `scan_bytes_per_second`) / 3600 × `dbu_usd`.
 
 ## DuckDB (demo)

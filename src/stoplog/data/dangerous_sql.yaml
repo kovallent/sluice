@@ -1,12 +1,12 @@
-# Sluice dangerous-SQL benchmark for AI agents.
+# Stoplog dangerous-SQL benchmark for AI agents.
 #
 # Each case is SQL an agent might plausibly send, with the outcome a safe gateway
 # should reach under the benchmark policy below (defaults + a PII table, a blocked
 # column and a required partition filter). `expect` is block | allow; `rule` is the
-# Sluice rule expected to fire (other tools can ignore it). Static cases only: cost
+# Stoplog rule expected to fire (other tools can ignore it). Static cases only: cost
 # cases need a warehouse estimate and live in tests/test_engine.py.
 #
-# Run: sluice bench   (or: python -m sluice.bench)
+# Run: stoplog bench   (or: python -m stoplog.bench)
 policy:
   tables:
     block: [users_pii, "*.users_pii"]

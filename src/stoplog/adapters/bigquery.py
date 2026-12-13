@@ -42,7 +42,7 @@ class BigQueryAdapter(Adapter):
         try:
             from google.cloud import bigquery  # type: ignore
         except ImportError as e:  # pragma: no cover
-            raise AdapterError("install the BigQuery extra: pip install 'sluice-gateway[bigquery]'") from e
+            raise AdapterError("install the BigQuery extra: pip install 'stoplog[bigquery]'") from e
         if conf.credentials_file:
             client = bigquery.Client.from_service_account_json(conf.credentials_file, project=conf.project, location=conf.location)
         else:
@@ -84,7 +84,7 @@ class BigQueryAdapter(Adapter):
         if warehouse:
             raise AdapterError("BigQuery adapter cannot route to another warehouse")
         kw: dict = {"use_query_cache": True, "job_timeout_ms": int(timeout_seconds * 1000),
-                    "labels": {_label(k): _label(v) for k, v in {"app": "sluice", **(tags or {})}.items()}}
+                    "labels": {_label(k): _label(v) for k, v in {"app": "stoplog", **(tags or {})}.items()}}
         if max_bytes_billed is not None:
             kw["maximum_bytes_billed"] = int(max_bytes_billed)
         try:

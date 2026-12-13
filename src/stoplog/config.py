@@ -22,7 +22,7 @@ class _Strict(BaseModel):
 
 class DuckDBConnection(_Strict):
     type: Literal["duckdb"]
-    path: str = ".sluice/demo.duckdb"
+    path: str = ".stoplog/demo.duckdb"
     usd_per_tib: float = 6.25
     scale_factor: float = 1.0
 
@@ -31,7 +31,7 @@ class SnowflakeConnection(_Strict):
     type: Literal["snowflake"]
     account: str
     user: str
-    #: Required, no default: Sluice never falls back to a default (often admin) role.
+    #: Required, no default: Stoplog never falls back to a default (often admin) role.
     role: str
     warehouse: str
     database: str | None = None

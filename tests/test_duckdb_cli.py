@@ -6,11 +6,11 @@ import json
 
 import pytest
 
-from sluice.adapters.base import AdapterError
-from sluice.adapters.duckdb import DuckDBAdapter
-from sluice.cli import main
-from sluice.demo import create_demo_db, run_demo
-from sluice.engine import Guard
+from stoplog.adapters.base import AdapterError
+from stoplog.adapters.duckdb import DuckDBAdapter
+from stoplog.cli import main
+from stoplog.demo import create_demo_db, run_demo
+from stoplog.engine import Guard
 
 
 @pytest.fixture(scope="module")
@@ -71,8 +71,8 @@ def test_demo_runs_and_shows_every_decision(tmp_path):
 
 def test_cli_check_and_run(tmp_path, capsys, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    run_demo(tmp_path / ".sluice" / "demo", out=lambda *_: None)
-    pol = str(tmp_path / ".sluice" / "demo" / "policy.yaml")
+    run_demo(tmp_path / ".stoplog" / "demo", out=lambda *_: None)
+    pol = str(tmp_path / ".stoplog" / "demo" / "policy.yaml")
     assert main(["check", "SELECT count(*) FROM orders", "--policy", pol]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "rewritten" and "rows" not in out
@@ -91,8 +91,8 @@ def test_cli_rejects_bad_policy(tmp_path, capsys):
 
 def test_cli_approve_requires_a_terminal(tmp_path, capsys, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    run_demo(tmp_path / ".sluice" / "demo", out=lambda *_: None, auto_approve=False)
-    pol = str(tmp_path / ".sluice" / "demo" / "policy.yaml")
+    run_demo(tmp_path / ".stoplog" / "demo", out=lambda *_: None, auto_approve=False)
+    pol = str(tmp_path / ".stoplog" / "demo" / "policy.yaml")
     assert main(["approvals", "list", "--policy", pol]) == 0
     listing = capsys.readouterr().out
     approval_id = listing.split()[0]

@@ -5,7 +5,7 @@
   an upper bound on bytes read. Credits and USD are then a heuristic from warehouse
   size and a tunable scan throughput, so the estimate's tier is ``heuristic``.
 - Execution: ``STATEMENT_TIMEOUT_IN_SECONDS`` and a JSON ``QUERY_TAG`` (agent, session,
-  Sluice query id) are set on the session before every query.
+  Stoplog query id) are set on the session before every query.
 - Routing: heavy queries run on a separate connection bound to the capped warehouse.
 - Preflight: refuses admin roles and roles holding write grants (directly or through
   granted roles). There is no default role: ``role`` is required in the config.
@@ -53,11 +53,11 @@ class SnowflakeAdapter(Adapter):
         try:
             import snowflake.connector  # type: ignore
         except ImportError as e:  # pragma: no cover
-            raise AdapterError("install the Snowflake extra: pip install 'sluice-gateway[snowflake]'") from e
+            raise AdapterError("install the Snowflake extra: pip install 'stoplog[snowflake]'") from e
 
         def connect_fn(warehouse: str | None):
             kw = dict(account=conf.account, user=conf.user, role=conf.role, warehouse=warehouse or conf.warehouse,
-                      database=conf.database, schema=conf.schema_, application="sluice")
+                      database=conf.database, schema=conf.schema_, application="stoplog")
             if conf.password:
                 kw["password"] = conf.password
             if conf.private_key_file:
@@ -93,7 +93,7 @@ class SnowflakeAdapter(Adapter):
         warnings: list[str] = []
         role = (self.conf.role or "").upper()
         if not role:
-            raise PreflightError("Snowflake role is required; Sluice never uses a default role.")
+            raise PreflightError("Snowflake role is required; Stoplog never uses a default role.")
         try:
             _, rows = self._query("SELECT CURRENT_ROLE(), CURRENT_WAREHOUSE()")
         except Exception as e:
@@ -174,7 +174,7 @@ class SnowflakeAdapter(Adapter):
             cur = conn.cursor()
             try:
                 cur.execute("ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = %s", (int(timeout_seconds),))
-                cur.execute("ALTER SESSION SET QUERY_TAG = %s", (json.dumps({"app": "sluice", **(tags or {})})[:2000],))
+                cur.execute("ALTER SESSION SET QUERY_TAG = %s", (json.dumps({"app": "stoplog", **(tags or {})})[:2000],))
                 cur.execute(sql)
                 cols = [d[0] for d in (cur.description or [])]
                 rows = cur.fetchmany(max_rows + 1)

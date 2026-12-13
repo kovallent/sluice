@@ -2,7 +2,7 @@
 
 A held query is written to a file store as a pending request that carries the exact
 SQL hash, the cost estimate and the rules that fired. A human approves it out of band
-with ``sluice approvals approve <id>`` (an interactive terminal is required, so an
+with ``stoplog approvals approve <id>`` (an interactive terminal is required, so an
 agent driving a non-interactive shell cannot approve its own request). The agent then
 re-sends the same SQL with ``approval_id``. An approval is single-use, bound to the
 agent and to the SQL text, and expires.
@@ -141,7 +141,7 @@ class ApprovalStore:
         """POST the hold to the webhook. Returns an error string, or None on success."""
         if not self.rules.webhook_url:
             return None
-        body = json.dumps({"type": "sluice.approval_requested", "approval": req.to_dict()}).encode()
+        body = json.dumps({"type": "stoplog.approval_requested", "approval": req.to_dict()}).encode()
         r = urllib.request.Request(self.rules.webhook_url, data=body, headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(r, timeout=5) as resp:  # noqa: S310 (operator-configured URL)

@@ -1,4 +1,4 @@
-"""Run the dangerous-SQL benchmark against Sluice's AST guard and policy."""
+"""Run the dangerous-SQL benchmark against Stoplog's AST guard and policy."""
 
 from __future__ import annotations
 

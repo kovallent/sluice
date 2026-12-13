@@ -236,7 +236,7 @@ class Guard:
                     if err:
                         o.notes.append(f"Approval webhook failed: {err}")
                     o.notes.append(
-                        f"Held for human approval. A person must run `sluice approvals approve {req.id}`; "
+                        f"Held for human approval. A person must run `stoplog approvals approve {req.id}`; "
                         f"then re-send the same SQL with approval_id='{req.id}'."
                     )
                 self._audit("query", o, analysis=analysis, purpose=purpose, **ctx)
@@ -286,7 +286,7 @@ class Guard:
                     timeout_seconds=decision.timeout_seconds or self.policy.limits.statement_timeout_seconds,
                     max_rows=self.policy.limits.max_rows,
                     warehouse=decision.warehouse,
-                    tags={"sluice_query_id": o.query_id, "agent_id": agent_id, "session_id": session_id},
+                    tags={"stoplog_query_id": o.query_id, "agent_id": agent_id, "session_id": session_id},
                     max_bytes_billed=_backstop(estimate),
                 )
                 o.execute_ms = (time.perf_counter() - t2) * 1000
