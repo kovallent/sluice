@@ -296,14 +296,66 @@ def _check_cartesian(select: exp.Select, analysis: Analysis) -> None:
         )
 
 
+_RESTRICTING_COMPARISONS = (exp.EQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Like, exp.ILike)
+
+
+def _refs_column(node: exp.Expression | None, alias: str, column: str) -> bool:
+    """Does `node` reference alias.column in this scope (not inside a nested query)?"""
+    if node is None:
+        return False
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, exp.Column):
+            if _norm(n.name) == _norm(column) and _norm(n.table) in ("", alias):
+                return True
+            continue
+        if isinstance(n, (exp.Select, exp.Subquery, exp.SetOperation)):
+            continue  # a nested query is its own scope
+        stack.extend(n.iter_expressions())
+    return False
+
+
+def _restricts(node: exp.Expression, alias: str, column: str) -> bool:
+    """Is `node` a predicate that, whenever it is true, limits rows by `column`?
+
+    A conjunct (``AND``) restricts if any part restricts. A disjunction (``OR``)
+    restricts only if every branch restricts, so ``event_date IS NOT NULL OR 1=1``
+    does not count. A comparison counts when the column is on one side only, so
+    ``event_date = event_date`` does not count. ``NOT``, ``<>`` and ``IS NOT NULL``
+    keep almost every row and do not count.
+    """
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.And):
+        return any(_restricts(c, alias, column) for c in node.flatten())
+    if isinstance(node, exp.Or):
+        return all(_restricts(c, alias, column) for c in node.flatten())
+    if isinstance(node, _RESTRICTING_COMPARISONS):
+        left = _refs_column(node.this, alias, column)
+        right = _refs_column(node.expression, alias, column)
+        return left != right
+    if isinstance(node, exp.Between):
+        return (
+            _refs_column(node.this, alias, column)
+            and not _refs_column(node.args.get("low"), alias, column)
+            and not _refs_column(node.args.get("high"), alias, column)
+        )
+    if isinstance(node, exp.In):
+        others = [v for k, v in node.args.items() if k != "this" and isinstance(v, exp.Expression)]
+        others += list(node.expressions)
+        return _refs_column(node.this, alias, column) and not any(_refs_column(o, alias, column) for o in others)
+    if isinstance(node, exp.Is):
+        return isinstance(node.expression, exp.Null) and _refs_column(node.this, alias, column)
+    return False
+
+
 def _where_refs(select: exp.Select, alias: str, column: str) -> bool:
+    """True if the WHERE clause restricts rows by `column` (see `_restricts`)."""
     where = select.args.get("where")
     if where is None:
         return False
-    for col in where.find_all(exp.Column):
-        if _norm(col.name) == _norm(column) and _norm(col.table) in ("", alias):
-            return True
-    return False
+    return _restricts(where.this, alias, column)
 
 
 def analyze(sql: str, dialect: str, rules: GuardRules | None = None) -> Analysis:
@@ -509,7 +561,8 @@ def _check_scope(scope: Scope, a: Analysis, rules: GuardRules) -> None:
                 if not any(_where_refs(expr, alias, c) for c in cols):
                     a.block(
                         "required_filter",
-                        f"Queries on '{ref.qualified}' must filter on {' or '.join(cols)} in WHERE.",
+                        f"Queries on '{ref.qualified}' must filter on {' or '.join(cols)} in WHERE, "
+                        "in a condition every returned row must meet (an OR counts only if each branch filters on it).",
                     )
 
 

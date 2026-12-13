@@ -41,6 +41,6 @@ The agent id is set by the operator (`--agent` / `STOPLOG_AGENT_ID`), never by t
 
 - MCP-only: agents with other credentials can bypass Stoplog.
 - Column rules match unqualified columns conservatively: a blocked column name blocks the query if any table in the same scope has that blocked column.
-- Required filters are satisfied by any WHERE predicate that references the column; the predicate's selectivity is not checked.
+- A required filter must be a condition every returned row meets: a comparison, `BETWEEN`, `IN` or `IS NULL` on the column, joined to the rest of WHERE by `AND`. An `OR` counts only if each branch filters on the column, so `event_date IS NOT NULL OR 1=1` blocks. `NOT`, `<>` and `IS NOT NULL` do not count. The predicate's selectivity is not checked: `event_date > '1900-01-01'` still passes.
 - Cost estimates for Snowflake and Databricks are heuristics; tune the throughput settings from query history.
-- No HTTP authentication on the streamable-HTTP transport.
+- Streamable HTTP uses one shared bearer token (`STOPLOG_HTTP_TOKEN`), required off loopback. There are no per-user tokens or OAuth, and TLS is up to a reverse proxy.

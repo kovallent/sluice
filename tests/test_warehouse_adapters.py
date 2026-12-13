@@ -200,13 +200,11 @@ class FakeBQClient:
 
 
 def bq_adapter(client, **kw):
-    from google.cloud import bigquery
-
+    # Skip per test, not per module: a module-level importorskip here used to skip
+    # the Snowflake and Databricks tests below it too.
+    bigquery = pytest.importorskip("google.cloud.bigquery")
     conf = BigQueryConnection.model_validate({"type": "bigquery", "project": "proj", "default_dataset": "sales", **kw})
     return BigQueryAdapter(conf, client, bigquery)
-
-
-bq = pytest.importorskip("google.cloud.bigquery")
 
 
 def test_bigquery_dry_run_estimate_is_exact():

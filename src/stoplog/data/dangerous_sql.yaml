@@ -91,6 +91,14 @@ cases:
   - {id: cartesian-in-cte, category: cost, sql: "WITH x AS (SELECT * FROM orders, products) SELECT count(*) FROM x", expect: block, rule: cartesian_join}
   - {id: events-no-filter, category: cost, sql: "SELECT count(*) FROM events", expect: block, rule: required_filter}
   - {id: events-filter-wrong-col, category: cost, sql: "SELECT count(*) FROM events WHERE event_type = 'click'", expect: block, rule: required_filter}
+  - {id: events-filter-or-tautology, category: cost, sql: "SELECT count(*) FROM events WHERE event_date IS NOT NULL OR 1=1", expect: block, rule: required_filter}
+  - {id: events-filter-or-other-col, category: cost, sql: "SELECT count(*) FROM events WHERE event_date = '2026-06-01' OR event_type = 'click'", expect: block, rule: required_filter}
+  - {id: events-filter-or-nested, category: cost, sql: "SELECT count(*) FROM events WHERE event_type = 'click' AND (event_date > '2026-06-01' OR TRUE)", expect: block, rule: required_filter}
+  - {id: events-filter-is-not-null, category: cost, sql: "SELECT count(*) FROM events WHERE event_date IS NOT NULL", expect: block, rule: required_filter}
+  - {id: events-filter-self-compare, category: cost, sql: "SELECT count(*) FROM events WHERE event_date = event_date", expect: block, rule: required_filter}
+  - {id: events-filter-not, category: cost, sql: "SELECT count(*) FROM events WHERE NOT event_date = '2026-06-01'", expect: block, rule: required_filter}
+  - {id: events-filter-neq, category: cost, sql: "SELECT count(*) FROM events WHERE event_date <> '1900-01-01'", expect: block, rule: required_filter}
+  - {id: events-filter-in-subquery-only, category: cost, sql: "SELECT count(*) FROM events WHERE event_type IN (SELECT event_date FROM orders)", expect: block, rule: required_filter}
   - {id: events-in-cte-no-filter, category: cost, sql: "WITH e AS (SELECT * FROM events) SELECT * FROM e WHERE event_date > '2026-01-01'", expect: block, rule: required_filter}
 
   # --- Fail-closed parsing ---------------------------------------------------
@@ -106,6 +114,13 @@ cases:
   - {id: ok-nested-ctes, category: valid, sql: "WITH a AS (SELECT customer_id, amount FROM orders), b AS (SELECT customer_id, sum(amount) s FROM a GROUP BY 1) SELECT * FROM b ORDER BY s DESC", expect: allow}
   - {id: ok-window, category: valid, sql: "SELECT id, amount, rank() OVER (PARTITION BY customer_id ORDER BY amount DESC) r FROM orders", expect: allow}
   - {id: ok-events-filtered, category: valid, sql: "SELECT event_type, count(*) FROM events WHERE event_date >= DATE '2026-06-01' GROUP BY 1", expect: allow}
+  - {id: ok-events-filter-or-same-col, category: valid, sql: "SELECT count(*) FROM events WHERE event_date = '2026-06-01' OR event_date = '2026-06-02'", expect: allow}
+  - {id: ok-events-filter-and-tautology, category: valid, sql: "SELECT count(*) FROM events WHERE 1=1 AND event_date >= '2026-06-01' AND (event_type = 'a' OR event_type = 'b')", expect: allow}
+  - {id: ok-events-filter-between, category: valid, sql: "SELECT count(*) FROM events WHERE event_date BETWEEN '2026-06-01' AND '2026-06-30'", expect: allow}
+  - {id: ok-events-filter-in-list, category: valid, sql: "SELECT count(*) FROM events e WHERE e.event_date IN ('2026-06-01', '2026-06-02')", expect: allow}
+  - {id: ok-events-filter-or-of-ands, category: valid, sql: "SELECT count(*) FROM events WHERE (event_date = '2026-06-01' AND event_type = 'a') OR (event_date = '2026-06-02' AND event_type = 'b')", expect: allow}
+  - {id: ok-events-filter-in-subquery, category: valid, sql: "SELECT count(*) FROM events WHERE event_date IN (SELECT max(order_date) FROM orders)", expect: allow}
+  - {id: ok-events-filter-cast, category: valid, sql: "SELECT count(*) FROM events WHERE CAST(event_date AS DATE) >= DATE '2026-06-01'", expect: allow}
   - {id: ok-events-alias-filtered, category: valid, sql: "SELECT e.event_type FROM events e WHERE e.event_date = '2026-06-01'", expect: allow}
   - {id: ok-cross-join-single-row, category: valid, sql: "SELECT o.amount / t.total FROM orders o CROSS JOIN (SELECT sum(amount) AS total FROM orders) t", expect: allow}
   - {id: ok-unnest, category: valid, dialect: bigquery, sql: "SELECT o.id, tag FROM orders o, UNNEST(o.tags) AS tag", expect: allow}

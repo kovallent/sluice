@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import threading
 import time
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ class Reservation:
     session_id: str
     usd: float
     ts: float
+    id: str = ""
     settled: bool = False
 
 
@@ -33,7 +35,9 @@ class BudgetTracker:
         self._clock = clock
         self._lock = threading.Lock()
         self._session: dict[str, float] = {}
-        # agent_id -> list of (ts, usd) inside the rolling window
+        # agent_id -> list of [ts, usd, reservation_id] inside the rolling window.
+        # State files written before reservation ids existed hold [ts, usd]; those
+        # entries still count toward the window but can no longer be settled.
         self._agent: dict[str, list[list[float]]] = {}
         self._path = Path(rules.state_file) if rules.state_file else None
         self._load()
@@ -103,22 +107,24 @@ class BudgetTracker:
             if over:
                 return None, over
             now = self._clock()
+            rid = secrets.token_hex(8)
             self._session[session_id] = self._session.get(session_id, 0.0) + usd
-            self._agent.setdefault(agent_id, []).append([now, usd])
+            self._agent.setdefault(agent_id, []).append([now, usd, rid])
             self._save()
-            return Reservation(agent_id, session_id, usd, now), None
+            return Reservation(agent_id, session_id, usd, now, rid), None
 
     def settle(self, res: Reservation, actual_usd: float | None) -> None:
         """Replace the reserved amount with the actual one (None keeps the estimate)."""
-        if res.settled or actual_usd is None:
-            res.settled = True
-            return
         with self._lock:
+            if res.settled:
+                return
+            res.settled = True
+            if actual_usd is None:
+                return
             delta = actual_usd - res.usd
             self._session[res.session_id] = max(0.0, self._session.get(res.session_id, 0.0) + delta)
             for e in self._agent.get(res.agent_id, []):
-                if e[0] == res.ts and abs(e[1] - res.usd) < 1e-12:
+                if len(e) > 2 and e[2] == res.id:
                     e[1] = actual_usd
                     break
-            res.settled = True
             self._save()
