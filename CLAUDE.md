@@ -1,6 +1,6 @@
 # Stoplog: rules for Claude Code
 
-Stoplog is an open-source (Apache 2.0) MCP gateway that governs SQL from AI agents to data warehouses. The product spec and decisions live in the separate `kovallent/sluice-claude-brain` repository.
+Stoplog is an open-source (Apache 2.0) MCP gateway that governs SQL from AI agents to data warehouses. The product spec and decisions live in the separate `kovallent/stoplog-claude-brain` repository.
 
 ## Security invariants (never violate)
 1. **Fail closed.** If sqlglot cannot parse the SQL, a dry run errors, an estimate is missing while a cost rule is on, a policy is ambiguous, or anything raises, block. Never fall back to a text check that can pass.

@@ -20,7 +20,7 @@ Status: **v0.1, alpha.** Licensed under [Apache 2.0](LICENSE).
 ## Quickstart (30 seconds, no credentials)
 
 ```bash
-pip install "git+https://github.com/kovallent/sluice"
+pip install "git+https://github.com/kovallent/stoplog"
 stoplog demo
 ```
 
