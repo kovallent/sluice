@@ -253,6 +253,28 @@ class Guard:
                 self.policy, analysis, estimate, sql=run_sql, rewritten=rewritten,
                 approved=approved, can_route=self.adapter.supports_routing,
             )
+            if decision.action == Action.ROUTE and estimate is not None:
+                # The estimate priced the default warehouse. Re-price it for the routing
+                # warehouse (its own type and size) and decide again on that figure.
+                try:
+                    routed = self.adapter.estimate_on_warehouse(estimate, decision.warehouse)
+                except Exception as e:
+                    routed = CostEstimate.failed(self.adapter.name, f"{type(e).__name__}: {e}")
+                if not isinstance(routed, CostEstimate) or routed.error or not routed.ok:
+                    why = routed.error if isinstance(routed, CostEstimate) and routed.error else "no usable estimate"
+                    self._finish(o, "blocked", [Finding("dry_run_error", f"Could not price the routing warehouse; blocked (fail-closed): {why}")])
+                    self._audit("query", o, analysis=analysis, purpose=purpose, **ctx)
+                    return o
+                if routed is not estimate:
+                    if estimate.usd is not None and (routed.usd is None or routed.usd < estimate.usd):
+                        routed = CostEstimate(bytes=routed.bytes, usd=estimate.usd, accuracy=routed.accuracy, source=routed.source,
+                                              details=routed.details, statement_type=routed.statement_type)
+                    estimate = routed
+                    o.estimate = _estimate_dict(estimate)
+                    decision = cost_decision(
+                        self.policy, analysis, estimate, sql=run_sql, rewritten=rewritten,
+                        approved=approved, can_route=self.adapter.supports_routing,
+                    )
             o.budget = self.budgets.snapshot(agent_id, session_id) if self.policy.budgets.active else None
 
             if decision.action == Action.BLOCK:

@@ -239,6 +239,62 @@ def test_query_tag_and_timeout_reach_query_history(ro):
     assert str(rows[0][1]) == "45", rows
 
 
+def test_estimate_reads_the_real_warehouse(snowflake_engine, ro):
+    """SHOW WAREHOUSES on a real account gives the type, size and generation the
+    credit model needs, for the default and the routing warehouse."""
+    e = ro.estimate(f"SELECT SUM(amount) FROM {T}.ORDERS")
+    assert e.ok, e.error
+    d = e.details
+    assert d["warehouse_type"] == "STANDARD" and d["actual_size"] == "X-SMALL", d
+    assert d["generation"] in ("gen1", "gen2", "unknown (priced as gen2)"), d
+    routed = ro.estimate_on_warehouse(e, snowflake_engine.capped_warehouse)
+    assert routed.ok and routed.usd >= e.usd and routed.details["routed"]["warehouse_type"] == "STANDARD"
+    report = os.environ.get("STOPLOG_LIVE_REPORT_DIR")
+    if report:
+        Path(report).mkdir(parents=True, exist_ok=True)
+        (Path(report) / "snowflake-warehouses.json").write_text(json.dumps({"default": d, "routed": routed.details["routed"]}, indent=2, default=str))
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write("\n### Snowflake warehouses as priced\n\n| warehouse | type | size | generation | credit multiplier |\n|---|---|---|---|---|\n")
+            for w in (d, routed.details["routed"]):
+                f.write(f"| {w['warehouse']} | {w['warehouse_type']} | {w['actual_size']} | {w['generation']} | {w['credit_multiplier']} |\n")
+
+
+ADAPTIVE_WH = os.environ.get("SNOWFLAKE_ADAPTIVE_WAREHOUSE", "STOPLOG_ADAPTIVE_WH")
+
+
+def test_adaptive_warehouse_is_blocked_while_cost_rules_are_on(snowflake_engine, tmp_path):
+    """With the optional adaptive warehouse from tests/live/snowflake/adaptive.sql, a
+    query on it is blocked. Without it, the same path must block a warehouse that does
+    not exist (fail-closed), and the report says adaptive was not covered. Nothing runs
+    on either: the estimate is compile-only and SHOW WAREHOUSES is metadata."""
+    ad = snowflake_engine.make("ro", warehouse=ADAPTIVE_WH)
+    try:
+        try:
+            ad._warehouse_row(ADAPTIVE_WH)
+            exists = True
+        except AdapterError:
+            exists = False
+        sql = f"SELECT COUNT(*) AS n FROM {T}.CUSTOMERS"
+        e = ad.estimate(sql)
+        assert not e.ok, e
+        o = Guard(make_policy(tmp_path), ad).run(sql, agent_id="live", session_id="adaptive")
+        assert o.status == "blocked" and not o.executed, o.to_dict()
+        if exists:
+            assert "ADAPTIVE" in e.error and "ADAPTIVE" in o.reasons[0]["message"], (e.error, o.reasons)
+            assert any("ADAPTIVE" in w for w in ad.preflight())
+        else:
+            print(f"::warning::{ADAPTIVE_WH} does not exist, so the adaptive block was checked with mocks only; "
+                  "run tests/live/snowflake/adaptive.sql to cover it live")
+        report = os.environ.get("STOPLOG_LIVE_REPORT_DIR")
+        if report:
+            Path(report).mkdir(parents=True, exist_ok=True)
+            (Path(report) / "snowflake-adaptive.json").write_text(json.dumps(
+                {"adaptive_warehouse_exists": exists, "estimate_error": e.error, "status": o.status}, indent=2))
+    finally:
+        ad.close()
+
+
 def test_routed_query_runs_on_the_capped_warehouse(snowflake_engine, ro):
     capped = snowflake_engine.capped_warehouse
     r = ro.execute(f"SELECT COUNT(*) AS n FROM {T}.CUSTOMERS", timeout_seconds=60, max_rows=1, warehouse=capped,
@@ -358,8 +414,10 @@ def test_cost_estimate_accuracy(ro):
             "execution_seconds": exec_s,
             "elapsed_seconds": (h.get("TOTAL_ELAPSED_TIME") or 0) / 1000.0,
             "warehouse_size": h.get("WAREHOUSE_SIZE"),
-            # Marginal compute on a running X-Small (1 credit/hour), at the configured $/credit.
-            "actual_usd_marginal": round(exec_s / 3600.0 * ro.conf.credit_usd, 6),
+            "generation": est.details.get("generation"),
+            # Marginal compute on a running X-Small (1 credit/hour), at the configured $/credit
+            # times the generation multiplier the estimate assumed (1.0 on generation 1).
+            "actual_usd_marginal": round(exec_s / 3600.0 * ro.conf.credit_usd * est.details.get("credit_multiplier", 1.0), 6),
             "throughput_bytes_per_s": round(scanned / exec_s) if exec_s > 0.5 else None,
             "plan_global_stats": json.loads(raw_plan).get("GlobalStats"),
             "table_scans": scans,
