@@ -566,7 +566,6 @@ def starrocks_engine() -> Engine:
         f"CREATE TABLE stoplog_test.users_pii (customer_id INT, ssn VARCHAR(9)) DUPLICATE KEY(customer_id) DISTRIBUTED BY HASH(customer_id) BUCKETS 1 {props}",
         "INSERT INTO stoplog_test.users_pii SELECT id, lpad(CAST(id AS VARCHAR), 9, '0') FROM stoplog_test.orders WHERE id <= 100",
         f"CREATE TABLE stoplog_test.scratch (x INT) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 {props}",
-        "ANALYZE FULL TABLE stoplog_test.orders", "ANALYZE FULL TABLE stoplog_test.customers", "ANALYZE FULL TABLE stoplog_test.users_pii",
         "DROP USER IF EXISTS stoplog_ro", "DROP USER IF EXISTS stoplog_rw", "DROP ROLE IF EXISTS stoplog_writer",
         f"CREATE USER stoplog_ro IDENTIFIED BY '{RO_PASSWORD}'",
         f"CREATE USER stoplog_rw IDENTIFIED BY '{RW_PASSWORD}'",
@@ -587,7 +586,26 @@ def starrocks_engine() -> Engine:
             raise RuntimeError("row counts not reported yet")
         return True
 
-    _wait(stats_ready, "starrocks statistics", timeout=180)
+    _wait(stats_ready, "starrocks row counts", timeout=180)
+    # Collect column statistics only now: an ANALYZE run before the row counts arrive
+    # records an empty table, and the optimizer then plans aggregates over orders as free.
+    for t in ("orders", "customers", "users_pii"):
+        cur.execute(f"ANALYZE FULL TABLE stoplog_test.{t} WITH SYNC MODE")
+        cur.fetchall()
+
+    def plan_ready():
+        from stoplog.adapters.starrocks import parse_explain_costs
+
+        cur.execute(
+            "EXPLAIN COSTS SELECT customer_id, SUM(amount) AS total FROM stoplog_test.orders "
+            "GROUP BY customer_id ORDER BY customer_id"
+        )
+        scans = parse_explain_costs("\n".join(str(r[0]) for r in cur.fetchall()))["scans"]
+        if not scans or any((s["rows"] or 0) < 200000 or not s["width"] for s in scans):
+            raise RuntimeError(f"aggregate plan not costed yet: {scans}")
+        return True
+
+    _wait(plan_ready, "starrocks statistics", timeout=180)
     conn.close()
 
     users = {"admin": ("root", ""), "ro": ("stoplog_ro", RO_PASSWORD), "rw": ("stoplog_rw", RW_PASSWORD)}
