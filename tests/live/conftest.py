@@ -754,6 +754,10 @@ def starrocks_engine() -> Engine:
         f"CREATE TABLE stoplog_test.orders (id INT, customer_id INT, amount DECIMAL(10,2), order_date DATE) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 4 {props}",
         "INSERT INTO stoplog_test.orders SELECT generate_series, generate_series % 100, generate_series % 977, date_add('2026-01-01', generate_series % 300) "
         "FROM TABLE(generate_series(1, 200000))",
+        # Partitioned by month and bucketed by id, so a filter can prune partitions and tablets.
+        f"CREATE TABLE stoplog_test.orders_p (id INT, customer_id INT, amount DECIMAL(10,2), order_date DATE) DUPLICATE KEY(id) "
+        f"PARTITION BY date_trunc('month', order_date) DISTRIBUTED BY HASH(id) BUCKETS 4 {props}",
+        "INSERT INTO stoplog_test.orders_p SELECT * FROM stoplog_test.orders",
         f"CREATE TABLE stoplog_test.customers (customer_id INT, name VARCHAR(50), email VARCHAR(100)) DUPLICATE KEY(customer_id) DISTRIBUTED BY HASH(customer_id) BUCKETS 1 {props}",
         "INSERT INTO stoplog_test.customers SELECT id, concat('name ', id), concat('c', id, '@example.com') FROM stoplog_test.orders WHERE id <= 100",
         f"CREATE TABLE stoplog_test.users_pii (customer_id INT, ssn VARCHAR(9)) DUPLICATE KEY(customer_id) DISTRIBUTED BY HASH(customer_id) BUCKETS 1 {props}",
@@ -784,7 +788,7 @@ def starrocks_engine() -> Engine:
     # records an empty table, and the optimizer then plans aggregates over orders as free.
     # On a freshly started cluster the statistics service takes a while to come up, and
     # ANALYZE fails until it does, so retry until every table has a successful job.
-    tables = ("orders", "customers", "users_pii")
+    tables = ("orders", "orders_p", "customers", "users_pii")
 
     def analyzed():
         for t in tables:
@@ -892,7 +896,9 @@ def starrocks_engine() -> Engine:
         return {"bytes": total("BytesRead"), "rows": total("RawRowsRead"), "query_id": qid,
                 "profile_lines": lines[:40], "source": "query profile: BytesRead (rows: RawRowsRead)"}
 
-    ACCURACY["starrocks"] = (measure, accuracy_probes("stoplog_test.orders"))
+    ACCURACY["starrocks"] = (measure, {**accuracy_probes("stoplog_test.orders"), **{
+        f"partitioned-{k}": v for k, v in accuracy_probes("stoplog_test.orders_p").items()
+        if k in ("point-lookup", "one-day", "one-month")}})
 
     return Engine("starrocks", make, scratch_count, debug=debug, sql={
         "big": "SELECT * FROM stoplog_test.orders",
@@ -958,7 +964,7 @@ def dremio_engine() -> Engine:
         return probe._query(sql)
 
     digits = "(VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)) AS t(d)"
-    for t in ("digits", "orders", "customers", "users_pii", "scratch"):
+    for t in ("digits", "orders", "orders_p", "customers", "users_pii", "scratch"):
         run_admin(f"DROP TABLE IF EXISTS $scratch.{t}")
     for stmt in [
         f"CREATE TABLE $scratch.digits AS SELECT d FROM {digits}",
@@ -966,6 +972,7 @@ def dremio_engine() -> Engine:
         "MOD(a.d + 10*b.d, 100) AS customer_id, CAST(MOD(a.d + 10*b.d + 100*c.d, 977) AS DECIMAL(10,2)) AS amount, "
         "DATE_ADD(DATE '2026-01-01', CAST(b.d * 30 + c.d AS INT)) AS order_date "
         "FROM $scratch.digits a, $scratch.digits b, $scratch.digits c, $scratch.digits e, $scratch.digits f, $scratch.digits g WHERE g.d < 2",
+        "CREATE TABLE $scratch.orders_p PARTITION BY (order_date) AS SELECT * FROM $scratch.orders",
         "CREATE TABLE $scratch.customers AS SELECT id AS customer_id, CONCAT('name ', CAST(id AS VARCHAR)) AS name, "
         "CONCAT('c', CAST(id AS VARCHAR), '@example.com') AS email FROM $scratch.orders WHERE id <= 100",
         "CREATE TABLE $scratch.users_pii AS SELECT id AS customer_id, LPAD(CAST(id AS VARCHAR), 9, '0') AS ssn FROM $scratch.orders WHERE id <= 100",
@@ -999,8 +1006,10 @@ def dremio_engine() -> Engine:
         nrows = next((job[k] for k in ("rows_scanned", "input_records") if job.get(k) is not None), None)
         return {"bytes": int(nbytes or 0), "rows": nrows, "job": job, "source": "sys.jobs_recent"}
 
-    ACCURACY["dremio"] = (measure, accuracy_probes("$scratch.orders", lit=lambda d: f"DATE '{d}'", day="2026-01-05",
-                                                    month=("2026-01-01", "2026-02-01")))
+    probes = accuracy_probes("$scratch.orders", lit=lambda d: f"DATE '{d}'", day="2026-01-05", month=("2026-01-01", "2026-02-01"))
+    part = accuracy_probes("$scratch.orders_p", lit=lambda d: f"DATE '{d}'", day="2026-01-05", month=("2026-01-01", "2026-02-01"))
+    probes.update({f"partitioned-{k}": part[k] for k in ("point-lookup", "one-day", "one-month")})
+    ACCURACY["dremio"] = (measure, probes)
 
     return Engine("dremio", make, scratch_count, {
         "big": "SELECT * FROM $scratch.orders",
