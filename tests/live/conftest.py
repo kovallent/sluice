@@ -820,6 +820,18 @@ def starrocks_engine() -> Engine:
         return True
 
     _wait(plan_ready, "starrocks statistics", timeout=180)
+
+    # Backends report tablet row counts to the frontend periodically; the estimate's
+    # pruning bound needs them, and falls back to the whole table while they are 0.
+    # Give them a while, but do not fail: the accuracy report records which bound was used.
+    deadline = time.time() + 150
+    while time.time() < deadline:
+        cur.execute("SHOW PARTITIONS FROM stoplog_test.orders_p")
+        names = [str(d[0]).lower() for d in cur.description]
+        rows = cur.fetchall()
+        if "rowcount" in names and sum(int(r[names.index("rowcount")] or 0) for r in rows) >= 200000:
+            break
+        time.sleep(5)
     conn.close()
 
     users = {"admin": ("root", ""), "ro": ("stoplog_ro", RO_PASSWORD), "rw": ("stoplog_rw", RW_PASSWORD)}
