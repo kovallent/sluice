@@ -89,7 +89,12 @@ def adapter_for(request):
     def get(name: str):
         if name not in _adapters:
             eng = request.getfixturevalue(f"{name}_engine")
-            _adapters[name] = eng.make("ro")
+            adapter = eng.make("ro")
+            # The test passes when the server refuses a probe, so first prove the
+            # adapter can run a plain query at all (a broken login would pass them all).
+            assert adapter.execute("SELECT 1 AS a, 2 AS b" + (ORACLE_SUFFIX if name == "oracle" else ""),
+                                   timeout_seconds=60, max_rows=1).columns, name
+            _adapters[name] = adapter
         return _adapters[name]
     yield get
 

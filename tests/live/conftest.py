@@ -800,6 +800,17 @@ class SnowflakeEnv:
     schema: str
 
 
+def _pem_private_key(text: str) -> str:
+    """The key as PEM. A secret pasted as the bare base64 body (without the BEGIN and
+    END lines, as the public key is pasted into setup.sql) is wrapped back into PEM."""
+    text = text.strip().replace("\r\n", "\n")
+    if "-----BEGIN" in text:
+        return text + "\n"
+    body = "".join(text.split())
+    lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+    return "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n"
+
+
 @pytest.fixture(scope="session")
 def snowflake_engine(tmp_path_factory) -> SnowflakeEnv:
     """Needs SNOWFLAKE_ACCOUNT and SNOWFLAKE_PRIVATE_KEY (PEM text) or
@@ -819,7 +830,7 @@ def snowflake_engine(tmp_path_factory) -> SnowflakeEnv:
     if not key_file:
         path = tmp_path_factory.mktemp("snowflake") / "key.p8"
         path.touch(mode=0o600)
-        path.write_text(key_text.strip() + "\n")
+        path.write_text(_pem_private_key(key_text))
         key_file = str(path)
     user = os.environ.get("SNOWFLAKE_USER", "STOPLOG_CI")
     warehouse = os.environ.get("SNOWFLAKE_WAREHOUSE", "STOPLOG_WH")

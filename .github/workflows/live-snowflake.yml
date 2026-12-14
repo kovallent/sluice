@@ -55,6 +55,8 @@ jobs:
         run: |
           test -n "$SNOWFLAKE_ACCOUNT" || { echo "::error::SNOWFLAKE_ACCOUNT is not set in the snowflake-live environment"; exit 1; }
           test -n "$SNOWFLAKE_PRIVATE_KEY" || { echo "::error::SNOWFLAKE_PRIVATE_KEY is not set in the snowflake-live environment"; exit 1; }
+          # The key's shape only, never its content.
+          printf '%s\n' "$SNOWFLAKE_PRIVATE_KEY" | python -c "import sys; t = sys.stdin.read(); print('private key: %d lines; PEM header: %s' % (len(t.strip().splitlines()), [l for l in t.splitlines() if l.startswith('-----BEGIN')] or 'none (bare base64 body, wrapped by the tests)'))"
       - name: Run the Snowflake live tests
         env:
           STOPLOG_LIVE: "1"
