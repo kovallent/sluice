@@ -31,7 +31,7 @@ from pathlib import Path
 import pytest
 
 from stoplog.adapters.base import AdapterError, PreflightError
-from stoplog.adapters.databricks import _PRIVILEGES_SQL, plan_problem
+from stoplog.adapters.databricks import _PRIVILEGES_SQL, _privilege, plan_problem
 from stoplog.engine import Guard
 from tests.conftest import make_policy
 
@@ -103,13 +103,13 @@ def test_privilege_views_show_the_identitys_own_grants(databricks_engine, ro):
     every identity) and, for the decoy, its write grants."""
     schema = f"{databricks_engine.catalog}.{databricks_engine.schema}"
     rows = ro._query(_PRIVILEGES_SQL)[1]
-    mine = {(lvl, obj, p) for lvl, obj, g, p in rows if g == databricks_engine.client_ids["ro"]}
+    mine = {(lvl, obj, _privilege(p)) for lvl, obj, g, p in rows if g == databricks_engine.client_ids["ro"]}
     assert ("schema", schema, "SELECT") in mine and ("catalog", databricks_engine.catalog, "USE CATALOG") in mine, sorted(mine)
     print("grantees with write privileges visible to stoplog-ro:",
-          sorted({(lvl, obj, g, p) for lvl, obj, g, p in rows if p not in ("SELECT", "USE CATALOG", "USE SCHEMA", "EXECUTE")}))
+          sorted({(lvl, obj, g, _privilege(p)) for lvl, obj, g, p in rows if _privilege(p) not in ("SELECT", "USE CATALOG", "USE SCHEMA", "EXECUTE")}))
     rw = databricks_engine.make("rw")
     rw_rows = rw._query(_PRIVILEGES_SQL)[1]
-    assert ("schema", schema, databricks_engine.client_ids["rw"], "MODIFY") in {tuple(r) for r in rw_rows}
+    assert ("schema", schema, databricks_engine.client_ids["rw"], "MODIFY") in {(lvl, obj, g, _privilege(p)) for lvl, obj, g, p in rw_rows}
 
 
 def test_preflight_refuses_write_capable_identity(databricks_engine):
@@ -145,9 +145,9 @@ def test_write_capable_identity_really_can_write_and_read_only_cannot(databricks
 
 
 def test_sql_scripting_runs_writes_in_one_statement_and_the_adapter_refuses(databricks_engine, S):
-    """Databricks SQL scripting runs a compound `BEGIN ... END` block (and EXECUTE
-    IMMEDIATE runs a string) as one statement, so a client that sends it creates the
-    table. The adapter asks for the plan first and refuses, even as an identity that
+    """Databricks SQL scripting runs a compound `BEGIN ... END` block as one statement,
+    so a client that sends it creates the table. The adapter refuses it, and every
+    other non-query, before anything reaches the warehouse, even as an identity that
     can write."""
     name = _scratch_name()
     script = f"BEGIN CREATE TABLE {S}.{name} AS SELECT 2 AS b; SELECT 1 AS a; END"
@@ -163,16 +163,45 @@ def test_sql_scripting_runs_writes_in_one_statement_and_the_adapter_refuses(data
                 f"CREATE TABLE {S}.{name} AS SELECT 2 AS b", f"INSERT INTO {S}.scratch VALUES (1)"):
         with pytest.raises(AdapterError, match="(?i)refus"):
             rw.execute(sql, timeout_seconds=60, max_rows=1)
+        assert not rw.estimate(sql).ok
     assert not databricks_engine.table_exists(name)
     with databricks_engine.raw("ro") as ro:
         assert _run(ro, f"SELECT COUNT(*) FROM {S}.scratch")[0][0] == 0
+
+
+def test_explain_is_not_inert_on_databricks(databricks_engine, S):
+    """The first live run found that EXPLAIN of one of these created its table, which is
+    why the adapter only ever sends EXPLAIN a single parsed query. Records which forms
+    write; at least one must (otherwise this hazard is gone and the note in the adapter
+    should change)."""
+    forms = {
+        "explain-script": "EXPLAIN BEGIN CREATE TABLE {t} AS SELECT 2 AS b; SELECT 1 AS a; END",
+        "explain-execute-immediate": "EXPLAIN EXECUTE IMMEDIATE 'CREATE TABLE {t} AS SELECT 2 AS b'",
+        "explain-stacked": "EXPLAIN SELECT 1 AS a; CREATE TABLE {t} AS SELECT 2 AS b",
+        "explain-cost-stacked": "EXPLAIN COST SELECT 1 AS a; CREATE TABLE {t} AS SELECT 2 AS b",
+        "explain-ctas": "EXPLAIN CREATE TABLE {t} AS SELECT 2 AS b",
+    }
+    wrote, outcome = [], {}
+    with databricks_engine.raw("rw") as raw:
+        for label, form in forms.items():
+            name = _scratch_name()
+            try:
+                _run(raw, form.format(t=f"{S}.{name}"))
+                outcome[label] = "ran"
+            except Exception as e:
+                outcome[label] = f"error: {str(e)[:160]}"
+            if databricks_engine.table_exists(name):
+                wrote.append(label)
+                _run(raw, f"DROP TABLE IF EXISTS {S}.{name}")
+    print("EXPLAIN forms that created their table:", wrote, outcome)
+    assert wrote, outcome
 
 
 def test_plan_check_refuses_python_udfs_and_model_calls(ro, S):
     """A Python UDF runs code, and a SQL function that calls a model bills per token;
     neither shows in EXPLAIN COST's sizes. A plain SQL function is fine."""
     assert ro.execute(f"SELECT {S}.add_one(41) AS x", timeout_seconds=60, max_rows=1).rows == [[42]]
-    for sql, why in ((f"SELECT {S}.py_add_one(id) AS x FROM {S}.customers", r"(?i)python"),
+    for sql, why in ((f"SELECT {S}.py_add_one(customer_id) AS x FROM {S}.customers", r"(?i)python"),
                      (f"SELECT {S}.ask_model('hello') AS x", r"(?i)ai_query"),
                      ("SELECT ai_query('databricks-meta-llama-3-3-70b-instruct', 'hello') AS x", r"(?i)ai_query")):
         plan = ro._plan(sql, cost=False)
@@ -238,12 +267,15 @@ def test_statement_timeout_stops_the_query_on_the_server(databricks_engine, ro):
         ro.execute(SLOW, timeout_seconds=5, max_rows=1)
     assert time.monotonic() - start < 90
 
+    def slow_runs(entries):
+        return [e for e in entries if "range(200000)" in (e.query_text or "") and not (e.query_text or "").lstrip().upper().startswith("EXPLAIN")]
+
     def stopped(entries):
-        mine = [e for e in entries if (e.query_text or "").strip() == SLOW]
+        mine = slow_runs(entries)
         return bool(mine) and all(str(e.status).split(".")[-1] in ("CANCELED", "FAILED") for e in mine)
 
     entries = _history(databricks_engine, "ro", since_ms=since, want=stopped)
-    print([(e.query_id, e.status, e.duration, e.error_message) for e in entries if (e.query_text or "").strip() == SLOW])
+    print([(e.query_id, e.status, e.duration, (e.error_message or "")[:200]) for e in slow_runs(entries)])
 
 
 def test_a_slow_query_does_not_hold_up_other_requests(ro, S):
@@ -260,11 +292,16 @@ def test_a_slow_query_does_not_hold_up_other_requests(ro, S):
     time.sleep(8)
     start = time.monotonic()
     e = ro.estimate(f"SELECT * FROM {S}.customers")
-    cols = ro.describe_table("customers")
     took = time.monotonic() - start
+    cols = ro.describe_table("customers")
+    describe_took = time.monotonic() - start - took
     t.join(120)
+    print(f"estimate {took:.1f}s, describe {describe_took:.1f}s while the slow query ran")
     assert e.ok and cols, e.error
-    assert took < 20, f"estimate and describe waited {took:.1f}s behind the slow query"
+    # EXPLAIN only compiles, so the estimate must not wait for the slow query (it did
+    # with one shared connection). describe_table runs on the warehouse, which a 2X-Small
+    # Free Edition warehouse may queue behind the slow query: reported, not asserted.
+    assert took < 15, f"the estimate waited {took:.1f}s behind the slow query"
     assert errors, "the slow query should have hit its 30 s timeout"
 
 

@@ -14,7 +14,7 @@ import pytest
 
 from stoplog.adapters.base import AdapterError, PreflightError
 from stoplog.adapters.bigquery import BigQueryAdapter
-from stoplog.adapters.databricks import DatabricksAdapter, parse_explain_cost, plan_problem
+from stoplog.adapters.databricks import DatabricksAdapter, parse_explain_cost, plan_problem, single_query_problem
 from stoplog.adapters.snowflake import SnowflakeAdapter
 from stoplog.config import BigQueryConnection, DatabricksConnection, SnowflakeConnection, load_connection
 from stoplog.engine import Guard
@@ -731,10 +731,42 @@ def test_databricks_execute_checks_the_plan_sets_timeout_and_routes():
 
 
 def test_databricks_execute_refuses_when_explain_fails():
-    ad, conns = db_adapter({"EXPLAIN ": (["plan"], RuntimeError("[PARSE_SYNTAX_ERROR] at ';'"))})
+    ad, conns = db_adapter({"EXPLAIN ": (["plan"], RuntimeError("[PARSE_SYNTAX_ERROR] at 'x'"))})
     with pytest.raises(AdapterError, match="fail-closed"):
-        ad.execute("SELECT 1; DROP TABLE t", timeout_seconds=30, max_rows=10)
+        ad.execute("SELECT 1 AS a", timeout_seconds=30, max_rows=10)
     assert len(conns["/main"].log) == 1
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT 1 AS a; CREATE TABLE t AS SELECT 2 AS b", "BEGIN CREATE TABLE t AS SELECT 2 AS b; END",
+    "EXECUTE IMMEDIATE 'CREATE TABLE t AS SELECT 2 AS b'", "CREATE TABLE t AS SELECT 2 AS b", "INSERT INTO t VALUES (1)",
+    "SET STATEMENT_TIMEOUT = 0", "SELECT FROM WHERE",
+])
+def test_databricks_never_sends_anything_but_one_query_to_explain(sql):
+    """Live: EXPLAIN of one of these created a table. Nothing reaches the warehouse."""
+    ad, conns = db_adapter({})
+    with pytest.raises(AdapterError, match="refus"):
+        ad.execute(sql, timeout_seconds=30, max_rows=10)
+    e = ad.estimate(sql)
+    assert not e.ok and "refusing to send to EXPLAIN" in e.error
+    assert conns.get("/main") is None or conns["/main"].log == []
+
+
+@pytest.mark.parametrize("sql", ["WITH t AS (SELECT 1 AS a) SELECT a FROM t UNION ALL SELECT 2", "SELECT * FROM (SELECT 1 AS a) s",
+                                 "(SELECT 1 AS a)"])
+def test_databricks_single_query_check_passes_queries(sql):
+    assert single_query_problem(sql) is None
+
+
+def test_databricks_preflight_reads_underscored_privileges_and_warns_on_marketplace():
+    rows = [("catalog", "workspace", "sp-agent", "USE_CATALOG"), ("schema", "workspace.s", "sp-agent", "USE_SCHEMA"),
+            ("catalog", "samples", "account users", "READ_VOLUME"), ("metastore", None, "account users", "USE_MARKETPLACE_ASSETS")]
+    ad, _ = db_adapter({PRIVS: (["l", "o", "g", "p"], rows), MEMBER: (["a", "w"], [(True, False)])})
+    warnings = ad.preflight()
+    assert warnings == ["sp-agent holds metastore: USE MARKETPLACE ASSETS (via account users); not a data write, allowed."]
+    ad2, _ = db_adapter({PRIVS: (["l", "o", "g", "p"], rows + [("schema", "workspace.s", "sp-agent", "CREATE_TABLE")])})
+    with pytest.raises(PreflightError, match="schema workspace.s: CREATE TABLE"):
+        ad2.preflight()
 
 
 def test_databricks_connections_are_per_thread():
@@ -778,7 +810,7 @@ def test_databricks_preflight_accepts_read_only_grants_and_ignores_other_princip
     (("table", "workspace.sales.orders", "sp-agent", "MODIFY"), r"table workspace\.sales\.orders: MODIFY"),
     (("schema", "workspace.sales", "sp-agent", "ALL PRIVILEGES"), "ALL PRIVILEGES"),
     (("table", "workspace.sales.orders", "sp-agent", "OWNER"), "OWNER"),
-    (("metastore", None, "sp-agent", "CREATE CATALOG"), "metastore : CREATE CATALOG"),
+    (("metastore", None, "sp-agent", "CREATE CATALOG"), "metastore: CREATE CATALOG"),
     (("volume", "workspace.sales.files", "sp-agent", "WRITE VOLUME"), "WRITE VOLUME"),
     (("schema", "workspace.sales", "sp-agent", "SOME NEW PRIVILEGE"), "SOME NEW PRIVILEGE"),  # unknown counts as write
 ])

@@ -48,6 +48,41 @@ UNKNOWN_STATS_BYTES = 1024**6  # Spark's "no stats" default is Long.MaxValue ≈
 READ_PRIVILEGES = frozenset({
     "SELECT", "USE CATALOG", "USE SCHEMA", "EXECUTE", "READ VOLUME", "BROWSE", "READ FILES", "USE CONNECTION",
 })
+#: Privileges that change nothing in the data but are not plain reads: reported as
+#: warnings. Every account grants USE MARKETPLACE ASSETS on the metastore to
+#: `account users` (browse and request Marketplace listings, outside SQL).
+WARN_PRIVILEGES = frozenset({"USE MARKETPLACE ASSETS"})
+
+
+def _privilege(p) -> str:
+    """Unity Catalog's information_schema spells privileges with underscores
+    (USE_CATALOG); GRANT and the docs use spaces. Normalize to spaces."""
+    return " ".join(str(p or "").replace("_", " ").upper().split())
+
+
+def single_query_problem(sql: str) -> str | None:
+    """Why `sql` is not exactly one plain query, or None. The adapter sends a query to
+    the warehouse inside EXPLAIN, and on Databricks EXPLAIN is not inert for every
+    statement: live, one of `EXPLAIN BEGIN ... END`, `EXPLAIN EXECUTE IMMEDIATE '...'`
+    and `EXPLAIN SELECT 1; CREATE TABLE ...` created the table. So nothing reaches
+    EXPLAIN unless sqlglot reads it as a single query with no command or write inside."""
+    import sqlglot
+    from sqlglot import exp
+
+    try:
+        statements = [s for s in sqlglot.parse(sql, read="databricks") if s is not None]
+    except Exception as e:
+        return f"could not parse the statement ({type(e).__name__})"
+    if len(statements) != 1:
+        return f"{len(statements)} statements, not one query"
+    stmt = statements[0]
+    if not isinstance(stmt, exp.Query):
+        return f"a {type(stmt).__name__} statement, not a query"
+    for node in stmt.walk():
+        if isinstance(node, (exp.Command, exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Create, exp.Drop,
+                             exp.Alter, exp.Set, exp.Use, exp.Transaction, exp.Commit, exp.Rollback)):
+            return f"the query contains a {type(node).__name__}"
+    return None
 
 #: Every grant and ownership the identity can see in Unity Catalog.
 _PRIVILEGES_SQL = """
@@ -209,6 +244,9 @@ class DatabricksAdapter(Adapter):
             cur.close()
 
     def _plan(self, sql: str, *, cost: bool, warehouse: str | None = None) -> str:
+        problem = single_query_problem(sql)
+        if problem:
+            raise AdapterError(f"refusing to send to EXPLAIN: {problem}")
         _, rows = self._query(("EXPLAIN COST " if cost else "EXPLAIN ") + sql, warehouse=warehouse)
         return "\n".join(str(r[0]) for r in rows)
 
@@ -224,7 +262,9 @@ class DatabricksAdapter(Adapter):
             if not self.conf.allow_admin:
                 raise PreflightError(f"refusing to serve as workspace admin {user}; use a service principal with SELECT-only grants.")
             warnings.append("allow_admin is on: serving as a workspace admin.")
-        writes = self._write_privileges(str(user))
+        found = self._write_privileges(str(user))
+        writes = [w for w in found if w.split(": ", 1)[1].split(" (via ")[0] not in WARN_PRIVILEGES]
+        warnings += [f"{user} holds {w}; not a data write, allowed." for w in found if w not in writes]
         if writes:
             listed = "; ".join(writes[:12]) + (f"; and {len(writes) - 12} more" if len(writes) > 12 else "")
             if not self.conf.allow_write_grants:
@@ -245,7 +285,7 @@ class DatabricksAdapter(Adapter):
             _, rows = self._query(_PRIVILEGES_SQL)
         except Exception as e:
             raise PreflightError(f"could not read Unity Catalog privileges from system.information_schema (fail-closed): {str(e)[:300]}") from e
-        candidates = [(lvl, obj, g, p) for lvl, obj, g, p in rows if g and str(p).upper() not in READ_PRIVILEGES]
+        candidates = [(lvl, obj, g, _privilege(p)) for lvl, obj, g, p in rows if g and _privilege(p) not in READ_PRIVILEGES]
         mine: dict[str, bool] = {}
         for g in {g for _, _, g, _ in candidates}:
             if g == user:
@@ -259,7 +299,7 @@ class DatabricksAdapter(Adapter):
         out = []
         for lvl, obj, g, p in sorted(candidates, key=lambda x: (x[0], str(x[1]), str(x[3]))):
             if mine.get(g):
-                out.append(f"{lvl} {obj or ''}: {p}" + ("" if g == user else f" (via {g})"))
+                out.append(f"{lvl}{' ' + obj if obj else ''}: {p}" + ("" if g == user else f" (via {g})"))
         return out
 
     def estimate(self, sql: str) -> CostEstimate:
