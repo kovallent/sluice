@@ -25,7 +25,7 @@ jobs:
   build:
     name: build and check the distributions
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -45,10 +45,15 @@ jobs:
             echo "::error::Tag $TAG does not match pyproject.toml version $VERSION (expected v$VERSION)"
             exit 1
           fi
+      - name: Start local warehouses for the live adapter tests
+        run: docker compose -f tests/live/compose.yaml up -d
       - name: Run the full test suite with every extra
+        env:
+          STOPLOG_LIVE: "1"
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[all,dev]"
+          docker compose -f tests/live/compose.yaml up -d --wait --wait-timeout 300
           python -m pytest -q -rs --junitxml=junit.xml
           python scripts/ci_test_report.py junit.xml --label "release"
           stoplog bench

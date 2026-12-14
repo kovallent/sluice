@@ -13,7 +13,7 @@ CLI        ─▶ cli.py ────────┼─▶ engine.Guard.run()
                              │     8. audit "decision"         fsync before execution
                              │     9. adapter.execute()        timeout, row cap, tags, byte backstop
                              │    10. budget.settle(), audit "result"
-                             └─▶ adapters/{duckdb,snowflake,bigquery,databricks}.py
+                             └─▶ adapters/{duckdb,snowflake,bigquery,databricks,postgres,clickhouse,trino,mysql}.py
 ```
 
 ## Decisions and their order
@@ -43,4 +43,7 @@ The agent id is set by the operator (`--agent` / `STOPLOG_AGENT_ID`), never by t
 - Column rules match unqualified columns conservatively: a blocked column name blocks the query if any table in the same scope has that blocked column.
 - A required filter must be a condition every returned row meets: a comparison, `BETWEEN`, `IN` or `IS NULL` on the column, joined to the rest of WHERE by `AND`. An `OR` counts only if each branch filters on the column, so `event_date IS NOT NULL OR 1=1` blocks. `NOT`, `<>` and `IS NOT NULL` do not count. The predicate's selectivity is not checked: `event_date > '1900-01-01'` still passes.
 - Cost estimates for Snowflake and Databricks are heuristics; tune the throughput settings from query history.
+- Postgres, ClickHouse, Trino, MySQL and MariaDB estimates are planner guesses turned into a USD proxy (`usd_per_tib`); they have not been compared with measured scans yet. The ClickHouse estimate counts every column of the table, and MariaDB has no per-access byte figure.
+- Trino's startup check probes write access with `EXPLAIN (TYPE VALIDATE)` on a `CREATE TABLE ... AS` per catalog and an `INSERT` into up to `preflight_max_tables` tables per catalog; a write grant on a table outside that sample is not seen. The read-only transaction still refuses the write.
+- MySQL's `max_execution_time` applies to SELECT only; allowlisted writes on MySQL have no server-side time limit (MariaDB's `max_statement_time` covers every statement).
 - Streamable HTTP uses one shared bearer token (`STOPLOG_HTTP_TOKEN`), required off loopback. There are no per-user tokens or OAuth, and TLS is up to a reverse proxy.

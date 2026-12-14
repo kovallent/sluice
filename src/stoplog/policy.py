@@ -66,6 +66,15 @@ DEFAULT_FUNCTION_BLOCK = [
     # Postgres side effects and file access
     "pg_sleep*", "pg_terminate_backend", "pg_cancel_backend", "pg_read_file", "pg_read_binary_file",
     "pg_ls_*", "pg_stat_file", "lo_*", "dblink*", "set_config",
+    # Postgres: queries hidden in strings, locks, notifications, sequences, admin
+    "*_to_xml*", "*_to_xmlschema", "pg_notify", "pg_advisory*", "pg_try_advisory*",
+    "nextval", "setval", "pg_reload_conf", "pg_rotate_logfile", "pg_switch_wal", "pg_promote",
+    "pg_create_*", "pg_drop_*", "pg_logical_*", "pg_replication_*", "pg_stat_reset*",
+    "pg_file_*", "pg_import_*", "pg_export_snapshot", "pg_log_backend_memory_contexts",
+    # ClickHouse: per-row sleeps and the scalar file() reader
+    "sleepeachrow", "file",
+    # MySQL / MariaDB: named locks and common command-execution UDFs
+    "get_lock", "release_lock", "release_all_locks", "sys_exec", "sys_eval",
     # Snowflake system functions (SYSTEM$CANCEL_ALL_QUERIES, SYSTEM$WAIT, ...)
     "system$*", "get_ddl",
     # Environment and secrets

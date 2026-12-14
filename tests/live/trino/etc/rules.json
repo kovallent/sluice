@@ -1,0 +1,14 @@
+{
+  "catalogs": [
+    {"user": "admin|stoplog_rw", "allow": "all"},
+    {"user": "stoplog_ro", "catalog": "(tpch|memory|system)", "allow": "read-only"}
+  ],
+  "schemas": [
+    {"user": "admin|stoplog_rw", "owner": true},
+    {"user": "stoplog_ro", "owner": false}
+  ],
+  "tables": [
+    {"user": "admin|stoplog_rw", "privileges": ["SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP"]},
+    {"user": "stoplog_ro", "privileges": ["SELECT"]}
+  ]
+}

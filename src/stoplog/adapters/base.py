@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+import threading
 from typing import Any
 
 from ..cost import CostEstimate
@@ -21,6 +22,43 @@ class QueryResult:
     warehouse: str | None = None
     query_id: str | None = None
     details: dict = field(default_factory=dict)
+
+
+def jsonable(v: Any) -> Any:
+    """A JSON-safe cell value: scalars as they are, everything else as text."""
+    if v is None or isinstance(v, (bool, int, float, str)):
+        return v
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return bytes(v).hex()
+    return str(v)
+
+
+class PerThread:
+    """One connection per thread, so a long query does not hold up estimates and
+    schema calls from other requests. Every connection is closed by close_all()."""
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+        self._all: list[Any] = []
+        self._guard = threading.Lock()
+
+    def get(self) -> Any:
+        return getattr(self._local, "conn", None)
+
+    def set(self, conn: Any) -> None:
+        self._local.conn = conn
+        if conn is not None:
+            with self._guard:
+                self._all.append(conn)
+
+    def close_all(self) -> None:
+        with self._guard:
+            conns, self._all = self._all, []
+        for c in conns:
+            try:
+                c.close()
+            except Exception:
+                pass
 
 
 class PreflightError(RuntimeError):
