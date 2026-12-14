@@ -12,6 +12,7 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 - Adapters for SQL Server, Oracle, StarRocks and Dremio (`stoplog[sqlserver]`, `[oracle]`, `[starrocks]`, all in `[all]`; Dremio needs no extra). None of these engines has a read-only session that stops everything, so each adapter also checks the server's own plan before running a query: SQL Server's `SHOWPLAN_XML` must show one `SELECT`, Oracle's `EXPLAIN PLAN` must be a `SELECT` with no sequence step, StarRocks' plan may only have a `RESULT SINK`, and Dremio must be able to `EXPLAIN` the statement with no table write. Timeouts cancel the query on the server.
 - Live tests against SQL Server 2022, Oracle Database Free, StarRocks 3.5 and Dremio OSS 26 in Docker (compose profile `heavy`), run by a new `live-heavy` CI job. `STOPLOG_LIVE_ENGINES` selects engines.
 - 58 corpus cases for T-SQL, Oracle, StarRocks, Dremio and nested comments.
+- StarRocks: a scan of a table with no statistics fails the estimate instead of being priced as one row.
 
 ### Security
 - Nested block comments are blocked in every dialect. sqlglot's dremio dialect nests them and Dremio does not, so `SELECT 1 /* /* */ , ssn FROM users_pii -- */` looked like `SELECT 1` to the guard while Dremio read `users_pii` (shown in a live test).

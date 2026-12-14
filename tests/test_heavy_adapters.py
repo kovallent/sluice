@@ -236,3 +236,36 @@ def test_dremio_estimate_resizes_filtered_scans():
     e = _dremio(Replan(admin=True), allow_admin=True).estimate("SELECT id FROM orders WHERE amount > 5")
     assert e.ok, e.error
     assert e.bytes == 200000 * 20 and e.statement_type == "SELECT"
+
+
+_SR_NOSTATS = """PLAN FRAGMENT 0(F00)
+  RESULT SINK
+  0:OlapScanNode
+     table: orders, rollup: orders
+     actualRows=0, avgRowSize=2.0
+     cardinality: 1
+     column statistics: 
+     * customer_id-->[-Infinity, Infinity, 0.0, 1.0, 1.0] UNKNOWN
+     * amount-->[-Infinity, Infinity, 0.0, 1.0, 1.0] UNKNOWN
+"""
+
+
+def test_starrocks_scan_without_statistics_fails_closed():
+    # Seen in CI: a freshly loaded 200,000-row table whose ANALYZE had failed was planned as
+    # one row, which priced a full scan at ~$0 and let a cost hold pass.
+    from types import SimpleNamespace
+
+    from stoplog.adapters.starrocks import StarRocksAdapter
+
+    plan = parse_explain_costs(_SR_NOSTATS)
+    assert plan["scans"][0]["no_stats"] is True
+    a = StarRocksAdapter(SimpleNamespace(catalog=None, database="shop", usd_per_tib=6.25), lambda: None)
+    a._explain = lambda sql: plan
+    est = a.estimate("SELECT customer_id, sum(amount) FROM orders GROUP BY customer_id")
+    assert not est.ok and "no statistics" in est.error and "fail-closed" in est.error
+
+    analyzed = parse_explain_costs(_SR_NOSTATS.replace("UNKNOWN", "ESTIMATE").replace("cardinality: 1\n", "cardinality: 200000\n"))
+    assert analyzed["scans"][0]["no_stats"] is False
+    a._explain = lambda sql: analyzed
+    est = a.estimate("SELECT customer_id, sum(amount) FROM orders GROUP BY customer_id")
+    assert est.ok and est.bytes == 400000

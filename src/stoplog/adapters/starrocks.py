@@ -51,7 +51,7 @@ def parse_explain_costs(text: str) -> dict:
             sinks.append(m.group(1).strip())
         m = _SCAN.match(line)
         if m:
-            cur = {"node": f"{m.group(1)}:{m.group(2)}", "table": None, "rows": None, "width": None}
+            cur = {"node": f"{m.group(1)}:{m.group(2)}", "table": None, "rows": None, "width": None, "_stats": []}
             scans.append(cur)
             continue
         if cur is None:
@@ -68,6 +68,18 @@ def parse_explain_costs(text: str) -> dict:
         c = re.search(r"\bcardinality:\s*([0-9.]+)", line)
         if c and cur["rows"] is None:
             cur["rows"] = float(c.group(1))
+        st = re.match(r"^\s*\*\s*\S+-->\[.*\]\s*(\w+)\s*$", line)
+        if st:
+            cur["_stats"].append(st.group(1))
+    for sc in scans:
+        kinds = sc.pop("_stats")
+        # A native table with no statistics yet (just created or loaded, ANALYZE not run or
+        # failed) is planned as one row with UNKNOWN columns, whatever it holds. Treat that
+        # as no row estimate so a cost rule fails closed instead of pricing a full scan at ~0.
+        sc["no_stats"] = (
+            sc["node"].endswith("OlapScanNode") and bool(kinds) and all(k == "UNKNOWN" for k in kinds)
+            and (sc["rows"] or 0) <= 1
+        )
     return {"scans": scans, "sinks": sinks}
 
 
@@ -202,6 +214,12 @@ class StarRocksAdapter(Adapter):
         for s in plan["scans"]:
             if s["rows"] is None or s["width"] is None:
                 return CostEstimate.failed("starrocks.explain_costs", f"scan {s['node']} on {s['table']} has no row or width estimate (fail-closed)")
+            if s["no_stats"]:
+                return CostEstimate.failed(
+                    "starrocks.explain_costs",
+                    f"scan {s['node']} on {s['table']} has no statistics yet, so StarRocks plans it as one row "
+                    f"whatever it holds (fail-closed); run ANALYZE TABLE {s['table']}",
+                )
             b = int(s["rows"] * max(s["width"], 1.0))
             total += b
             scans.append({**s, "bytes": b})

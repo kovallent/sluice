@@ -60,6 +60,7 @@ None of these bills per query. Each estimate is a byte figure from the engine's 
 
 ### StarRocks
 - `EXPLAIN COSTS` lists every scan node with `cardinality` (rows) and `avgRowSize` (bytes of the columns read); bytes = Σ rows × width. A scan node without both fails the estimate.
+- A native table with no statistics yet (just loaded, or its `ANALYZE` failed) is planned as one row with `UNKNOWN` column statistics, whatever it holds. Such a scan fails the estimate, so cost rules block until `ANALYZE TABLE` has run. Statistics go stale after loads too: the estimate is only as good as the last `ANALYZE`.
 - Run-time: `query_timeout` and `sql_select_limit` (row cap + 1), both enforced by the server.
 
 ### Dremio
