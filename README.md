@@ -158,11 +158,11 @@ Secrets are never read from YAML: write `password: env:SNOWFLAKE_PASSWORD`.
 | Oracle | `pip install "stoplog[oracle]"` | real Oracle Database Free (23ai/26ai) in CI (Docker) |
 | StarRocks | `pip install "stoplog[starrocks]"` | real StarRocks 3.5 in CI (Docker) |
 | Dremio | included (REST API) | real Dremio OSS 26 in CI (Docker) |
-| Snowflake | `pip install "stoplog[snowflake]"` | mocked connector only |
+| Snowflake | `pip install "stoplog[snowflake]"` | real trial account in the `Live Snowflake` workflow, plus mocks |
 | BigQuery | `pip install "stoplog[bigquery]"` | real BigQuery sandbox project in the `Live BigQuery` workflow (keyless, workload identity federation), plus mocks |
-| Databricks | `pip install "stoplog[databricks]"` | mocked connector only |
+| Databricks | `pip install "stoplog[databricks]"` | real Free Edition workspace in the `Live Databricks` workflow (OAuth service principals), plus mocks |
 
-The self-hosted adapters run in CI against real servers started from [`tests/live/compose.yaml`](https://github.com/kovallent/stoplog/blob/main/tests/live/compose.yaml); managed versions (RDS, Aurora, Supabase, Neon, ClickHouse Cloud, Starburst Galaxy, PlanetScale, Azure SQL, Fabric Warehouse, Synapse dedicated SQL pools, Autonomous Database, CelerData, Dremio Cloud) use the same adapters or dialects but have not been tested. Snowflake and BigQuery run against live accounts in their own workflows (`Live Snowflake`, `Live BigQuery`); the Databricks adapter has not yet been run against a live account. See [`docs/TESTING.md`](https://github.com/kovallent/stoplog/blob/main/docs/TESTING.md) for what the mocks cover and the live checks still to do.
+The self-hosted adapters run in CI against real servers started from [`tests/live/compose.yaml`](https://github.com/kovallent/stoplog/blob/main/tests/live/compose.yaml); managed versions (RDS, Aurora, Supabase, Neon, ClickHouse Cloud, Starburst Galaxy, PlanetScale, Azure SQL, Fabric Warehouse, Synapse dedicated SQL pools, Autonomous Database, CelerData, Dremio Cloud) use the same adapters or dialects but have not been tested. Snowflake, BigQuery and Databricks run against live accounts in their own workflows (`Live Snowflake`, `Live BigQuery`, `Live Databricks`). See [`docs/TESTING.md`](https://github.com/kovallent/stoplog/blob/main/docs/TESTING.md) for what the mocks cover and the live checks still to do.
 
 ## Dangerous-SQL benchmark
 

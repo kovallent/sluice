@@ -65,6 +65,16 @@ def _run(conn, sql: str):
             return None
 
 
+def _record(key: str, value) -> None:
+    """Add a finding to $STOPLOG_LIVE_REPORT_DIR/databricks-findings.json (CI keeps it as
+    an artifact), since a passing test's prints are not shown."""
+    out = Path(os.environ.get("STOPLOG_LIVE_REPORT_DIR", ".")) / "databricks-findings.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    data = json.loads(out.read_text()) if out.exists() else {}
+    data[key] = value
+    out.write_text(json.dumps(data, indent=2, default=str))
+
+
 def _history(databricks_engine, identity: str, *, statement_ids=None, since_ms=None, want=None, timeout=180):
     """Query-history entries (with metrics) for the given statements, or for every
     statement since `since_ms`, polled until `want(entries)` holds. The history
@@ -95,6 +105,7 @@ def _history(databricks_engine, identity: str, *, statement_ids=None, since_ms=N
 
 def test_preflight_accepts_read_only_identity(ro):
     warnings = ro.preflight()
+    _record("preflight_warnings_ro", warnings)
     assert not any("can write" in w for w in warnings), warnings
 
 
@@ -117,6 +128,7 @@ def test_preflight_refuses_write_capable_identity(databricks_engine):
     with pytest.raises(PreflightError) as e:
         databricks_engine.make("rw").preflight()
     msg = str(e.value)
+    _record("preflight_refusal_rw", msg)
     assert re.search(rf"schema {databricks_engine.catalog}\.stoplog_test: (CREATE TABLE|MODIFY)", msg), msg
     assert "fail-closed" not in msg, msg  # refused for what it may do, not because the check failed
 
@@ -195,6 +207,7 @@ def test_explain_is_not_inert_on_databricks(databricks_engine, S):
                 wrote.append(label)
                 _run(raw, f"DROP TABLE IF EXISTS {S}.{name}")
     print("EXPLAIN forms that created their table:", wrote, outcome)
+    _record("explain_forms_that_wrote", {"wrote": wrote, "outcome": outcome})
     assert wrote, outcome
 
 
@@ -258,6 +271,7 @@ def test_execute_caps_rows_and_tags_reach_the_query_history(databricks_engine, r
     assert databricks_engine.client_ids["ro"] in {str(x) for x in who} or "stoplog-ro" in who, who
     tags = {t.key: t.value for t in (entry.query_tags or [])}
     print("query history entry:", entry.as_dict())
+    _record("query_history_entry", {k: v for k, v in entry.as_dict().items() if k not in ("metrics", "query_text")})
     assert tags.get("app") == "stoplog" and tags.get("agent_id") == "live agent" and tags.get("session_id") == "s-1", tags
 
 
@@ -274,6 +288,7 @@ def test_statement_timeout_stops_the_query_on_the_server(databricks_engine, ro):
 
     entries = _history(databricks_engine, "ro", statement_ids=[m.group(1)], want=stopped)
     print([(e.query_id, e.status, e.duration, (e.error_message or "")[:200]) for e in entries])
+    _record("timeout", [{"status": str(e.status), "duration_ms": e.duration, "error": (e.error_message or "")[:200]} for e in entries])
 
 
 def test_a_slow_query_does_not_hold_up_other_requests(ro, S):
@@ -295,6 +310,7 @@ def test_a_slow_query_does_not_hold_up_other_requests(ro, S):
     describe_took = time.monotonic() - start - took
     t.join(120)
     print(f"estimate {took:.1f}s, describe {describe_took:.1f}s while the slow query ran")
+    _record("during_slow_query_seconds", {"estimate": round(took, 2), "describe": round(describe_took, 2)})
     assert e.ok and cols, e.error
     # EXPLAIN only compiles, so the estimate must not wait for the slow query (it did
     # with one shared connection). describe_table runs on the warehouse, which a 2X-Small
