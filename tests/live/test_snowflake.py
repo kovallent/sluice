@@ -339,6 +339,7 @@ def test_cost_estimate_accuracy(ro):
         raw_plan = ro._query("EXPLAIN USING JSON " + sql)[1][0][0]
         r = ro.execute(sql, timeout_seconds=300, max_rows=100, tags={"accuracy": name})
         h = history(ro, r.query_id)
+        scans = _table_scans(ro, r.query_id)
         exec_s = (h.get("EXECUTION_TIME") or 0) / 1000.0
         scanned = int(h.get("BYTES_SCANNED") or 0)
         rows.append({
@@ -361,6 +362,12 @@ def test_cost_estimate_accuracy(ro):
             "actual_usd_marginal": round(exec_s / 3600.0 * ro.conf.credit_usd, 6),
             "throughput_bytes_per_s": round(scanned / exec_s) if exec_s > 0.5 else None,
             "plan_global_stats": json.loads(raw_plan).get("GlobalStats"),
+            "table_scans": scans,
+            "operator_bytes_scanned": sum(int(x.get("bytes_scanned") or 0) for x in scans),
+            "operator_partitions_scanned": sum(int(x.get("partitions_scanned") or 0) for x in scans),
+            "history_query_text_matches": (h.get("QUERY_TEXT") or "").strip() == sql.strip(),
+            "history_bytes_written_to_result": h.get("BYTES_WRITTEN_TO_RESULT"),
+            "history_bytes_spilled": (h.get("BYTES_SPILLED_TO_LOCAL_STORAGE"), h.get("BYTES_SPILLED_TO_REMOTE_STORAGE")),
         })
     timed = [x for x in rows if x["throughput_bytes_per_s"]]
     summary = {
