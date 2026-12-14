@@ -259,19 +259,33 @@ ADAPTIVE_WH = os.environ.get("SNOWFLAKE_ADAPTIVE_WAREHOUSE", "STOPLOG_ADAPTIVE_W
 
 
 def test_adaptive_warehouse_is_blocked_while_cost_rules_are_on(snowflake_engine, tmp_path):
-    """Needs the optional adaptive warehouse from tests/live/snowflake/adaptive.sql.
-    Nothing runs on it: the estimate is compile-only and SHOW WAREHOUSES is metadata."""
+    """With the optional adaptive warehouse from tests/live/snowflake/adaptive.sql, a
+    query on it is blocked. Without it, the same path must block a warehouse that does
+    not exist (fail-closed), and the report says adaptive was not covered. Nothing runs
+    on either: the estimate is compile-only and SHOW WAREHOUSES is metadata."""
     ad = snowflake_engine.make("ro", warehouse=ADAPTIVE_WH)
     try:
         try:
             ad._warehouse_row(ADAPTIVE_WH)
+            exists = True
         except AdapterError:
-            pytest.skip(f"{ADAPTIVE_WH} does not exist; run tests/live/snowflake/adaptive.sql to cover adaptive warehouses")
-        e = ad.estimate(f"SELECT COUNT(*) FROM {T}.CUSTOMERS")
-        assert not e.ok and "ADAPTIVE" in e.error, e
-        assert any("ADAPTIVE" in w for w in ad.preflight())
-        o = Guard(make_policy(tmp_path), ad).run(f"SELECT COUNT(*) AS n FROM {T}.CUSTOMERS", agent_id="live", session_id="adaptive")
-        assert o.status == "blocked" and not o.executed and "ADAPTIVE" in o.reasons[0]["message"], o.to_dict()
+            exists = False
+        sql = f"SELECT COUNT(*) AS n FROM {T}.CUSTOMERS"
+        e = ad.estimate(sql)
+        assert not e.ok, e
+        o = Guard(make_policy(tmp_path), ad).run(sql, agent_id="live", session_id="adaptive")
+        assert o.status == "blocked" and not o.executed, o.to_dict()
+        if exists:
+            assert "ADAPTIVE" in e.error and "ADAPTIVE" in o.reasons[0]["message"], (e.error, o.reasons)
+            assert any("ADAPTIVE" in w for w in ad.preflight())
+        else:
+            print(f"::warning::{ADAPTIVE_WH} does not exist, so the adaptive block was checked with mocks only; "
+                  "run tests/live/snowflake/adaptive.sql to cover it live")
+        report = os.environ.get("STOPLOG_LIVE_REPORT_DIR")
+        if report:
+            Path(report).mkdir(parents=True, exist_ok=True)
+            (Path(report) / "snowflake-adaptive.json").write_text(json.dumps(
+                {"adaptive_warehouse_exists": exists, "estimate_error": e.error, "status": o.status}, indent=2))
     finally:
         ad.close()
 
