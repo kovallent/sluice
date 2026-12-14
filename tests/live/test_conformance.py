@@ -38,7 +38,9 @@ def test_preflight_refuses_identity_with_write_access(engine):
     try:
         with pytest.raises(PreflightError) as e:
             adapter.preflight()
-        assert "allow_write_grants" in str(e.value) and "fail-closed" not in str(e.value), str(e.value)
+        # Dremio OSS makes every user an administrator, so its refusal names allow_admin.
+        msg = str(e.value)
+        assert ("allow_write_grants" in msg or "allow_admin" in msg) and "fail-closed" not in msg, msg
     finally:
         adapter.close()
 

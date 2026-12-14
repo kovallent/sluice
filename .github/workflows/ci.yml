@@ -33,7 +33,8 @@ jobs:
           cache-dependency-path: pyproject.toml
       # Every adapter extra is installed so no test can be skipped for a missing
       # library; scripts/ci_test_report.py fails the job on any skip.
-      # Real Postgres, ClickHouse, Trino, MySQL and MariaDB for tests/live/. No
+      # Real Postgres, ClickHouse, Trino, MySQL and MariaDB for tests/live/ (the heavy
+      # engines run in the live-heavy job below). No
       # accounts or secrets: throwaway passwords in the compose file. Started before
       # the install so the servers boot while pip runs.
       - name: Start local warehouses
@@ -47,6 +48,8 @@ jobs:
       - name: Run the full test suite
         env:
           STOPLOG_LIVE: "1"
+          # The heavy engines run in the live-heavy job; their tests are deselected here.
+          STOPLOG_LIVE_ENGINES: postgres,clickhouse,trino,mysql,mariadb
         run: python -m pytest -rs --junitxml=junit.xml
       - name: Warehouse logs on failure
         if: failure()
@@ -60,6 +63,54 @@ jobs:
         if: always()
         with:
           name: junit-py${{ matrix.python-version }}
+          path: junit.xml
+          retention-days: 14
+
+  live-heavy:
+    name: live tests (SQL Server, Oracle, StarRocks, Dremio)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      # The four images take about 19 GB unpacked; the runner image ships toolchains
+      # this job does not use.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      # Real SQL Server 2022 (Developer edition), Oracle Database Free, StarRocks and
+      # Dremio OSS. No accounts or secrets: throwaway passwords in the compose file.
+      - name: Start the heavy local warehouses
+        run: docker compose -f tests/live/compose.yaml --profile heavy up -d sqlserver oracle starrocks dremio
+      - name: Install with all extras
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[all,dev]"
+      - name: Wait for the heavy local warehouses
+        run: docker compose -f tests/live/compose.yaml --profile heavy up -d --wait --wait-timeout 600 sqlserver oracle starrocks dremio
+      - name: Run the live tests for the heavy engines
+        env:
+          STOPLOG_LIVE: "1"
+          STOPLOG_LIVE_ENGINES: sqlserver,oracle,starrocks,dremio
+        run: python -m pytest tests/live -rs --junitxml=junit.xml
+      - name: Warehouse logs on failure
+        if: failure()
+        run: docker compose -f tests/live/compose.yaml --profile heavy logs --tail 200 sqlserver oracle starrocks dremio
+      - name: Report test count and check for skips
+        if: always()
+        run: python scripts/ci_test_report.py junit.xml --label "live (SQL Server, Oracle, StarRocks, Dremio)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: junit-live-heavy
           path: junit.xml
           retention-days: 14
 

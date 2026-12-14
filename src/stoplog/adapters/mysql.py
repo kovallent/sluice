@@ -49,8 +49,10 @@ def _split_privileges(text: str) -> list[str]:
     return [p.strip().upper() for p in text.split(",") if p.strip()]
 
 
-def grant_problems(lines: list[str]) -> tuple[list[str], list[str]]:
-    """Return (problems, granted roles) from SHOW GRANTS output."""
+def grant_problems(lines: list[str], safe: set[str] | None = None) -> tuple[list[str], list[str]]:
+    """Return (problems, granted roles) from SHOW GRANTS output (MySQL, MariaDB and
+    StarRocks share the format). `safe` is the set of privileges that are not problems."""
+    safe = SAFE_PRIVILEGES if safe is None else safe
     problems, roles = [], []
     for line in lines:
         m = re.match(r"\s*GRANT\s+(.*?)\s+ON\s+(.+?)\s+TO\s", line, re.I | re.S)
@@ -60,7 +62,7 @@ def grant_problems(lines: list[str]) -> tuple[list[str], list[str]]:
                 problems.append(f"PROXY on {target}")
                 continue
             for p in _split_privileges(privs):
-                if p not in SAFE_PRIVILEGES:
+                if p not in safe:
                     problems.append(f"{p} on {target}")
             if re.search(r"WITH\s+GRANT\s+OPTION", line, re.I):
                 problems.append(f"GRANT OPTION on {target}")

@@ -148,9 +148,102 @@ class MySQLConnection(_Strict):
     allow_write_grants: bool = False
 
 
+class SQLServerConnection(_Strict):
+    """SQL Server 2017+ (tested on 2022). Azure SQL and Fabric Warehouse speak the same
+    T-SQL but are untested."""
+
+    type: Literal["sqlserver"]
+    host: str = "localhost"
+    port: int = 1433
+    database: str
+    user: str | None = None
+    password: str | None = None  # use env:MSSQL_PASSWORD
+    #: Schema used for unqualified names, default "dbo".
+    schema_: str | None = Field(default=None, alias="schema")
+    #: ODBC Authentication keyword for Entra ID, e.g. ActiveDirectoryServicePrincipal (untested).
+    authentication: str | None = None
+    encrypt: bool = True
+    trust_server_certificate: bool = False
+    connect_timeout: int = Field(default=10, ge=1)
+    lock_timeout_ms: int = Field(default=5000, ge=1)
+    metadata_timeout_seconds: int = Field(default=30, ge=1)
+    #: Check the server's plan (one SELECT only) and roll every query back.
+    read_only: bool = True
+    #: Set QUERY_GOVERNOR_COST_LIMIT to twice the checked plan cost, so the server refuses
+    #: a plan that got much costlier between the check and the run.
+    hard_cost_cap: bool = True
+    usd_per_tib: float = 6.25  # scan-price proxy; set to your rate
+    allow_write_grants: bool = False
+
+
+class OracleConnection(_Strict):
+    """Oracle Database 19c+ (tested on Oracle Database Free 23ai/26ai)."""
+
+    type: Literal["oracle"]
+    host: str = "localhost"
+    port: int = 1521
+    service_name: str
+    user: str
+    password: str | None = None  # use env:ORACLE_PASSWORD
+    #: Schema used for unqualified names (ALTER SESSION SET CURRENT_SCHEMA), default the user's.
+    schema_: str | None = Field(default=None, alias="schema")
+    tcps: bool = False
+    connect_timeout: int = Field(default=10, ge=1)
+    metadata_timeout_seconds: int = Field(default=30, ge=1)
+    #: Database block size, used to turn blocks into bytes.
+    block_size: int = Field(default=8192, ge=2048)
+    #: Check the plan is a SELECT and run every query in a READ ONLY transaction.
+    read_only: bool = True
+    usd_per_tib: float = 6.25  # scan-price proxy; set to your rate
+    allow_write_grants: bool = False
+
+
+class StarRocksConnection(_Strict):
+    """StarRocks 3.x (tested on 3.5). Also reads external catalogs through `catalog`."""
+
+    type: Literal["starrocks"]
+    host: str = "localhost"
+    port: int = 9030
+    user: str
+    password: str | None = None  # use env:STARROCKS_PASSWORD
+    database: str
+    #: External catalog to query (default: default_catalog, the internal one).
+    catalog: str | None = None
+    ssl_ca: str | None = None
+    connect_timeout: int = Field(default=10, ge=1)
+    metadata_timeout_seconds: int = Field(default=30, ge=1)
+    #: Refuse any query whose plan has a sink other than RESULT SINK.
+    read_only: bool = True
+    usd_per_tib: float = 6.25  # scan-price proxy; set to your rate
+    allow_write_grants: bool = False
+
+
+class DremioConnection(_Strict):
+    """Dremio Software (tested on OSS 26) over its REST API. Enterprise and Cloud untested."""
+
+    type: Literal["dremio"]
+    host: str = "localhost"
+    port: int = 9047
+    scheme: Literal["http", "https"] = "http"
+    user: str
+    password: str | None = None  # use env:DREMIO_PASSWORD
+    #: Path used for unqualified names, e.g. ["lake", "sales"].
+    context: list[str] | None = None
+    connect_timeout: int = Field(default=10, ge=1)
+    metadata_timeout_seconds: int = Field(default=30, ge=1)
+    #: Refuse any query Dremio cannot EXPLAIN or whose plan writes a table.
+    read_only: bool = True
+    usd_per_tib: float = 6.25  # scan-price proxy; set to your rate
+    #: Dremio OSS makes every user an administrator; serving one needs this set.
+    allow_admin: bool = False
+    #: Stoplog cannot read a non-admin user's privileges, so such a user needs this set.
+    allow_write_grants: bool = False
+
+
 Connection = (
     DuckDBConnection | SnowflakeConnection | BigQueryConnection | DatabricksConnection
     | PostgresConnection | ClickHouseConnection | TrinoConnection | MySQLConnection
+    | SQLServerConnection | OracleConnection | StarRocksConnection | DremioConnection
 )
 
 #: connection `type` -> config model
@@ -163,6 +256,10 @@ CONNECTION_TYPES: dict[str, type[_Strict]] = {
     "clickhouse": ClickHouseConnection,
     "trino": TrinoConnection,
     "mysql": MySQLConnection,
+    "sqlserver": SQLServerConnection,
+    "oracle": OracleConnection,
+    "starrocks": StarRocksConnection,
+    "dremio": DremioConnection,
 }
 
 
@@ -234,4 +331,20 @@ def build_adapter(conn: Connection) -> Adapter:
         from .adapters.mysql import MySQLAdapter
 
         return MySQLAdapter.connect(conn)
+    if isinstance(conn, SQLServerConnection):
+        from .adapters.sqlserver import SQLServerAdapter
+
+        return SQLServerAdapter.connect(conn)
+    if isinstance(conn, OracleConnection):
+        from .adapters.oracle import OracleAdapter
+
+        return OracleAdapter.connect(conn)
+    if isinstance(conn, StarRocksConnection):
+        from .adapters.starrocks import StarRocksAdapter
+
+        return StarRocksAdapter.connect(conn)
+    if isinstance(conn, DremioConnection):
+        from .adapters.dremio import DremioAdapter
+
+        return DremioAdapter.connect(conn)
     raise ConfigError(f"unsupported connection {conn!r}")

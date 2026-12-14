@@ -23,6 +23,6 @@ Stoplog is an open-source (Apache 2.0) MCP gateway that governs SQL from AI agen
 - `src/stoplog/policy.py`: pydantic policy schema and cost decisions
 - `src/stoplog/engine.py`: the governed path (inspect, estimate, decide, audit, execute)
 - `src/stoplog/budget.py`, `approvals.py`, `audit.py`, `cost.py`
-- `src/stoplog/adapters/`: duckdb, snowflake, bigquery, databricks, postgres, clickhouse, trino, mysql (MySQL and MariaDB)
-- `tests/live/`: real local warehouses in Docker (`STOPLOG_LIVE=1`); CI runs them, so a new self-hosted adapter needs a service in `tests/live/compose.yaml`
+- `src/stoplog/adapters/`: duckdb, snowflake, bigquery, databricks, postgres, clickhouse, trino, mysql (MySQL and MariaDB), sqlserver, oracle, starrocks, dremio
+- `tests/live/`: real local warehouses in Docker (`STOPLOG_LIVE=1`); CI runs them, so a new self-hosted adapter needs a service in `tests/live/compose.yaml` (large images go in the `heavy` profile, run by the `live-heavy` job)
 - `src/stoplog/mcp_server.py`, `cli.py`, `demo.py`, `bench.py`

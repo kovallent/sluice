@@ -50,6 +50,7 @@ jobs:
       - name: Run the full test suite with every extra
         env:
           STOPLOG_LIVE: "1"
+          STOPLOG_LIVE_ENGINES: postgres,clickhouse,trino,mysql,mariadb
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[all,dev]"
@@ -57,6 +58,18 @@ jobs:
           python -m pytest -q -rs --junitxml=junit.xml
           python scripts/ci_test_report.py junit.xml --label "release"
           stoplog bench
+      # The heavy engines run one after the light ones, so the runner never holds all
+      # nine at once (disk and memory).
+      - name: Run the live tests for the heavy engines
+        env:
+          STOPLOG_LIVE: "1"
+          STOPLOG_LIVE_ENGINES: sqlserver,oracle,starrocks,dremio
+        run: |
+          docker compose -f tests/live/compose.yaml down --rmi all --volumes
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          docker compose -f tests/live/compose.yaml --profile heavy up -d --wait --wait-timeout 600 sqlserver oracle starrocks dremio
+          python -m pytest tests/live -q -rs --junitxml=junit-heavy.xml
+          python scripts/ci_test_report.py junit-heavy.xml --label "release: heavy engines"
       - name: Build wheel and sdist
         run: |
           python -m pip install build twine

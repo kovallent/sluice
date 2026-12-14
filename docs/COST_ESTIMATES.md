@@ -26,9 +26,9 @@ Stoplog estimates cost before execution with the warehouse's own planner, then a
 - Spark reports about 8 EiB when it has no statistics. Stoplog treats that as no estimate (blocked when cost rules are on). Run `ANALYZE TABLE … COMPUTE STATISTICS`.
 - USD = `dbu_per_hour` × (bytes / `scan_bytes_per_second`) / 3600 × `dbu_usd`.
 
-## Self-hosted engines: Postgres, ClickHouse, Trino, MySQL, MariaDB
+## Self-hosted engines: Postgres, ClickHouse, Trino, MySQL, MariaDB, SQL Server, Oracle, StarRocks, Dremio
 
-None of these bills per query. Each estimate is a byte figure from the engine's planner; USD = bytes / TiB × `usd_per_tib`, a scan-price proxy so the same `cost.*` and budget rules apply on every warehouse. Set `usd_per_tib` to what a scan is worth to you, or use `cost.approval_bytes` and `cost.max_bytes`. All five are `heuristic`.
+None of these bills per query. Each estimate is a byte figure from the engine's planner; USD = bytes / TiB × `usd_per_tib`, a scan-price proxy so the same `cost.*` and budget rules apply on every warehouse. Set `usd_per_tib` to what a scan is worth to you, or use `cost.approval_bytes` and `cost.max_bytes`. All are `heuristic`.
 
 ### Postgres
 - `EXPLAIN (FORMAT JSON) <sql>` plans without running. Postgres cost units are defined relative to one sequential page read (`seq_page_cost = 1`), so bytes = total cost × `block_size` ("page-equivalents"). This includes CPU cost and reflects `LIMIT`, index scans and joins as the planner sees them.
@@ -48,6 +48,24 @@ None of these bills per query. Each estimate is a byte figure from the engine's 
 ### MySQL and MariaDB
 - `EXPLAIN FORMAT=JSON <sql>`. MySQL reports `data_read_per_join` for each table access (bytes over the whole join); Stoplog sums them. MariaDB has no byte figure, so bytes = rows × loops × the table's `AVG_ROW_LENGTH`.
 - Run-time: `max_execution_time` (MySQL, SELECT only) or `max_statement_time` (MariaDB). Note that MariaDB stops `BENCHMARK()` at the limit but reports success; the AST guard blocks `BENCHMARK` anyway.
+
+### SQL Server
+- `SET SHOWPLAN_XML ON` returns the estimated plan instead of running the batch. Each operator's `EstimateIO` uses the optimizer's I/O units, where a scan of N pages costs 0.003125 + 0.000740741 × (N − 1); bytes = pages × 8 KiB × (1 + rebinds + rewinds), summed over operators.
+- A batch that plans as more than one statement fails the estimate.
+- Run-time: the driver's query timeout (the server cancels the query on the TDS attention), `LOCK_TIMEOUT`, and `QUERY_GOVERNOR_COST_LIMIT` at twice the plan cost checked just before (`hard_cost_cap`), so the server refuses a plan that got much costlier.
+
+### Oracle
+- `EXPLAIN PLAN` writes the plan to the session's PLAN_TABLE, which is read and rolled back. Full table and index scans count the object's blocks from optimizer statistics (`ALL_TABLES.BLOCKS`, `ALL_INDEXES.LEAF_BLOCKS`); other access paths count `IO_COST` blocks. The total is at least the root's `IO_COST`, which includes repeated inner scans of nested loops. Bytes = blocks × `block_size` (default 8 KiB). A full scan of a table without statistics falls back to its `IO_COST` and is listed under `no_statistics`.
+- Run-time: `call_timeout`; the server stops the query when the driver breaks the call.
+
+### StarRocks
+- `EXPLAIN COSTS` lists every scan node with `cardinality` (rows) and `avgRowSize` (bytes of the columns read); bytes = Σ rows × width. A scan node without both fails the estimate.
+- Run-time: `query_timeout` and `sql_select_limit` (row cap + 1), both enforced by the server.
+
+### Dremio
+- `EXPLAIN PLAN FOR` gives each scan's rows and row type; bytes = rows × a width per column type (4 for INTEGER/DATE, 8 for BIGINT/DOUBLE/TIMESTAMP, 16 for DECIMAL, 32 for strings and binaries). Dremio's `io` cost is 0 for Iceberg tables, so it is not used.
+- A scan's rows are reported after pushed-down filters, which would under-count what it reads, so a filtered scan is planned again without the filter and counted at full size. An unknown leaf node fails the estimate.
+- Run-time: the job is cancelled on the server when the timeout passes. Dremio OSS has no per-query time limit of its own.
 
 ## DuckDB (demo)
 - `EXPLAIN (FORMAT JSON)`; for each scan, table rows × projected columns × 8 bytes, × `scale_factor`.

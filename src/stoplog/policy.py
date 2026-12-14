@@ -77,6 +77,14 @@ DEFAULT_FUNCTION_BLOCK = [
     "get_lock", "release_lock", "release_all_locks", "sys_exec", "sys_eval",
     # Snowflake system functions (SYSTEM$CANCEL_ALL_QUERIES, SYSTEM$WAIT, ...)
     "system$*", "get_ddl",
+    # Oracle packages, matched on the qualified name (DBMS_XMLGEN.GETXML runs a query
+    # hidden in a string; UTL_HTTP and the URI types reach the network; DBMS_LOCK and
+    # DBMS_SESSION sleep), and XQuery, whose fn:collection("oradb:/...") reads tables
+    "dbms_*", "*.dbms_*", "utl_*", "*.utl_*", "owa_*", "*.owa_*", "htp.*", "htf.*", "*.htp.*",
+    "httpuritype", "dburitype", "xdburitype", "*.httpuritype", "*.dburitype", "*.xdburitype",
+    "xmlquery", "xmlexists", "existsnode",
+    # SQL Server: NEXT VALUE FOR advances a sequence; xp_/sp_ procedures in functions
+    "next_value_for", "xp_*", "sp_*", "*.xp_*", "*.sp_*", "openrowset", "openquery", "opendatasource",
     # Environment and secrets
     "getenv", "current_setting",
     # Generic

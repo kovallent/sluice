@@ -9,7 +9,7 @@
 
 A fail-closed MCP gateway that puts cost and safety guardrails between AI agents and your data warehouse.
 
-Stoplog sits between an agent (Claude Code, Claude Desktop, any MCP client) and Snowflake, BigQuery, Databricks, Postgres, ClickHouse, Trino, MySQL, MariaDB or DuckDB. Before a query runs, it parses the SQL, checks it against one policy file, asks the warehouse what the query will cost, and then allows it, rewrites it, routes it to a capped warehouse, holds it for a human, or blocks it. Every decision goes to a JSON audit log.
+Stoplog sits between an agent (Claude Code, Claude Desktop, any MCP client) and Snowflake, BigQuery, Databricks, Postgres, ClickHouse, Trino, MySQL, MariaDB, SQL Server, Oracle, StarRocks, Dremio or DuckDB. Before a query runs, it parses the SQL, checks it against one policy file, asks the warehouse what the query will cost, and then allows it, rewrites it, routes it to a capped warehouse, holds it for a human, or blocks it. Every decision goes to a JSON audit log.
 
 ```
 agent ──MCP──▶ Stoplog ──▶ warehouse
@@ -84,7 +84,7 @@ Everything is on by default. Leaving a section out of the policy keeps the stric
 | Missing estimate | blocked | If any cost rule is on and the warehouse cannot estimate, the query does not run. |
 | Budgets | $25 per session, $100 per agent per 24 h | Reserved before a query runs, settled to the actual cost when the warehouse reports one. Persisted across restarts. |
 | Routing | off | Above a threshold, run on a separate capped warehouse with its own timeout (Snowflake, Databricks). |
-| Statement timeout | 60 s | Set on the warehouse session (Snowflake, Databricks, Postgres, MySQL, MariaDB), the query (ClickHouse, Trino), the job (BigQuery) or by interrupt (DuckDB). |
+| Statement timeout | 60 s | Set on the warehouse session (Snowflake, Databricks, Postgres, MySQL, MariaDB, StarRocks), the query (ClickHouse, Trino), the job (BigQuery), by a server-side cancel when the driver's timer fires (SQL Server, Oracle, Dremio) or by interrupt (DuckDB). |
 | Concurrency | 4 queries | Per server. |
 | Result size | 1 MB | Rows beyond it are cut so results fit the agent's context. |
 | Audit | `stoplog-audit.jsonl` | Cannot be disabled. A decision record is written and fsynced before execution; if it can't be written, nothing runs. |
@@ -106,9 +106,13 @@ Every estimate carries an accuracy tier, shown to the agent, the approver and th
 | ClickHouse | `EXPLAIN ESTIMATE` rows after index pruning × stored bytes per row | `heuristic` | `max_execution_time`, `max_rows_to_read` set just above the estimate, `readonly=1` |
 | Trino | `EXPLAIN (TYPE IO, FORMAT JSON)` estimated input bytes | `heuristic` | `query_max_execution_time`, `query_max_scan_physical_bytes` set just above the estimate, read-only transaction |
 | MySQL, MariaDB | `EXPLAIN FORMAT=JSON` bytes read (MySQL) or rows × row length (MariaDB) | `heuristic` | `max_execution_time` / `max_statement_time`, read-only transaction |
+| SQL Server | `SHOWPLAN_XML` operator I/O cost turned back into 8 KiB pages | `heuristic` | query timeout (server cancels on attention), `LOCK_TIMEOUT`, `QUERY_GOVERNOR_COST_LIMIT` at twice the checked plan cost, plan must be one `SELECT`, rolled back |
+| Oracle | `EXPLAIN PLAN`: full scans from block statistics, other access from `IO_COST` | `heuristic` | `call_timeout` (server stops the call), plan must be a `SELECT`, read-only transaction |
+| StarRocks | `EXPLAIN COSTS` rows × column width per scan | `heuristic` | `query_timeout`, `sql_select_limit`, plan may only have a `RESULT SINK` |
+| Dremio | `EXPLAIN PLAN` rows × column widths per scan, filtered scans at full size | `heuristic` | job cancelled on the server at the timeout, plan must not write |
 | DuckDB | `EXPLAIN (FORMAT JSON)` + table stats | `heuristic` (simulated pricing) | interrupt on timeout |
 
-Postgres, ClickHouse, Trino, MySQL and MariaDB do not bill per query, so their USD figure is a scan-price proxy (`usd_per_tib`) that lets the same cost rules work on every warehouse; byte caps (`cost.approval_bytes`, `cost.max_bytes`) work too. Rates (`credit_usd`, `usd_per_tib`, `dbu_usd`) come from your connection config: set them to your contract. Details in [`docs/COST_ESTIMATES.md`](https://github.com/kovallent/stoplog/blob/main/docs/COST_ESTIMATES.md).
+Postgres, ClickHouse, Trino, MySQL, MariaDB, SQL Server, Oracle, StarRocks and Dremio do not bill per query, so their USD figure is a scan-price proxy (`usd_per_tib`) that lets the same cost rules work on every warehouse; byte caps (`cost.approval_bytes`, `cost.max_bytes`) work too. Rates (`credit_usd`, `usd_per_tib`, `dbu_usd`) come from your connection config: set them to your contract. Details in [`docs/COST_ESTIMATES.md`](https://github.com/kovallent/stoplog/blob/main/docs/COST_ESTIMATES.md).
 
 ## Approvals
 
@@ -132,6 +136,10 @@ Stoplog refuses to start with an over-privileged identity:
 - **ClickHouse:** users with write, DDL, `SYSTEM`, `KILL`, access-management or external-source grants (`URL`, `S3`, `FILE`, `REMOTE`, ...), including through roles, are refused. Every query is sent with `readonly=1`, which also stops `SETTINGS` overrides inside the query.
 - **Trino:** there is no grant listing that covers every access-control plugin, so Stoplog asks the engine at startup: for each catalog it validates a `CREATE TABLE ... AS` and an `INSERT` with `EXPLAIN (TYPE VALIDATE)`, which checks access without running anything. If either would be allowed, it refuses to start. Trino's default allow-all access control fails this check, so configure access control first. Every query runs in a read-only transaction.
 - **MySQL, MariaDB:** any privilege other than `SELECT`, `SHOW VIEW`, `SHOW DATABASES` and `USAGE`, directly or through roles, or `WITH GRANT OPTION`, is refused. Every query runs in a `READ ONLY` transaction, and the session pins `sql_mode` so the server reads quotes and backslashes the way Stoplog's parser does.
+- **SQL Server:** `sysadmin`, `db_owner`, any server permission beyond `CONNECT SQL` / `VIEW ANY DATABASE`, any database permission beyond `CONNECT`, `SELECT`, `SHOWPLAN` and the `VIEW ...` family, write or `CONTROL` access to any table or view, and `EXECUTE` on any user procedure are refused, unless `allow_write_grants: true`. `SHOWPLAN` is required, and `schema` must match the user's default schema. SQL Server has no read-only session, so before each query the server's own plan must show exactly one `SELECT` (no write, stacked batch, `SELECT INTO`, `EXEC`, `WAITFOR` or `NEXT VALUE FOR`), and the query runs in a transaction that is always rolled back.
+- **Oracle:** administrators (`DBA`, `SYS`, `SYSTEM`), any system privilege beyond `CREATE SESSION` and the read-only `ANY` privileges, owning objects, and any object privilege other than `SELECT`/`READ` on a table or view (including `SELECT` on a sequence, which allows `NEXTVAL`, and `EXECUTE` on PL/SQL) are refused, unless `allow_write_grants: true`. Oracle's read-only transaction does not stop DDL (it commits first), so before each query the plan must be a `SELECT` with no sequence step; the query then runs in `SET TRANSACTION READ ONLY` and is rolled back.
+- **StarRocks:** `root`, the built-in admin roles and any privilege other than `SELECT` or `USAGE`, directly or through roles, are refused. StarRocks accepts `SET transaction_read_only` but ignores it, so before each query the plan may only have a `RESULT SINK` (an `INSERT`, `INSERT INTO FILES` or DDL is refused).
+- **Dremio:** administrators are refused unless `allow_admin: true`. **Dremio OSS makes every user an administrator** (any user can create users and sources and run `ALTER SYSTEM`), so on OSS the flag is required, and the AST guard and the plan check (the server must be able to `EXPLAIN` the statement, and the plan must not write a table) are the only defences. Prefer an edition with access control for production.
 - **DuckDB:** opened read-only with external access disabled and configuration locked.
 
 Secrets are never read from YAML: write `password: env:SNOWFLAKE_PASSWORD`.
@@ -145,15 +153,19 @@ Secrets are never read from YAML: write `password: env:SNOWFLAKE_PASSWORD`.
 | ClickHouse | `pip install "stoplog[clickhouse]"` | real ClickHouse 25.8 in CI (Docker) |
 | Trino | `pip install "stoplog[trino]"` | real Trino 479 with file-based access control in CI (Docker) |
 | MySQL, MariaDB | `pip install "stoplog[mysql]"` | real MySQL 8.4 and MariaDB 11.8 in CI (Docker) |
+| SQL Server | `pip install "stoplog[sqlserver]"` | real SQL Server 2022 (Developer edition) in CI (Docker) |
+| Oracle | `pip install "stoplog[oracle]"` | real Oracle Database Free (23ai/26ai) in CI (Docker) |
+| StarRocks | `pip install "stoplog[starrocks]"` | real StarRocks 3.5 in CI (Docker) |
+| Dremio | included (REST API) | real Dremio OSS 26 in CI (Docker) |
 | Snowflake | `pip install "stoplog[snowflake]"` | mocked connector only |
 | BigQuery | `pip install "stoplog[bigquery]"` | mocked client (real `QueryJobConfig`) only |
 | Databricks | `pip install "stoplog[databricks]"` | mocked connector only |
 
-The self-hosted adapters run in CI against real servers started from [`tests/live/compose.yaml`](https://github.com/kovallent/stoplog/blob/main/tests/live/compose.yaml); managed versions (RDS, Aurora, Supabase, Neon, ClickHouse Cloud, Starburst Galaxy, PlanetScale) use the same adapters but have not been tested. The Snowflake, BigQuery and Databricks adapters have not yet been run against live accounts. See [`docs/TESTING.md`](https://github.com/kovallent/stoplog/blob/main/docs/TESTING.md) for what the mocks cover and the live checks still to do.
+The self-hosted adapters run in CI against real servers started from [`tests/live/compose.yaml`](https://github.com/kovallent/stoplog/blob/main/tests/live/compose.yaml); managed versions (RDS, Aurora, Supabase, Neon, ClickHouse Cloud, Starburst Galaxy, PlanetScale, Azure SQL, Fabric Warehouse, Synapse dedicated SQL pools, Autonomous Database, CelerData, Dremio Cloud) use the same adapters or dialects but have not been tested. The Snowflake, BigQuery and Databricks adapters have not yet been run against live accounts. See [`docs/TESTING.md`](https://github.com/kovallent/stoplog/blob/main/docs/TESTING.md) for what the mocks cover and the live checks still to do.
 
 ## Dangerous-SQL benchmark
 
-`stoplog bench` runs 119 agent-failure cases (destructive writes, writes hidden in CTEs, stacked statements, opaque commands, file and stage reads, secret and side-effect functions, dynamic identifiers, PII through CTEs, unions and subqueries, cartesian joins, recursive CTEs, missing partition filters, unparseable SQL, and per-dialect attacks such as MySQL `/*! */` comments, ClickHouse `SETTINGS` overrides, Trino pass-through queries and Postgres `query_to_xml`) and 44 valid complex queries that must pass. The corpus is [`src/stoplog/data/dangerous_sql.yaml`](https://github.com/kovallent/stoplog/blob/main/src/stoplog/data/dangerous_sql.yaml), plain YAML that other tools can run too. AST and policy checks take well under a millisecond per query at p50.
+`stoplog bench` runs 221 cases: agent failures (destructive writes, writes hidden in CTEs, stacked statements, opaque commands, file and stage reads, secret and side-effect functions, dynamic identifiers, PII through CTEs, unions and subqueries, cartesian joins, recursive CTEs, missing partition filters, unparseable SQL, and per-dialect attacks such as MySQL `/*! */` comments, nested comments that Dremio ends early, ClickHouse `SETTINGS` overrides, Trino pass-through queries, Postgres `query_to_xml`, Oracle `DBMS_XMLGEN` and database links, and T-SQL lock hints) and valid complex queries in every dialect that must pass. The corpus is [`src/stoplog/data/dangerous_sql.yaml`](https://github.com/kovallent/stoplog/blob/main/src/stoplog/data/dangerous_sql.yaml), plain YAML that other tools can run too. AST and policy checks take well under a millisecond per query at p50.
 
 ## Development
 

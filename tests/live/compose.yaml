@@ -1,7 +1,17 @@
 # Local warehouses for the live adapter tests (tests/live/). No accounts needed.
 #
 #   docker compose -f tests/live/compose.yaml up -d --wait
-#   STOPLOG_LIVE=1 python -m pytest tests/live
+#   STOPLOG_LIVE=1 STOPLOG_LIVE_ENGINES=postgres,clickhouse,trino,mysql,mariadb python -m pytest tests/live
+#
+# The heavy engines (SQL Server, Oracle Free, StarRocks, Dremio: about 19 GB of images
+# and 8 GB of memory) are in the `heavy` profile:
+#
+#   docker compose -f tests/live/compose.yaml --profile heavy up -d --wait sqlserver oracle starrocks dremio
+#   STOPLOG_LIVE=1 STOPLOG_LIVE_ENGINES=sqlserver,oracle,starrocks,dremio python -m pytest tests/live
+#
+# Licences: SQL Server runs as the free Developer edition (development and testing
+# only), Oracle as Oracle Database Free (gvenzl/oracle-free, a community build of
+# Oracle's free image), StarRocks and Dremio OSS are Apache 2.0.
 #
 # CI starts the same file. Ports are offset from the defaults so they do not clash
 # with a database you already run locally. Passwords are throwaway test values.
@@ -64,3 +74,52 @@ services:
       interval: 2s
       timeout: 5s
       retries: 90
+
+  sqlserver:
+    profiles: [heavy]
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: Stoplog-admin1 # SQL Server requires a complex sa password
+    ports: ["11433:1433"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'SELECT 1' -b -o /dev/null"]
+      interval: 3s
+      timeout: 10s
+      retries: 100
+
+  oracle:
+    profiles: [heavy]
+    image: gvenzl/oracle-free:23-slim-faststart
+    environment:
+      ORACLE_PASSWORD: stoplog-admin
+    ports: ["11521:1521"]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 5s
+      timeout: 10s
+      retries: 100
+
+  starrocks:
+    profiles: [heavy]
+    image: starrocks/allin1-ubuntu:3.5.9
+    # The backend refuses to start with fewer than 60,000 file descriptors.
+    ulimits:
+      nofile: {soft: 65535, hard: 65535}
+    ports: ["19030:9030"]
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -h127.0.0.1 -P9030 -uroot -e 'SHOW BACKENDS\\G' | grep -q 'Alive: true'"]
+      interval: 5s
+      timeout: 10s
+      retries: 100
+
+  dremio:
+    profiles: [heavy]
+    image: dremio/dremio-oss:26.0
+    ports: ["19047:9047"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9047/apiv2/server_status | grep -q OK"]
+      interval: 5s
+      timeout: 10s
+      retries: 100
