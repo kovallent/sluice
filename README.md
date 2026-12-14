@@ -101,7 +101,7 @@ Every estimate carries an accuracy tier, shown to the agent, the approver and th
 | Warehouse | Source | Tier | Hard backstop at run time |
 |---|---|---|---|
 | BigQuery | dry-run job `total_bytes_processed` | `exact` (on-demand pricing) | `maximum_bytes_billed` set just above the estimate |
-| Snowflake | `EXPLAIN USING JSON` `bytesAssigned`, credits from warehouse size | `heuristic` (bytes are an upper bound) | `STATEMENT_TIMEOUT_IN_SECONDS`, optional capped routing warehouse |
+| Snowflake | `EXPLAIN USING JSON` `bytesAssigned`, credits from warehouse size | `heuristic` (bytes are a planner estimate; prefer USD caps) | `STATEMENT_TIMEOUT_IN_SECONDS`, optional capped routing warehouse |
 | Databricks | `EXPLAIN COST` `sizeInBytes`, DBUs from throughput | `heuristic` | `STATEMENT_TIMEOUT`, optional capped routing warehouse |
 | Postgres | `EXPLAIN (FORMAT JSON)` total cost × block size (page-equivalents) | `heuristic` | `statement_timeout`, `lock_timeout`, read-only transaction |
 | ClickHouse | `EXPLAIN ESTIMATE` rows after index pruning × stored bytes per row | `heuristic` | `max_execution_time`, `max_rows_to_read` set just above the estimate, `readonly=1` |

@@ -165,6 +165,7 @@ class SnowflakeAdapter(Adapter):
         current = str(rows[0][0] or "").upper() if rows else ""
         if current in ADMIN_ROLES:
             raise PreflightError(f"refusing to serve with admin role {current}; create a least-privilege read-only role.")
+        warnings.extend(self._warehouse_type_warnings())
         if self.conf.allow_write_grants:
             warnings.append("allow_write_grants is on: the role's write grants were not checked.")
             return warnings
@@ -185,6 +186,24 @@ class SnowflakeAdapter(Adapter):
         if features:
             warnings.append("account feature privileges (not data writes): " + "; ".join(sorted(set(features))[:10]))
         return warnings
+
+    def _warehouse_type_warnings(self) -> list[str]:
+        """The credit estimate models a standard, sized warehouse. Adaptive warehouses
+        (the default in newer accounts) have no size and bill per query."""
+        out = []
+        for wh in {self.conf.warehouse.upper()}:
+            try:
+                cols, rows = self._query("SHOW WAREHOUSES LIKE %s", (wh.strip('"'),))
+            except Exception as e:
+                out.append(f"could not read the type of warehouse {wh}: {str(e)[:200]}")
+                continue
+            idx = {c.lower(): i for i, c in enumerate(cols)}
+            for r in rows:
+                kind = str(r[idx["type"]]).upper() if "type" in idx else ""
+                if kind and kind != "STANDARD":
+                    out.append(f"warehouse {wh} is {kind}: Stoplog's credit estimate assumes a STANDARD warehouse of "
+                               f"size {self.conf.warehouse_size}, so USD estimates and cost rules may not match billing.")
+        return out
 
     def _write_grants(self, kind: str, role: str, seen: set[str], depth: int = 0, features: list[str] | None = None) -> list[str]:
         key = f"{kind}:{role.upper()}"
@@ -236,8 +255,10 @@ class SnowflakeAdapter(Adapter):
         details.update(
             partitions_total=gs.get("partitionsTotal"),
             partitions_assigned=gs.get("partitionsAssigned"),
-            bytes_accuracy="upper_bound",
-            note="bytesAssigned is after compile-time pruning; credits are a heuristic from warehouse size.",
+            bytes_accuracy="planner_estimate",
+            note=("bytesAssigned is the size of the micro-partitions left after compile-time pruning, all columns "
+                  "included; it is usually close to bytes scanned but was seen 3.9x lower on a date-range filter. "
+                  "Credits are a heuristic from warehouse size."),
         )
         return CostEstimate(bytes=nbytes, usd=usd, accuracy="heuristic", source="snowflake.explain", details=details)
 

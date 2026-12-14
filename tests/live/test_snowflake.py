@@ -131,7 +131,7 @@ def test_estimate_comes_from_explain_and_prunes(ro):
     for e in (full, narrow, small):
         assert e.ok, e.error
         assert e.source == "snowflake.explain" and e.accuracy == "heuristic"
-        assert e.details["bytes_accuracy"] == "upper_bound"
+        assert e.details["bytes_accuracy"] == "planner_estimate"
     assert full.bytes > small.bytes > 0
     assert full.details["partitions_total"] > 1, full.details
     # ORDERS is sorted by order_date, so one day's filter prunes most micro-partitions.
@@ -304,6 +304,9 @@ ACCURACY_QUERIES = {
     "orders-all-columns": f"SELECT COUNT(DISTINCT note), MAX(order_date), SUM(amount), MAX(customer_id) FROM {T}.ORDERS",
     "orders-one-day": f"SELECT SUM(amount) FROM {T}.ORDERS WHERE order_date = '2026-03-01'",
     "orders-one-month": f"SELECT customer_id, SUM(amount) FROM {T}.ORDERS WHERE order_date BETWEEN '2026-05-01' AND '2026-05-31' GROUP BY 1",
+    "orders-one-month-again": f"SELECT customer_id, SUM(amount) FROM {T}.ORDERS WHERE order_date BETWEEN '2026-05-01' AND '2026-05-31' GROUP BY 1",
+    "orders-one-month-no-group": f"SELECT SUM(amount) FROM {T}.ORDERS WHERE order_date BETWEEN '2026-05-01' AND '2026-05-31'",
+    "orders-one-week": f"SELECT SUM(amount) FROM {T}.ORDERS WHERE order_date >= '2026-07-01' AND order_date < '2026-07-08'",
     "orders-group-by": f"SELECT customer_id, COUNT(*), AVG(amount) FROM {T}.ORDERS GROUP BY 1",
     "orders-self-join": f"SELECT COUNT(*) FROM {T}.ORDERS a JOIN {T}.CUSTOMERS c ON a.customer_id = c.customer_id WHERE c.name LIKE 'name 1%'",
     "orders-top-n": f"SELECT id, amount FROM {T}.ORDERS ORDER BY amount DESC, id LIMIT 10",
@@ -325,7 +328,9 @@ ACCURACY_QUERIES = {
 
 def test_cost_estimate_accuracy(ro):
     """Each query: EXPLAIN estimate, then run it (no result cache) and read
-    QUERY_HISTORY. Asserts the `upper_bound` claim on bytes; reports everything else."""
+    QUERY_HISTORY. Asserts that the USD estimate is never below the marginal compute
+    the query used (the claim cost rules rely on) and that the warehouse is standard;
+    reports the byte error, which is not bounded (see the first live run below)."""
     ro._query("ALTER SESSION SET USE_CACHED_RESULT = FALSE")
     rows = []
     for name, sql in ACCURACY_QUERIES.items():
@@ -383,6 +388,8 @@ def test_cost_estimate_accuracy(ro):
     print(json.dumps(summary, indent=2))
     for x in rows:
         print(json.dumps({k: v for k, v in x.items() if k != "plan_global_stats"}, default=str))
-    over = [x["name"] for x in rows if x["scanned_bytes"] > x["estimated_bytes"] * 1.05 + 1024**2]
-    assert not over, f"scanned more than EXPLAIN's bytesAssigned (the estimate is labelled an upper bound): {over}"
-
+    # First live run, 2026-12-14: 17 of 18 scanned within 0.1% of bytesAssigned, but a
+    # one-month range on ORDERS scanned 3.9x more, so bytes are not an upper bound.
+    under = [x["name"] for x in rows if x["estimated_usd"] < x["actual_usd_marginal"]]
+    assert not under, f"estimated USD below the marginal compute actually used: {under}"
+    assert all(str(x["warehouse_size"]).upper().replace("-", "") == "XSMALL" for x in rows), [x["warehouse_size"] for x in rows]

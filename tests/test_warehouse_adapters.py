@@ -240,9 +240,9 @@ def test_snowflake_estimate_from_explain_json():
     e = ad.estimate("SELECT id FROM orders")
     assert e.ok and e.source == "snowflake.explain" and e.accuracy == "heuristic"
     assert e.bytes == 200 * 1024**3
-    assert e.details["partitions_assigned"] == 40 and e.details["bytes_accuracy"] == "upper_bound"
-    # 200 GiB at 200 MiB/s per credit-hour on X-SMALL (1 credit/h): 1024 s ≈ 0.284 credits ≈ $0.85
-    assert e.usd == pytest.approx(0.8533, rel=0.01)
+    assert e.details["partitions_assigned"] == 40 and e.details["bytes_accuracy"] == "planner_estimate"
+    # 200 GiB at 512 MiB/s per credit-hour on X-SMALL (1 credit/h): 400 s ≈ 0.111 credits ≈ $0.33
+    assert e.usd == pytest.approx(0.3333, rel=0.01)
     assert sf_log(conns[None])[0][0] == "EXPLAIN USING JSON SELECT id FROM orders"
 
 
@@ -264,7 +264,7 @@ def test_snowflake_execute_sets_timeout_tag_and_routes():
 
 
 def test_snowflake_guard_routes_heavy_query(policy_factory):
-    plan = {"GlobalStats": {"partitionsTotal": 10, "partitionsAssigned": 10, "bytesAssigned": 500 * 1024**3}}
+    plan = {"GlobalStats": {"partitionsTotal": 10, "partitionsAssigned": 10, "bytesAssigned": 2000 * 1024**3}}
     ad, conns = sf_adapter({"EXPLAIN USING JSON": (["plan"], [(json.dumps(plan),)]), "SELECT": (["N"], [(1,)])})
     p = policy_factory(routing={"heavy_query_usd": 1.0, "warehouse": "AGENT_CAPPED_XS"}, cost={"approval_usd": 5, "max_usd": 10})
     o = Guard(p, ad).run("SELECT count(*) AS n FROM orders", agent_id="a", session_id="s")
@@ -449,6 +449,14 @@ def test_env_secrets_and_strict_connection_config(tmp_path, monkeypatch):
     f.write_text("connection:\n  type: duckdb\n  pth: x\n")
     with pytest.raises(Exception):
         load_connection(f)
+
+
+def test_snowflake_preflight_warns_on_adaptive_warehouse():
+    resp = dict(SF_OK)
+    resp["SHOW WAREHOUSES LIKE"] = (["name", "state", "type", "size"], [("AGENT_WH", "SUSPENDED", "ADAPTIVE", None)])
+    ad, _ = sf_adapter(resp)
+    warnings = ad.preflight()
+    assert any("ADAPTIVE" in w and "STANDARD" in w for w in warnings), warnings
 
 
 def test_snowflake_public_feature_privileges_are_warnings_not_refusals():

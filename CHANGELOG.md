@@ -19,7 +19,12 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 - 58 corpus cases for T-SQL, Oracle, StarRocks, Dremio and nested comments.
 - StarRocks: a scan of a table with no statistics fails the estimate instead of being priced as one row.
 
+### Changed
+- Snowflake estimates: `bytes_accuracy` is now `planner_estimate`, not `upper_bound`. Live, 17 of 18 queries scanned within 0.1% of `bytesAssigned` but a date-range filter scanned 3.9x more, so byte caps on Snowflake are approximate; USD estimates stayed above the compute used. The default `scan_bytes_per_second_per_credit` is now 512 MiB/s (measured X-Small throughput was 0.55 to 2.2 GiB/s), so USD estimates drop by about 60% for large scans.
+- Snowflake preflight warns when the warehouse is not `STANDARD` (newer accounts create adaptive warehouses by default, which the credit model does not cover), and reports Snowflake's default account feature privileges on `PUBLIC` as warnings.
+
 ### Security
+- Snowflake: on trial accounts, `PUBLIC` holds `SNOWFLAKE_LEARNING_ROLE` and with it `CREATE SCHEMA`, so every role can write; preflight refuses and says how to revoke it.
 - Snowflake: a read-only role could still write through secondary roles. Since Snowflake's 2024_08 behavior change a new user's `DEFAULT_SECONDARY_ROLES` is `('ALL')`, so every role granted to the user is active next to the configured role, and preflight only checked the configured role. Every Snowflake connection now runs `USE SECONDARY ROLES NONE` and checks `CURRENT_SECONDARY_ROLES()` and `CURRENT_ROLE()` before use; if either check fails, nothing runs.
 - Snowflake preflight also checks grants to `PUBLIC` (which every role inherits) and to granted database and application roles, treats `WRITE`, `APPLY ...`, `MANAGE ...`, `EXECUTE ...`, `IMPORT SHARE` and similar privileges as write grants, and refuses an admin role by name before signing in.
 - Snowflake: one connection per thread and warehouse, so a slow query no longer holds up estimates and schema calls, and one query's timeout and query tag cannot be applied to another.

@@ -16,9 +16,12 @@ Stoplog estimates cost before execution with the warehouse's own planner, then a
 - At run time `maximum_bytes_billed` is set to the estimate + 20% + 10 MiB, so BigQuery itself fails the job if it would bill more.
 
 ## Snowflake
-- `EXPLAIN USING JSON <sql>` compiles without running. `GlobalStats.bytesAssigned` is the bytes left after compile-time pruning (an upper bound on the scan).
+- `EXPLAIN USING JSON <sql>` compiles without running. `GlobalStats.bytesAssigned` is the size of the micro-partitions left after compile-time pruning, all columns included (reading fewer columns does not lower it).
+- Measured live on 2026-12-14 (X-Small, 18 queries on generated data and TPC-H SF1/SF10, result cache off): 17 of 18 scanned within 0.1% of `bytesAssigned`, but a one-month date range scanned 3.9x more (4 of 24 partitions assigned, about 16 partitions' worth scanned). So the bytes are a planner estimate, not an upper bound: prefer `cost.max_usd` and the statement timeout over `cost.max_bytes` on Snowflake. Every USD estimate was above the marginal compute the query used, mostly because of the 60 s resume minimum. Report: `tests/live/test_snowflake.py::test_cost_estimate_accuracy`.
+- Measured scan throughput on X-Small was 0.55 to 2.2 GiB/s (median about 1 GiB/s) for queries that ran longer than half a second; the default `scan_bytes_per_second_per_credit` is 512 MiB/s, below all of them.
+- Adaptive warehouses (the default for `CREATE WAREHOUSE` in newer accounts) have no size and bill per query, so this credit model does not apply to them; `stoplog doctor` warns when the configured warehouse is not `STANDARD`. Create the Stoplog warehouse with `WAREHOUSE_TYPE = STANDARD`.
 - Credits ≈ credits/hour(size) × max(60 s, bytes / (`scan_bytes_per_second_per_credit` × credits/hour)) / 3600. Because larger warehouses scan proportionally faster, scan-bound credits are roughly size-independent; the 60 s term models the resume minimum.
-- USD = credits × `credit_usd` (default 3.0; set yours). The default throughput (200 MiB/s per credit/hour) is a placeholder: calibrate it from `QUERY_HISTORY` (`BYTES_SCANNED / EXECUTION_TIME`).
+- USD = credits × `credit_usd` (default 3.0; set yours). Calibrate the throughput from your own `QUERY_HISTORY` (`BYTES_SCANNED / EXECUTION_TIME`).
 - There is no per-query credit cap in Snowflake, so the run-time backstops are the statement timeout and, for heavy queries, routing to a small warehouse with its own resource monitor.
 
 ## Databricks
