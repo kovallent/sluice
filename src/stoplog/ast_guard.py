@@ -121,6 +121,15 @@ _EXECUTABLE_COMMENTS: dict[str, tuple[re.Pattern[str], str]] = {
 #: comment. Agents never need nested comments; any ``/*`` inside a comment blocks.
 _NESTED_COMMENT = re.compile(r"/\*(?:(?!\*/).)*?/\*", re.S)
 
+#: Characters that engines read differently from sqlglot, found by sending probes to the
+#: real servers (tests/live/test_lexer_agreement.py): Postgres and SQL Server stop reading
+#: at a NUL byte, so text the guard checked (a WHERE, a LIMIT) never reaches the planner;
+#: Oracle ends a ``--`` comment only at a line feed, so after a lone carriage return the
+#: server still reads a comment where sqlglot reads code, and a string the guard saw can
+#: become code. Other C0 controls, DEL, the Unicode line separators and a byte-order mark
+#: have no use in a query. Tab, line feed and CRLF stay allowed.
+_UNSAFE_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029\ufeff]|\r(?!\n)")
+
 #: SQL Server table hints that only relax locking. Every other table hint (UPDLOCK,
 #: XLOCK, HOLDLOCK, TABLOCKX, INDEX(...), ...) is blocked, like SELECT ... FOR UPDATE.
 _SAFE_TABLE_HINTS = {"nolock", "readuncommitted", "readcommitted", "noexpand"}
@@ -329,8 +338,11 @@ def _check_cartesian(select: exp.Select, analysis: Analysis) -> None:
         if _is_single_row_subquery(target):
             continue
         alias = _join_alias(join)
-        if kind != "cross" and _links_join(select.args.get("where"), alias):
-            continue  # implicit join: FROM a, b WHERE a.id = b.id
+        if _links_join(select.args.get("where"), alias):
+            # Implicit join: FROM a, b WHERE a.id = b.id. sqlglot's BigQuery, ClickHouse
+            # and Databricks dialects record a comma join as CROSS, and CROSS JOIN b
+            # WHERE a.id = b.id is the same inner join, so both count.
+            continue
         analysis.block(
             "cartesian_join",
             f"Join to '{target.sql()}' has no join condition (cartesian product). "
@@ -362,17 +374,26 @@ def _restricts(node: exp.Expression, alias: str, column: str) -> bool:
     """Is `node` a predicate that, whenever it is true, limits rows by `column`?
 
     A conjunct (``AND``) restricts if any part restricts. A disjunction (``OR``)
-    restricts only if every branch restricts, so ``event_date IS NOT NULL OR 1=1``
-    does not count. A comparison counts when the column is on one side only, so
-    ``event_date = event_date`` does not count. ``NOT``, ``<>`` and ``IS NOT NULL``
-    keep almost every row and do not count.
+    restricts only if every branch restricts and the branches together do not cover
+    every value, so ``event_date IS NOT NULL OR 1=1`` and ``event_date < x OR
+    event_date >= x`` do not count. A comparison counts when the column is on one side
+    only, so ``event_date = event_date`` does not count. ``NOT``, ``<>``, ``IS NOT
+    NULL`` and a ``LIKE`` pattern of wildcards only keep almost every row and do not
+    count.
     """
     while isinstance(node, exp.Paren):
         node = node.this
+    if node.args.get("negate"):
+        return False  # sqlglot writes some NOT forms (Postgres IS NOT NULL) as negate=True
     if isinstance(node, exp.And):
         return any(_restricts(c, alias, column) for c in node.flatten())
     if isinstance(node, exp.Or):
-        return all(_restricts(c, alias, column) for c in node.flatten())
+        branches = list(node.flatten())
+        return all(_restricts(c, alias, column) for c in branches) and not _covers_every_value(branches, alias, column)
+    if isinstance(node, (exp.Like, exp.ILike)):
+        pattern = node.expression
+        if isinstance(pattern, exp.Literal) and pattern.is_string and set(pattern.this) <= {"%", "_"}:
+            return False  # LIKE '%' matches every non-null value
     if isinstance(node, _RESTRICTING_COMPARISONS):
         left = _refs_column(node.this, alias, column)
         right = _refs_column(node.expression, alias, column)
@@ -392,12 +413,100 @@ def _restricts(node: exp.Expression, alias: str, column: str) -> bool:
     return False
 
 
+def _constant(node: exp.Expression | None) -> tuple[str, object] | None:
+    """A comparable constant: a number, or a string (dates written as ISO strings, or
+    DATE '...' / CAST('...' AS DATE), order correctly as strings)."""
+    while isinstance(node, (exp.Paren, exp.Cast)):
+        node = node.this
+    if isinstance(node, exp.Neg) and isinstance(node.this, exp.Literal) and not node.this.is_string:
+        inner = _constant(node.this)
+        return ("num", -inner[1]) if inner else None  # type: ignore[operator]
+    if isinstance(node, exp.Literal):
+        if node.is_string:
+            return ("str", node.this)
+        try:
+            return ("num", float(node.this))
+        except ValueError:
+            return None
+    return None
+
+
+def _interval(node: exp.Expression, alias: str, column: str) -> tuple[str, object, object] | None:
+    """The values of `column` a simple comparison keeps, as (kind, low, high) with None
+    for an open end, or None when the branch is not `column <op> constant`."""
+    while isinstance(node, exp.Paren):
+        node = node.this
+    ops = {exp.GT: "gt", exp.GTE: "gt", exp.LT: "lt", exp.LTE: "lt", exp.EQ: "eq"}
+    for typ, op in ops.items():
+        if type(node) is typ:
+            col, const, flipped = node.this, node.expression, False
+            if not _is_the_column(col, alias, column):
+                col, const, flipped = node.expression, node.this, True
+                if not _is_the_column(col, alias, column):
+                    return None
+            c = _constant(const)
+            if c is None:
+                return None
+            if op == "eq":
+                return (c[0], c[1], c[1])
+            if flipped:
+                op = "lt" if op == "gt" else "gt"
+            return (c[0], c[1], None) if op == "gt" else (c[0], None, c[1])
+    if isinstance(node, exp.Between) and _is_the_column(node.this, alias, column):
+        lo, hi = _constant(node.args.get("low")), _constant(node.args.get("high"))
+        if lo and hi and lo[0] == hi[0]:
+            return (lo[0], lo[1], hi[1])
+    return None
+
+
+def _is_the_column(node: exp.Expression, alias: str, column: str) -> bool:
+    while isinstance(node, (exp.Paren, exp.Cast)):
+        node = node.this
+    return isinstance(node, exp.Column) and _norm(node.name) == _norm(column) and _norm(node.table) in ("", alias)
+
+
+def _covers_every_value(branches: list[exp.Expression], alias: str, column: str) -> bool:
+    """True when OR-ed comparisons of `column` with constants keep every value (or all
+    but single points, as ``x < c OR x > c`` does): a tautology that prunes nothing.
+    ``IS NULL`` branches only add the nulls. Branches of any other shape make the
+    answer False (the OR is judged branch by branch)."""
+    intervals = []
+    for b in branches:
+        inner = b
+        while isinstance(inner, exp.Paren):
+            inner = inner.this
+        if isinstance(inner, exp.Is) and not inner.args.get("negate") and isinstance(inner.expression, exp.Null):
+            continue
+        iv = _interval(b, alias, column)
+        if iv is None:
+            return False
+        intervals.append(iv)
+    if not intervals or len({k for k, _, _ in intervals}) != 1:
+        return False
+    # Ends as sortable keys: (0,) is minus infinity, (2,) plus infinity, (1, v) a value.
+    spans = sorted(((0,) if lo is None else (1, lo), (2,) if hi is None else (1, hi)) for _, lo, hi in intervals)
+    if spans[0][0] != (0,):
+        return False
+    reach = spans[0][1]
+    for lo, hi in spans[1:]:
+        if lo > reach:  # a gap wider than a single point
+            return False
+        reach = max(reach, hi)
+    return reach == (2,)
+
+
 def _where_refs(select: exp.Select, alias: str, column: str) -> bool:
     """True if the WHERE clause restricts rows by `column` (see `_restricts`)."""
     where = select.args.get("where")
     if where is None:
         return False
     return _restricts(where.this, alias, column)
+
+
+def _describe_char(c: str) -> str:
+    if c.startswith("\r"):
+        return "a carriage return without a line feed"
+    return f"the control character U+{ord(c[0]):04X}"
 
 
 def analyze(sql: str, dialect: str, rules: GuardRules | None = None) -> Analysis:
@@ -408,6 +517,13 @@ def analyze(sql: str, dialect: str, rules: GuardRules | None = None) -> Analysis
     if not sql or not sql.strip():
         a.block("parse_error", "Empty SQL.")
         return a
+    bad = _UNSAFE_CHARS.search(sql)
+    if bad:
+        a.block(
+            "control_character",
+            f"The SQL contains {_describe_char(bad.group())} at position {bad.start()}. Engines disagree with the "
+            "guard on where such text ends, so it is not allowed; use spaces, tabs and line feeds.",
+        )
     lexical = _EXECUTABLE_COMMENTS.get(_norm(dialect))
     if lexical and lexical[0].search(sql):
         a.block("executable_comment", lexical[1])
@@ -594,6 +710,131 @@ def _blocked_columns_for(ref: TableRef, rules: GuardRules) -> list[str]:
     return out
 
 
+#: DuckDB and ClickHouse `COLUMNS('regex')` and DuckDB `#3` pick table columns by
+#: pattern or position, so the guard cannot tell which columns they read.
+_EXPANDING_NODES = tuple(getattr(exp, n) for n in ("Columns", "PositionalColumn") if hasattr(exp, n))
+
+
+def _is_star(node: exp.Expression) -> str | None:
+    """'' for `*`, the qualifier for `t.*`, None for anything else."""
+    if isinstance(node, exp.Star):
+        return ""
+    if isinstance(node, exp.Column) and isinstance(node.this, exp.Star):
+        return _norm(node.table)
+    return None
+
+
+def _own_nodes(expr: exp.Expression):
+    """Every node of a SELECT that belongs to its own scope: nested queries are skipped
+    (they are scopes of their own and are checked separately)."""
+    stack = list(expr.iter_expressions())
+    while stack:
+        n = stack.pop()
+        if isinstance(n, (exp.Select, exp.Subquery, exp.SetOperation, exp.With, exp.CTE)):
+            continue
+        yield n
+        stack.extend(n.iter_expressions())
+
+
+def _is_bare_order_alias(col: exp.Column, select: exp.Select) -> bool:
+    """`ORDER BY x` where x is an output name of this SELECT: it sorts by that output
+    column, not by a table column. Only a bare name counts; `ORDER BY lower(x)` reads
+    the table column in Postgres and others."""
+    ordered = col.parent
+    return (
+        not col.table
+        and isinstance(ordered, exp.Ordered)
+        and isinstance(ordered.parent, exp.Order)
+        and ordered.parent.parent is select
+        and _norm(col.name) in {_norm(n) for n in select.named_selects}
+    )
+
+
+def _check_columns(scope: Scope, expr: exp.Select, table_sources: dict, a: Analysis, rules: GuardRules) -> None:
+    """Blocked columns, read in any clause of this scope or through anything that
+    expands to every column of a table (stars, whole-row references, COLUMNS(...),
+    positional references, NATURAL and USING joins)."""
+    blocked = {alias: _blocked_columns_for(ref, rules) for alias, (_s, ref) in table_sources.items()}
+    with_blocked = {alias: cols for alias, cols in blocked.items() if cols}
+
+    # Unqualified names can also reach the tables of enclosing scopes (correlation).
+    outer: dict[str, list[str]] = {}
+    parent = scope.parent
+    while parent is not None:
+        for alias, src in parent.sources.items():
+            if isinstance(src, exp.Table) and not _table_ref(src).is_function:
+                cols = _blocked_columns_for(_table_ref(src), rules)
+                if cols:
+                    outer.setdefault(_norm(alias), cols)
+        parent = parent.parent
+
+    def hit(col_name: str, cols: list[str]) -> bool:
+        return any(fnmatch.fnmatchcase(_norm(col_name), _norm(c)) for c in cols)
+
+    def report(col_name: str, alias: str) -> None:
+        a.block("column_blocked", f"Column '{col_name}' of '{table_sources[alias][1].qualified}' is blocked by policy.")
+
+    def expose(what: str, alias: str, cols: list[str]) -> None:
+        a.block(
+            "column_blocked",
+            f"{what} on '{table_sources[alias][1].qualified}' would expose blocked columns ({', '.join(cols)}); "
+            "list the columns you need.",
+        )
+
+    # sqlglot's scope.columns leaves out unqualified names in HAVING and QUALIFY (they may
+    # be output aliases); engines such as Postgres read them as table columns, so every
+    # column node of the scope is checked, plus correlated references from subqueries.
+    columns = {id(c): c for c in scope.columns}
+    for n in _own_nodes(expr):
+        if isinstance(n, exp.Column):
+            columns.setdefault(id(n), n)
+    for col in columns.values():
+        if _is_star(col) is not None:
+            continue
+        q = _norm(col.table)
+        if q:
+            if q in blocked and hit(col.name, blocked[q]):
+                report(col.name, q)
+            continue  # qualified by a CTE/derived table: inspected in its own scope
+        if _is_bare_order_alias(col, expr):
+            continue
+        for alias, cols in blocked.items():
+            if hit(col.name, cols):
+                report(col.name, alias)
+        for alias, cols in outer.items():
+            if hit(col.name, cols):
+                a.block("column_blocked", f"Column '{col.name}' may resolve to a blocked column of '{alias}' in an enclosing query.")
+        # A bare table name or alias is the whole row in Postgres, DuckDB and BigQuery
+        # (`SELECT c FROM customers c`, `row_to_json(c)`, `(c).email`).
+        if _norm(col.name) in with_blocked:
+            expose(f"The whole-row reference '{col.name}'", _norm(col.name), with_blocked[_norm(col.name)])
+        if _norm(col.name) in outer:
+            a.block("column_blocked", f"The whole-row reference '{col.name}' would expose blocked columns of an enclosing query.")
+
+    if not with_blocked:
+        return
+    for n in _own_nodes(expr):
+        star = _is_star(n)
+        if star is not None:
+            if isinstance(n.parent, exp.Count) or (isinstance(n, exp.Star) and isinstance(n.parent, exp.Column)):
+                continue  # count(*) reads no column values
+            for alias, cols in with_blocked.items():
+                if star == "" or star == alias:
+                    expose("SELECT *" if n.parent is expr else f"'{n.parent.sql()}'", alias, cols)
+        elif isinstance(n, _EXPANDING_NODES):
+            for alias, cols in with_blocked.items():
+                expose(f"'{n.sql()}'", alias, cols)
+        elif isinstance(n, exp.Join):
+            if _norm(n.args.get("method") or "") == "natural" or _norm(n.args.get("kind") or "") == "natural":
+                for alias, cols in with_blocked.items():
+                    expose("A NATURAL JOIN", alias, cols)
+            for ident in n.args.get("using") or []:
+                name = ident.name if hasattr(ident, "name") else str(ident)
+                for alias, cols in with_blocked.items():
+                    if hit(name, cols):
+                        report(name, alias)
+
+
 def _check_scope(scope: Scope, a: Analysis, rules: GuardRules) -> None:
     expr = scope.expression
     if not isinstance(expr, exp.Select):
@@ -606,34 +847,7 @@ def _check_scope(scope: Scope, a: Analysis, rules: GuardRules) -> None:
 
     # Columns
     if rules.column_block and table_sources:
-        blocked = {alias: _blocked_columns_for(ref, rules) for alias, (_s, ref) in table_sources.items()}
-        for col in scope.columns:
-            q = _norm(col.table)
-            candidates = [q] if q in blocked else ([] if q else list(blocked))
-            if q and q not in table_sources:
-                continue  # qualified by a CTE/derived table: inspected in its own scope
-            for alias in candidates:
-                if any(fnmatch.fnmatchcase(_norm(col.name), _norm(c)) for c in blocked[alias]):
-                    a.block(
-                        "column_blocked",
-                        f"Column '{col.name}' of '{table_sources[alias][1].qualified}' is blocked by policy.",
-                    )
-        # SELECT * / t.* would expose blocked columns.
-        for proj in expr.expressions:
-            star_alias = None
-            if isinstance(proj, exp.Star):
-                star_alias = ""
-            elif isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
-                star_alias = _norm(proj.table)
-            if star_alias is None:
-                continue
-            for alias, cols in blocked.items():
-                if cols and (star_alias == "" or star_alias == alias):
-                    a.block(
-                        "column_blocked",
-                        f"SELECT * on '{table_sources[alias][1].qualified}' would expose blocked columns "
-                        f"({', '.join(cols)}); list the columns you need.",
-                    )
+        _check_columns(scope, expr, table_sources, a, rules)
 
     if any(isinstance(p, exp.Star) or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star)) for p in expr.expressions):
         a.has_star = True

@@ -13,7 +13,7 @@ docker compose -f tests/live/compose.yaml --profile heavy down
 
 `STOPLOG_LIVE_ENGINES` picks the engines (default: all nine); tests for the others are deselected, not skipped. The StarRocks backend refuses to start with fewer than 60,000 open files; the compose file raises the limit, which needs a Docker daemon that allows it.
 
-Without an extra (for example `google-cloud-bigquery`), the tests for that adapter are skipped, not failed. Without `STOPLOG_LIVE=1`, the 88 live tests in `tests/live/` are skipped. Check the skip count as well as the pass count.
+Without an extra (for example `google-cloud-bigquery`), the tests for that adapter are skipped, not failed. Without `STOPLOG_LIVE=1`, the live tests in `tests/live/` are skipped. Check the skip count as well as the pass count.
 
 ## Live tests against local warehouses
 
@@ -32,6 +32,26 @@ The heavy profile adds SQL Server 2022 (Developer edition, port 11433), Oracle D
 
 `tests/live/test_engines_heavy.py` does the same for the heavy engines: SQL Server's plan check refuses writes, stacked batches, `SELECT INTO`, `EXEC`, `WAITFOR` and `NEXT VALUE FOR`, the timeout leaves nothing running on the server, a default schema the guard does not know is refused, and the server nests comments as sqlglot does; Oracle's read-only transaction really lets DDL through, which the plan check stops, `DBMS_XMLGEN` and `XMLQUERY` really read a table named in a string (so the guard blocks them), q-quotes parse alike, and the call timeout stops the server-side query; StarRocks really ignores `transaction_read_only`, which the sink check covers, enforces `sql_select_limit` and `query_timeout`, and agrees with sqlglot on quotes and comments; Dremio really ends nested comments early (the bypass found in this work), every OSS user is an administrator, the plan check refuses writes and DDL, filtered scans are counted at full size, and the timeout cancels the job on the server.
 
+## Generated adversarial suites
+
+`tests/adversarial/` builds cases from named parts, so a failing id says which combination got through (for example `mysql-in-cte@schema-quoted`). Every family asserts a decision, and every must-block family has must-pass twins so the guard is not simply blocking everything:
+
+| File | What it generates |
+|---|---|
+| `test_hidden_writes.py` | 28 writes, DDL and session changes × 14 ways to hide them (stacked, behind comments, in a CTE or derived table, EXPLAIN, odd whitespace, case) × 12 dialects |
+| `test_restricted_tables.py` | `users_pii` from 30 query positions × every spelling (case, the dialect's quotes, schema and catalog paths) × 12 dialects, twins on similar allowed names, and 42 dialect table syntaxes (time travel, sampling, partitions, pivots, FROM-first) |
+| `test_blocked_columns.py` | blocked columns in 27 clauses and through stars, whole-row references, `COLUMNS()`, positions, NATURAL and USING joins, HAVING, QUALIFY and correlation |
+| `test_required_filters.py` | 30 tautologies and filters that keep every row × 5 table forms × 12 dialects, against 16 real filters |
+| `test_comment_tricks.py` | MySQL-family executable comments and hints, nested comments and control characters, with plain comments, CRLF and Unicode strings that must pass |
+| `test_corpus_mutations.py` | each corpus case with its whitespace, comments and keyword case rewritten on sqlglot's tokens; the decision and rule must not change |
+| `test_dialect_matrix.py` | each portable corpus case parsed as all 12 dialects |
+| `test_fuzz.py` | 1,500 seeded random queries (CTEs, joins, subqueries, unions) with one planted danger or none, checked against the answer the generator knows; Hypothesis properties (never raises, deterministic, noise is blocked or a plain read, the LIMIT rewrite keeps the decision, any appended payload blocks) |
+| `test_readonly_differential.py` | everything the guard allows, from the fuzzer and the attack families, run on a read-only DuckDB file: no write error, and the file's checksum must not change |
+
+A failing seed in `test_fuzz.py` replays exactly; fix the guard and keep the seed.
+
+`tests/live/test_lexer_agreement.py` sends about 100 probes to each live engine through its adapter: two-column SELECTs with a comment form, quote form or odd character between the columns. Whenever the server runs a probe, the guard must block it or the server must return the same number of columns sqlglot saw. It found that Postgres and SQL Server stop at a NUL byte and that Oracle continues a `--` comment past a lone carriage return; the guard's `control_character` rule blocks both.
+
 ## CI
 
 `.github/workflows/ci.yml` runs on every pull request and every push to `main`:
@@ -47,6 +67,9 @@ Actions are pinned by commit SHA and the workflow has read-only `contents` permi
 | Area | File | Against |
 |---|---|---|
 | AST guard, rewrites, latency | `tests/test_ast_guard.py` | the corpus in `src/stoplog/data/dangerous_sql.yaml` plus focused cases |
+| Generated attacks, mutations, dialect matrix, fuzzing | `tests/adversarial/` | the guard in every dialect; a read-only DuckDB database |
+| Cost thresholds, malformed estimates, budget edges, fault injection | `tests/test_engine_edges.py` | a scripted fake adapter |
+| Lexer agreement | `tests/live/test_lexer_agreement.py` | **real** servers in Docker |
 | Policy schema and cost decisions | `tests/test_policy.py` | pure functions |
 | Governed path: holds, approvals, budgets, routing, fail-closed, audit | `tests/test_engine.py` | a scripted fake adapter |
 | DuckDB adapter, demo, CLI | `tests/test_duckdb_cli.py` | a real local DuckDB database |

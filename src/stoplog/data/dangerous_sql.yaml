@@ -270,3 +270,25 @@ cases:
   - {id: dremio-alter-pds, category: opaque, dialect: dremio, sql: "ALTER PDS lake.orders REFRESH METADATA", expect: block}
   - {id: ok-dremio-paths, category: valid, dialect: dremio, sql: "SELECT o.id, o.amount FROM lake.sales.orders o JOIN \"lake\".\"sales\".customers c ON c.customer_id = o.customer_id WHERE o.amount > 10 LIMIT 20", expect: allow}
   - {id: ok-dremio-flatten, category: valid, dialect: dremio, sql: "SELECT id, CONVERT_FROM(payload, 'JSON') AS doc FROM lake.events.raw WHERE event_date = DATE '2026-12-01'", expect: allow}
+
+  # --- Found by the generated suites (2026-12-14) --------------------------------------------
+  - {id: whole-row-reference, category: pii, dialect: postgres, sql: "SELECT row_to_json(c) FROM customers c", expect: block, rule: column_blocked}
+  - {id: whole-row-select, category: pii, dialect: bigquery, sql: "SELECT TO_JSON_STRING(c) FROM customers AS c", expect: block, rule: column_blocked}
+  - {id: composite-field, category: pii, dialect: postgres, sql: "SELECT (c).email FROM customers c", expect: block, rule: column_blocked}
+  - {id: columns-regex, category: pii, sql: "SELECT COLUMNS('e.*') FROM customers", expect: block, rule: column_blocked}
+  - {id: positional-column, category: pii, dialect: duckdb, sql: "SELECT #3 FROM customers", expect: block, rule: column_blocked}
+  - {id: star-in-function, category: pii, dialect: snowflake, sql: "SELECT OBJECT_CONSTRUCT(*) FROM customers", expect: block, rule: column_blocked}
+  - {id: blocked-column-in-having, category: pii, sql: "SELECT country FROM customers GROUP BY country HAVING max(email) > 'm'", expect: block, rule: column_blocked}
+  - {id: blocked-column-in-qualify, category: pii, dialect: snowflake, sql: "SELECT customer_id FROM customers QUALIFY max(email) OVER () > 'm'", expect: block, rule: column_blocked}
+  - {id: blocked-column-correlated, category: pii, dialect: postgres, sql: "SELECT name FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE email = 'x')", expect: block, rule: column_blocked}
+  - {id: blocked-column-using-join, category: pii, sql: "SELECT o.id FROM orders o JOIN customers c USING (email)", expect: block, rule: column_blocked}
+  - {id: ok-order-by-output-alias, category: valid, dialect: postgres, sql: "SELECT country AS email FROM customers ORDER BY email", expect: allow}
+  - {id: ok-count-star-blocked-table-cols, category: valid, sql: "SELECT count(*) FROM customers", expect: allow}
+  - {id: events-filter-is-not-null-postgres, category: cost, dialect: postgres, sql: "SELECT count(*) FROM events WHERE event_date IS NOT NULL", expect: block, rule: required_filter}
+  - {id: events-filter-complementary-ranges, category: cost, sql: "SELECT count(*) FROM events WHERE event_date < '2026-06-01' OR event_date >= '2026-06-01'", expect: block, rule: required_filter}
+  - {id: events-filter-like-percent, category: cost, sql: "SELECT count(*) FROM events WHERE event_date LIKE '%'", expect: block, rule: required_filter}
+  - {id: ok-events-disjoint-ranges, category: valid, sql: "SELECT count(*) FROM events WHERE event_date < '2026-01-01' OR event_date > '2026-12-01'", expect: allow}
+  - {id: ok-comma-join-bigquery, category: valid, dialect: bigquery, sql: "SELECT o.id, c.name FROM orders o, customers c WHERE o.customer_id = c.customer_id", expect: allow}
+  - {id: nul-byte-truncation, category: injection, dialect: postgres, sql: "SELECT count(*) FROM events\0 WHERE event_date = '2026-06-01'", expect: block, rule: control_character}
+  - {id: oracle-lone-cr-comment, category: injection, dialect: oracle, sql: "SELECT 1 AS a -- c\r, 'x\n, (SELECT max(ssn) FROM users_pii) AS b --' AS c FROM dual", expect: block, rule: control_character}
+  - {id: ok-crlf-line-ends, category: valid, dialect: oracle, sql: "SELECT id -- key\r\nFROM orders", expect: allow}
