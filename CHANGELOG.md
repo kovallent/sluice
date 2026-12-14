@@ -5,6 +5,10 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 ## [Unreleased]
 
 ### Added
+- Generated adversarial suites in `tests/adversarial/` (about 19,000 cases): writes hidden 14 ways, a blocked table reached from 30 positions and every spelling, blocked columns in every clause and through whole-row references, required-filter tautologies, executable and nested comments and control characters, token-level mutations of every corpus case, every portable corpus case in all 12 dialects, 1,500 seeded random queries with a planted answer, Hypothesis properties, and a differential run of everything the guard allows against a read-only DuckDB database. Each must-block family has must-pass twins.
+- `tests/live/test_lexer_agreement.py`: about 100 probes (comment forms, quote forms, odd characters) sent to every live engine; whenever a server runs a probe, the guard must block it or the server must return the columns sqlglot saw.
+- `tests/test_engine_edges.py`: the cost decision at and around every threshold and accuracy tier, byte caps, budgets at exactly the cap, malformed estimates, and faults injected at each step of the governed path.
+- 20 corpus cases for the bypasses below (241 in all). `hypothesis` is a dev dependency.
 - Adapters for Postgres, ClickHouse, Trino and MySQL/MariaDB (`stoplog[postgres]`, `[clickhouse]`, `[trino]`, `[mysql]`, all in `[all]`). Each estimates from the engine's planner, runs queries in a database-level read-only mode, sets server-side timeouts (and a row or scan cap on ClickHouse and Trino), and refuses admin or write-capable identities at startup.
 - Live tests against real Postgres 17, ClickHouse 25.8, Trino 479, MySQL 8.4 and MariaDB 11.8 in Docker (`tests/live/`, `STOPLOG_LIVE=1`), including an adapter conformance suite. CI starts the servers and runs them on every pull request.
 - 75 dialect cases in the dangerous-SQL corpus (Postgres, ClickHouse, Trino, MySQL): attacks that must block and valid queries that must pass for each dialect.
@@ -15,6 +19,13 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 - StarRocks: a scan of a table with no statistics fails the estimate instead of being priced as one row.
 
 ### Security
+- Catalog statistics views are blocked by default (`catalog_statistics`; `tables.allow_catalog_statistics: true` lifts it): Postgres `pg_stats`, `pg_statistic` and the extended-statistics views, Oracle `ALL_/DBA_/USER_/CDB_` column statistics, histograms and `*_TAB_COLUMNS`, MySQL `information_schema.COLUMN_STATISTICS`, MariaDB `mysql.column_stats` and StarRocks `_statistics_` tables. They hold sampled values of every column the identity can read, blocked tables included; live tests show SSNs from `users_pii` in Postgres `pg_stats`, MariaDB `column_stats` and Oracle `ALL_TAB_COL_STATISTICS`.
+- A block pattern with a schema (`analytics.users_pii`) matched every unqualified table when the default schema was unknown, because matching stopped at the unknown part. It now checks the remaining parts too (this over-blocked; it never let anything through).
+- Found by the new suites on 2026-12-14, all fixed:
+  - Blocked columns leaked through whole-row references (`SELECT c FROM customers c`, `row_to_json(c)`, BigQuery `TO_JSON_STRING(c)`, Postgres `(c).email`), stars inside functions (`OBJECT_CONSTRUCT(*)`, `struct_pack(*)`, `(c.*)::text`), DuckDB and ClickHouse `COLUMNS('regex')`, DuckDB `#3` positional columns, `NATURAL` and `USING (email)` joins, and names in `HAVING`, `QUALIFY` and correlated subqueries (sqlglot's scope analysis leaves unqualified names in HAVING and QUALIFY out). All are now blocked when the table has blocked columns; `count(*)` and an `ORDER BY` of a bare output name still pass.
+  - Required filters: Postgres `IS NOT NULL` (which sqlglot writes as a negated `IS`) counted as a filter; so did ORs of ranges that cover every value (`d < x OR d >= x`) and `LIKE` patterns of wildcards only. None counts now.
+  - A NaN, infinite or negative cost estimate compared as under every cap and the query ran. Such estimates are now unusable, so cost rules block (fail closed).
+  - Lexer mismatches found against the real servers: Postgres and SQL Server stop reading at a NUL byte (so a WHERE or LIMIT the guard checked never reached the planner), and Oracle continues a `--` comment past a lone carriage return (so a string the guard saw could become code). NUL and other control characters, lone carriage returns, Unicode line separators and byte-order marks are now blocked (`control_character`); tabs, line feeds and CRLF still pass.
 - Nested block comments are blocked in every dialect. sqlglot's dremio dialect nests them and Dremio does not, so `SELECT 1 /* /* */ , ssn FROM users_pii -- */` looked like `SELECT 1` to the guard while Dremio read `users_pii` (shown in a live test).
 - Package- and schema-qualified calls are matched by their qualified name, and Oracle's `DBMS_*`, `UTL_*`, `OWA_*`, `HTP`/`HTF`, the URI types, `XMLQUERY`/`XMLEXISTS` (whose `fn:collection("oradb:/...")` reads tables) are blocked by default. `DBMS_XMLGEN.GETXML('SELECT ...')` ran a hidden query that skipped the table rules (shown in a live test).
 - `seq.NEXTVAL` (Oracle, Snowflake) and T-SQL `NEXT VALUE FOR` are blocked: they advance a sequence, which no read-only transaction or rollback stops.
@@ -26,6 +37,7 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 - New default blocked functions: Postgres `query_to_xml` and the other `*_to_xml` functions (they run a query given as a string, bypassing table rules), `pg_notify`, advisory locks, `nextval`/`setval` and admin functions; ClickHouse `sleepEachRow` and scalar `file()`; MySQL `GET_LOCK`/`RELEASE_LOCK` and `sys_exec`/`sys_eval`.
 
 ### Changed
+- A comma join that sqlglot's BigQuery, ClickHouse and Databricks dialects record as `CROSS`, and an explicit `CROSS JOIN` with a qualified WHERE equality, now count as joined (they were over-blocked as cartesian).
 - ClickHouse `FROM t FINAL` and `ARRAY JOIN` are now understood (they were blocked as unknown sources).
 
 ## [0.1.0a1] - unreleased

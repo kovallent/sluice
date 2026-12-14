@@ -15,6 +15,8 @@ own contract rates. The defaults are public list prices, for illustration only.
 
 from __future__ import annotations
 
+import math
+
 from dataclasses import asdict, dataclass, field
 from typing import Literal
 
@@ -43,7 +45,12 @@ class CostEstimate:
 
     @property
     def ok(self) -> bool:
-        return self.error is None and (self.usd is not None or self.bytes is not None)
+        """A usable estimate: no error, at least one figure, and every figure a finite,
+        non-negative number. A NaN, infinite or negative figure (a malformed plan or an
+        adapter bug) compares as "not over" every cap, so it must never count."""
+        if self.error is not None or (self.usd is None and self.bytes is None):
+            return False
+        return all(_sane(v) for v in (self.usd, self.bytes) if v is not None)
 
     def to_dict(self) -> dict:
         return {k: v for k, v in asdict(self).items() if v not in (None, {}, "")}
@@ -51,6 +58,12 @@ class CostEstimate:
     @classmethod
     def failed(cls, source: str, error: str) -> "CostEstimate":
         return cls(source=source, error=error)
+
+
+def _sane(v: object) -> bool:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    return math.isfinite(v) and v >= 0
 
 
 def bytes_to_usd(nbytes: int, usd_per_tib: float) -> float:

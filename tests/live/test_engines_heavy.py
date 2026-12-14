@@ -343,3 +343,24 @@ def test_dremio_timeout_cancels_the_job_on_the_server(dremio_engine):
         assert state in ("CANCELED", "CANCELLED"), state
     finally:
         adapter.close()
+
+
+def test_oracle_column_statistics_show_values_so_the_guard_blocks_them(oracle_engine):
+    """ALL_TAB_COL_STATISTICS and ALL_TAB_COLUMNS carry LOW_VALUE / HIGH_VALUE for any
+    column the user can read; users_pii is readable by the role but blocked by policy.
+    (The adapter's EXPLAIN PLAN check happens to refuse dictionary views for this role,
+    so the leak is shown on a plain connection as the same user.)"""
+    import oracledb
+
+    from .conftest import HOST, RO_PASSWORD
+
+    conn = oracledb.connect(user="stoplog_ro", password=RO_PASSWORD, dsn=f"{HOST}:11521/FREEPDB1")
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT low_value, high_value FROM all_tab_col_statistics WHERE table_name = 'USERS_PII' AND column_name = 'SSN'")
+        rows = cur.fetchall()
+    finally:
+        conn.close()
+    assert rows and rows[0][0] is not None  # a raw encoding of a real SSN
+    for view in ("all_tab_col_statistics", "all_tab_columns", "user_tab_histograms"):
+        assert "catalog_statistics" in _blocks(f"SELECT * FROM {view}", "oracle")

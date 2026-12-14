@@ -55,7 +55,7 @@ oracle = ["oracledb>=3.0"]
 starrocks = ["PyMySQL>=1.1,<2"]
 # The Dremio adapter uses the REST API through the standard library: no extra needed.
 all = ["stoplog[snowflake,bigquery,databricks,postgres,clickhouse,trino,mysql,sqlserver,oracle,starrocks]"]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "hypothesis>=6.100"]
 
 [project.scripts]
 stoplog = "stoplog.cli:main"
