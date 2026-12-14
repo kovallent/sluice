@@ -590,9 +590,26 @@ def starrocks_engine() -> Engine:
     _wait(stats_ready, "starrocks row counts", timeout=180)
     # Collect column statistics only now: an ANALYZE run before the row counts arrive
     # records an empty table, and the optimizer then plans aggregates over orders as free.
-    for t in ("orders", "customers", "users_pii"):
-        cur.execute(f"ANALYZE FULL TABLE stoplog_test.{t} WITH SYNC MODE")
-        cur.fetchall()
+    # On a freshly started cluster the statistics service takes a while to come up, and
+    # ANALYZE fails until it does, so retry until every table has a successful job.
+    tables = ("orders", "customers", "users_pii")
+
+    def analyzed():
+        for t in tables:
+            cur.execute(f"ANALYZE FULL TABLE stoplog_test.{t} WITH SYNC MODE")
+            cur.fetchall()
+        cur.execute("SHOW ANALYZE STATUS")
+        latest: dict[str, tuple[int, str]] = {}
+        for r in cur.fetchall():
+            if str(r[1]).endswith("stoplog_test") and r[2] in tables and int(r[0]) > latest.get(r[2], (-1, ""))[0]:
+                latest[r[2]] = (int(r[0]), f"{r[6]}: {r[-1]}")
+        bad = {t: latest.get(t, (0, "no job"))[1] for t in tables if not latest.get(t, (0, ""))[1].startswith("SUCCESS")}
+        if bad:
+            time.sleep(4)
+            raise RuntimeError(f"ANALYZE not successful yet: {bad}")
+        return True
+
+    _wait(analyzed, "starrocks ANALYZE", timeout=300)
 
     def plan_ready():
         from stoplog.adapters.starrocks import parse_explain_costs
