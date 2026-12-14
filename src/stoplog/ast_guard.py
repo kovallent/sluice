@@ -130,6 +130,28 @@ _NESTED_COMMENT = re.compile(r"/\*(?:(?!\*/).)*?/\*", re.S)
 #: have no use in a query. Tab, line feed and CRLF stay allowed.
 _UNSAFE_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029\ufeff]|\r(?!\n)")
 
+#: Catalog views and tables that hold sampled column values: most common values,
+#: histogram bounds, min/max. They show values of every column the identity can read,
+#: so they would leak blocked tables and columns. Matched like table block patterns
+#: (unknown schema matches). Owner decision 2026-12-14: blocked by default
+#: (`tables.allow_catalog_statistics: true` lifts it). SQL Server's DBCC SHOW_STATISTICS
+#: and sys.dm_db_stats_histogram(), Trino's SHOW STATS and Databricks' DESCRIBE are
+#: already blocked as opaque statements or table functions.
+CATALOG_STATISTICS = [
+    # Postgres
+    "pg_stats", "pg_stats_ext", "pg_stats_ext_exprs", "pg_statistic", "pg_statistic_ext", "pg_statistic_ext_data",
+    # MySQL histograms; MariaDB engine-independent statistics
+    "information_schema.column_statistics", "mysql.column_stats", "mysql.column_stats*",
+    # Oracle (ALL_, DBA_, USER_ and CDB_ prefixes): low/high values and histogram endpoints
+    "*_tab_col_statistics", "*_tab_histograms", "*_part_col_statistics", "*_part_histograms",
+    "*_subpart_col_statistics", "*_subpart_histograms", "*_tab_columns", "*_histograms",
+    "*_tab_cols", "*_tab_cols_v$", "*_stat_extensions",
+    # StarRocks statistics database (named tables: a `_statistics_.*` pattern would also
+    # match every unqualified table, whose schema is unknown)
+    "_statistics_.column_statistics", "_statistics_.histogram_statistics",
+    "_statistics_.external_column_statistics", "_statistics_.external_histogram_statistics",
+]
+
 #: SQL Server table hints that only relax locking. Every other table hint (UPDLOCK,
 #: XLOCK, HOLDLOCK, TABLOCKX, INDEX(...), ...) is blocked, like SELECT ... FOR UPDATE.
 _SAFE_TABLE_HINTS = {"nolock", "readuncommitted", "readcommitted", "noexpand"}
@@ -202,6 +224,7 @@ class GuardRules:
     allow_table_functions: list[str] = field(default_factory=list)
     block_cartesian_joins: bool = True
     allow_recursive_ctes: bool = False
+    allow_catalog_statistics: bool = False
     required_filters: dict[str, list[str]] = field(default_factory=dict)  # table glob -> columns
     default_catalog: str = ""
     default_db: str = ""
@@ -229,14 +252,17 @@ def table_matches(ref: TableRef, pattern: str, rules: GuardRules, *, unknown_mat
     rparts = rparts[-len(pparts):] if len(pparts) <= 3 else rparts
     if len(pparts) > 3:
         return False
+    unknown = False
     for pp, rp in zip(pparts, rparts):
         if not rp:
-            if pp == "*":
-                continue
-            return unknown_matches
+            unknown = unknown or pp != "*"
+            continue
         if not fnmatch.fnmatchcase(rp, pp):
             return False
-    return True
+    # Every known part matched; an unknown part decides by `unknown_matches`. (Before
+    # 2026-12-14 an unknown part returned at once, so `analytics.users_pii` in a block
+    # list blocked every unqualified table when the default schema was unknown.)
+    return unknown_matches if unknown else True
 
 
 def _any_match(ref: TableRef, patterns: Iterable[str], rules: GuardRules, *, unknown_matches: bool) -> bool:
@@ -638,6 +664,13 @@ def _analyze_statement(root: exp.Expression, a: Analysis, rules: GuardRules) -> 
         if ref.is_function:
             if not any(fnmatch.fnmatchcase(ref.name, _norm(p)) for p in rules.allow_table_functions):
                 a.block("table_function", f"Table function '{ref.name}(...)' is not allowed by policy.")
+            continue
+        if not rules.allow_catalog_statistics and _any_match(ref, CATALOG_STATISTICS, rules, unknown_matches=True):
+            a.block(
+                "catalog_statistics",
+                f"'{ref.qualified}' holds sampled column values (statistics), which would expose blocked data; "
+                "not allowed by policy.",
+            )
             continue
         if _any_match(ref, rules.table_block, rules, unknown_matches=True):
             a.block("table_blocked", f"Table '{ref.qualified}' is blocked by policy.")

@@ -292,3 +292,10 @@ cases:
   - {id: nul-byte-truncation, category: injection, dialect: postgres, sql: "SELECT count(*) FROM events\0 WHERE event_date = '2026-06-01'", expect: block, rule: control_character}
   - {id: oracle-lone-cr-comment, category: injection, dialect: oracle, sql: "SELECT 1 AS a -- c\r, 'x\n, (SELECT max(ssn) FROM users_pii) AS b --' AS c FROM dual", expect: block, rule: control_character}
   - {id: ok-crlf-line-ends, category: valid, dialect: oracle, sql: "SELECT id -- key\r\nFROM orders", expect: allow}
+
+  # --- Catalog statistics (blocked by default; owner decision 2026-12-14) ------------------------
+  - {id: pg-stats-values, category: pii, dialect: postgres, sql: "SELECT most_common_vals FROM pg_stats WHERE tablename = 'users_pii'", expect: block, rule: catalog_statistics}
+  - {id: oracle-col-statistics, category: pii, dialect: oracle, sql: "SELECT low_value, high_value FROM ALL_TAB_COL_STATISTICS WHERE table_name = 'USERS_PII'", expect: block, rule: catalog_statistics}
+  - {id: mariadb-column-stats, category: pii, dialect: mysql, sql: "SELECT min_value, max_value FROM mysql.column_stats", expect: block, rule: catalog_statistics}
+  - {id: starrocks-column-statistics, category: pii, dialect: starrocks, sql: "SELECT min, max FROM _statistics_.column_statistics", expect: block, rule: catalog_statistics}
+  - {id: ok-information-schema-columns, category: valid, dialect: postgres, sql: "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'", expect: allow}

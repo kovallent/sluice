@@ -97,6 +97,7 @@ tables:
   block: [users_pii]
   required_filters:               # partition pruning on big fact tables
     events: [event_date]
+  allow_catalog_statistics: false # pg_stats, Oracle *_TAB_COL_STATISTICS, ... hold sampled column values
 
 columns:
   block: [customers.email]        # table.column globs; SELECT * on these tables is refused

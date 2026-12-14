@@ -275,3 +275,39 @@ def test_mysql_read_only_transaction_and_timeout_flavor(my_engine):
         assert adapter.flavor == my_engine.name
     finally:
         adapter.close()
+
+
+# ---------------------------------------------------------------- catalog statistics
+
+
+def test_postgres_pg_stats_leaks_blocked_table_values_so_the_guard_blocks_it(postgres_engine):
+    """pg_stats shows sampled values of any column the role can read. users_pii is
+    blocked by the guard but readable by the role, so its SSNs appear here."""
+    sql = "SELECT most_common_vals::text, histogram_bounds::text FROM pg_stats WHERE tablename = 'users_pii' AND attname = 'ssn'"
+    adapter = postgres_engine.make("ro")
+    try:
+        r = adapter.execute(sql, timeout_seconds=10, max_rows=10)
+    finally:
+        adapter.close()
+    assert r.rows and any(v and "00000" in v for v in r.rows[0])  # real SSN values
+    assert "catalog_statistics" in _blocks(sql, "postgres")
+
+
+def test_mariadb_column_stats_shows_min_max_values_so_the_guard_blocks_it(mariadb_engine):
+    import pymysql
+
+    from .conftest import ADMIN_PASSWORD, HOST
+
+    admin = pymysql.connect(host=HOST, port=13307, user="root", password=ADMIN_PASSWORD, autocommit=True)
+    try:
+        cur = admin.cursor()
+        cur.execute("ANALYZE TABLE stoplog_test.users_pii PERSISTENT FOR ALL")
+        cur.fetchall()
+        cur.execute("SELECT min_value, max_value FROM mysql.column_stats WHERE table_name = 'users_pii' AND column_name = 'ssn'")
+        rows = cur.fetchall()
+    finally:
+        admin.close()
+    assert rows, "MariaDB kept no column statistics"
+    low = rows[0][0].decode() if isinstance(rows[0][0], bytes) else str(rows[0][0])
+    assert low.startswith("00000")  # the smallest real SSN
+    assert "catalog_statistics" in _blocks("SELECT min_value, max_value FROM mysql.column_stats", "mysql")

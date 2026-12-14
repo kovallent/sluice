@@ -46,6 +46,10 @@ class TableRules(_Strict):
     block: list[str] = Field(default_factory=list)
     #: table glob -> columns; at least one must appear in WHERE (partition pruning).
     required_filters: dict[str, list[str]] = Field(default_factory=dict)
+    #: Catalog views that hold sampled column values (Postgres pg_stats, Oracle
+    #: histograms, MariaDB column_stats, ...) are blocked unless this is True: they
+    #: leak values of every column the identity can read, blocked tables included.
+    allow_catalog_statistics: bool = False
 
 
 class ColumnRules(_Strict):
@@ -203,6 +207,7 @@ class Policy(_Strict):
             allow_table_functions=list(self.functions.allow_table_functions),
             block_cartesian_joins=self.limits.block_cartesian_joins,
             allow_recursive_ctes=self.limits.allow_recursive_ctes,
+            allow_catalog_statistics=self.tables.allow_catalog_statistics,
             required_filters={k: list(v) for k, v in self.tables.required_filters.items()},
             default_catalog=default_catalog,
             default_db=default_db,
