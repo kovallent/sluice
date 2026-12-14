@@ -1,7 +1,7 @@
 <h1>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/lockup-dark.svg">
-    <img src="docs/assets/lockup-light.svg" alt="Stoplog" height="44">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kovallent/stoplog/main/docs/assets/lockup-dark.svg">
+    <img src="https://raw.githubusercontent.com/kovallent/stoplog/main/docs/assets/lockup-light.svg" alt="Stoplog" height="44">
   </picture>
 </h1>
 
@@ -22,7 +22,7 @@ agent ──MCP──▶ Stoplog ──▶ warehouse
                7. audit, then execute with a statement timeout
 ```
 
-Status: **v0.1, alpha.** Licensed under [Apache 2.0](LICENSE).
+Status: **v0.1, alpha.** Licensed under [Apache 2.0](https://github.com/kovallent/stoplog/blob/main/LICENSE).
 
 ## Quickstart (30 seconds, no credentials)
 
@@ -31,7 +31,7 @@ pip install "git+https://github.com/kovallent/stoplog"
 stoplog demo
 ```
 
-The demo builds a local DuckDB database and runs a scripted agent session against it. You will see a normal query get a `LIMIT`, a `DELETE`, a stacked `DROP`, PII read through a CTE, a cartesian join and a file read get blocked, an expensive scan get blocked by the per-query cap, a cheaper one get held for approval, approved, and run, and the next one stopped by the session budget. Cost in the demo is simulated (DuckDB is free); see [`docs/COST_ESTIMATES.md`](docs/COST_ESTIMATES.md).
+The demo builds a local DuckDB database and runs a scripted agent session against it. You will see a normal query get a `LIMIT`, a `DELETE`, a stacked `DROP`, PII read through a CTE, a cartesian join and a file read get blocked, an expensive scan get blocked by the per-query cap, a cheaper one get held for approval, approved, and run, and the next one stopped by the session budget. Cost in the demo is simulated (DuckDB is free); see [`docs/COST_ESTIMATES.md`](https://github.com/kovallent/stoplog/blob/main/docs/COST_ESTIMATES.md).
 
 ## Use it from Claude Code or Claude Desktop
 
@@ -91,7 +91,7 @@ Everything is on by default. Leaving a section out of the policy keeps the stric
 
 The dollar defaults are conservative starting points, not recommendations; set them to your own limits.
 
-See [`policies.example.yaml`](policies.example.yaml) for every setting.
+See [`policies.example.yaml`](https://github.com/kovallent/stoplog/blob/main/policies.example.yaml) for every setting.
 
 ## Cost estimates and accuracy
 
@@ -104,7 +104,7 @@ Every estimate carries an accuracy tier, shown to the agent, the approver and th
 | Databricks | `EXPLAIN COST` `sizeInBytes`, DBUs from throughput | `heuristic` | `STATEMENT_TIMEOUT`, optional capped routing warehouse |
 | DuckDB | `EXPLAIN (FORMAT JSON)` + table stats | `heuristic` (simulated pricing) | interrupt on timeout |
 
-Rates (`credit_usd`, `usd_per_tib`, `dbu_usd`) come from your connection config: set them to your contract. Details in [`docs/COST_ESTIMATES.md`](docs/COST_ESTIMATES.md).
+Rates (`credit_usd`, `usd_per_tib`, `dbu_usd`) come from your connection config: set them to your contract. Details in [`docs/COST_ESTIMATES.md`](https://github.com/kovallent/stoplog/blob/main/docs/COST_ESTIMATES.md).
 
 ## Approvals
 
@@ -137,11 +137,11 @@ Secrets are never read from YAML: write `password: env:SNOWFLAKE_PASSWORD`.
 | BigQuery | `pip install "stoplog[bigquery]"` | mocked client (real `QueryJobConfig`) only |
 | Databricks | `pip install "stoplog[databricks]"` | mocked connector only |
 
-The Snowflake, BigQuery and Databricks adapters have not yet been run against live accounts. See [`docs/TESTING.md`](docs/TESTING.md) for what the mocks cover and the live checks still to do.
+The Snowflake, BigQuery and Databricks adapters have not yet been run against live accounts. See [`docs/TESTING.md`](https://github.com/kovallent/stoplog/blob/main/docs/TESTING.md) for what the mocks cover and the live checks still to do.
 
 ## Dangerous-SQL benchmark
 
-`stoplog bench` runs 69 agent-failure cases (destructive writes, writes hidden in CTEs, stacked statements, opaque commands, file and stage reads, secret and side-effect functions, dynamic identifiers, PII through CTEs, unions and subqueries, cartesian joins, recursive CTEs, missing partition filters, unparseable SQL) and 19 valid complex queries that must pass. The corpus is [`src/stoplog/data/dangerous_sql.yaml`](src/stoplog/data/dangerous_sql.yaml), plain YAML that other tools can run too. AST and policy checks take well under a millisecond per query at p50.
+`stoplog bench` runs 69 agent-failure cases (destructive writes, writes hidden in CTEs, stacked statements, opaque commands, file and stage reads, secret and side-effect functions, dynamic identifiers, PII through CTEs, unions and subqueries, cartesian joins, recursive CTEs, missing partition filters, unparseable SQL) and 19 valid complex queries that must pass. The corpus is [`src/stoplog/data/dangerous_sql.yaml`](https://github.com/kovallent/stoplog/blob/main/src/stoplog/data/dangerous_sql.yaml), plain YAML that other tools can run too. AST and policy checks take well under a millisecond per query at p50.
 
 ## Development
 
@@ -150,8 +150,8 @@ pip install -e ".[dev]"
 pytest
 ```
 
-See [`CLAUDE.md`](CLAUDE.md) for the security invariants every change must keep, and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for how the pieces fit.
+See [`CLAUDE.md`](https://github.com/kovallent/stoplog/blob/main/CLAUDE.md) for the security invariants every change must keep, and [`docs/ARCHITECTURE.md`](https://github.com/kovallent/stoplog/blob/main/docs/ARCHITECTURE.md) for how the pieces fit.
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](https://github.com/kovallent/stoplog/blob/main/LICENSE).
