@@ -46,7 +46,8 @@ def pytest_collection_modifyitems(config, items):
     keep, drop = [], []
     for item in items:
         names = set(getattr(item, "fixturenames", ()))
-        params = set(getattr(getattr(item, "callspec", None), "params", {}).values()) if hasattr(item, "callspec") else set()
+        callspec = getattr(item, "callspec", None)
+        params = {v for v in (callspec.params.values() if callspec else ()) if isinstance(v, str)}
         wanted = {e for e in ALL_ENGINES if f"{e}_engine" in names or e in params}
         if any(e not in ENGINES for e in wanted):
             drop.append(item)
@@ -577,6 +578,16 @@ def starrocks_engine() -> Engine:
         "SET DEFAULT ROLE stoplog_writer TO stoplog_rw",
     ]:
         cur.execute(stmt)
+
+    def stats_ready():
+        # Backends report a new tablet's row count to the frontend a few seconds after
+        # a load; until then EXPLAIN plans orders as (nearly) empty.
+        cur.execute("EXPLAIN COSTS SELECT * FROM stoplog_test.orders")
+        if "cardinality: 200000" not in "\n".join(str(r[0]) for r in cur.fetchall()):
+            raise RuntimeError("row counts not reported yet")
+        return True
+
+    _wait(stats_ready, "starrocks statistics", timeout=180)
     conn.close()
 
     users = {"admin": ("root", ""), "ro": ("stoplog_ro", RO_PASSWORD), "rw": ("stoplog_rw", RW_PASSWORD)}
