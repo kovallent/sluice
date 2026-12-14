@@ -57,6 +57,11 @@ class SnowflakeConnection(_Strict):
     #: assigned. QUERY_HISTORY.BYTES_SCANNED reports up to 4.2x bytesAssigned on range
     #: filters, more than the TableScan reads; set 4.0 or more to cover that figure.
     pruned_scan_factor: float = Field(default=1.0, ge=1.0)
+    #: Credit rate of a generation 2 standard warehouse relative to generation 1, also
+    #: used when SHOW WAREHOUSES does not say which generation a warehouse is. Third
+    #: parties report 1.35 on AWS and GCP and 1.25 on Azure (Dec 2026); set yours from
+    #: Snowflake's Service Consumption Table or your contract.
+    gen2_credit_multiplier: float = Field(default=1.35, ge=1.0)
     allow_write_grants: bool = False
 
 

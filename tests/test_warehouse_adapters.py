@@ -79,11 +79,29 @@ SF_SESSION = "SELECT CURRENT_SECONDARY_ROLES()"
 NO_SECONDARY = '{"roles":"","value":""}'
 
 
+SF_WH_COLS = ["name", "state", "type", "size", "resource_constraint", "enable_query_acceleration", "query_acceleration_max_scale_factor"]
+
+
+def sf_warehouses(*rows):
+    """A SHOW WAREHOUSES answer. Each row: (name, type, size[, resource_constraint[, qas, scale]])."""
+    out = []
+    for r in rows:
+        name, kind, size, *rest = r
+        constraint = rest[0] if rest else "STANDARD_GEN_1"
+        qas = rest[1] if len(rest) > 1 else "false"
+        scale = rest[2] if len(rest) > 2 else 8
+        out.append((name, "SUSPENDED", kind, size, constraint, qas, scale))
+    return (SF_WH_COLS, out)
+
+
+#: Every test warehouse, standard generation 1 X-Small unless a test says otherwise.
+SF_WAREHOUSES = sf_warehouses(*[(n, "STANDARD", "X-Small") for n in ("AGENT_WH", "CAPPED", "AGENT_CAPPED_XS", "HEAVY_WH")])
+
 def sf_adapter(responses, session=(NO_SECONDARY, "AGENT_RO"), **kw):
     """A Snowflake adapter on fake connections. Each connection first answers the
     adapter's session check (secondary roles, current role) with `session`."""
     conns: dict = {}
-    merged = {SF_SESSION: (["S", "R"], [session]), **responses}
+    merged = {SF_SESSION: (["S", "R"], [session]), "SHOW WAREHOUSES LIKE": SF_WAREHOUSES, **responses}
 
     def connect(wh):
         conns[wh] = FakeConn(merged, wh)
@@ -893,10 +911,168 @@ def test_env_secrets_and_strict_connection_config(tmp_path, monkeypatch):
 
 def test_snowflake_preflight_warns_on_adaptive_warehouse():
     resp = dict(SF_OK)
-    resp["SHOW WAREHOUSES LIKE"] = (["name", "state", "type", "size"], [("AGENT_WH", "SUSPENDED", "ADAPTIVE", None)])
+    resp["SHOW WAREHOUSES LIKE"] = sf_warehouses(("AGENT_WH", "ADAPTIVE", None, None))
     ad, _ = sf_adapter(resp)
     warnings = ad.preflight()
-    assert any("ADAPTIVE" in w and "STANDARD" in w for w in warnings), warnings
+    assert any("ADAPTIVE" in w and "STANDARD" in w and "blocked" in w for w in warnings), warnings
+
+
+# ------------------------------------------- Snowflake: pricing the warehouse itself
+
+SF_PLAN = {"GlobalStats": {"partitionsTotal": 10, "partitionsAssigned": 10, "bytesAssigned": 200 * 1024**3}}
+SF_EXPLAIN = {"EXPLAIN USING JSON": (["plan"], [(json.dumps(SF_PLAN),)])}
+#: 202 GiB on a generation 1 X-Small at the default rates, as in test_snowflake_estimate_from_explain_json.
+SF_GEN1_USD = 0.3367
+
+
+def sf_priced(*warehouses, **conf):
+    """A Snowflake adapter whose SHOW WAREHOUSES lists exactly `warehouses`."""
+    return sf_adapter({**SF_EXPLAIN, "SHOW WAREHOUSES LIKE": sf_warehouses(*warehouses), "SELECT": (["N"], [(1,)])}, **conf)
+
+
+@pytest.mark.parametrize("kind", ["ADAPTIVE", "SNOWPARK-OPTIMIZED", "", None])
+def test_snowflake_non_standard_warehouse_fails_the_estimate(kind):
+    ad, _ = sf_priced(("AGENT_WH", kind, "X-Small"))
+    e = ad.estimate("SELECT id FROM orders")
+    assert not e.ok and e.source == "snowflake.warehouse" and "not STANDARD" in e.error
+
+
+def test_snowflake_adaptive_warehouse_is_blocked_while_cost_rules_are_on(policy_factory):
+    ad, conns = sf_priced(("AGENT_WH", "ADAPTIVE", None, None))
+    o = Guard(policy_factory(), ad).run("SELECT id FROM orders", agent_id="a", session_id="s")
+    assert o.status == "blocked" and "ADAPTIVE" in o.reasons[0]["message"]
+    assert not any(q.startswith("SELECT id") for q, _ in sf_log(conns[None])), "the query reached the warehouse"
+
+
+def test_snowflake_adaptive_warehouse_still_serves_without_cost_rules(policy_factory):
+    """Nothing needs a figure, so nothing is priced (and nothing is blocked for it)."""
+    ad, conns = sf_priced(("AGENT_WH", "ADAPTIVE", None, None))
+    p = policy_factory(cost={"approval_usd": None, "max_usd": None}, budgets={"per_session_usd": None, "per_agent_usd": None})
+    o = Guard(p, ad).run("SELECT id FROM orders", agent_id="a", session_id="s")
+    assert o.status in ("allowed", "rewritten"), o.reasons
+
+
+def test_snowflake_standard_gen1_warehouse_prices_as_before(policy_factory):
+    ad, _ = sf_priced(("AGENT_WH", "STANDARD", "X-Small", "STANDARD_GEN_1"))
+    e = ad.estimate("SELECT id FROM orders")
+    assert e.ok and e.usd == pytest.approx(SF_GEN1_USD, rel=0.01)
+    assert e.details["generation"] == "gen1" and e.details["credit_multiplier"] == 1.0
+    # Negative case: a complex but valid SELECT on a standard warehouse runs.
+    sql = ("WITH r AS (SELECT region, sum(total) AS t FROM orders GROUP BY region) "
+           "SELECT r.region, r.t FROM r JOIN (SELECT region FROM r WHERE t > 0 UNION SELECT 'x') u ON u.region = r.region")
+    o = Guard(policy_factory(), ad).run(sql, agent_id="a", session_id="s")
+    assert o.status in ("allowed", "rewritten"), o.reasons
+
+
+@pytest.mark.parametrize("constraint, generation", [("STANDARD_GEN_2", "gen2"), ("", "unknown (priced as gen2)"), (None, "unknown (priced as gen2)")])
+def test_snowflake_gen2_and_unknown_generation_cost_more(constraint, generation):
+    ad, _ = sf_priced(("AGENT_WH", "STANDARD", "X-Small", constraint))
+    e = ad.estimate("SELECT id FROM orders")
+    assert e.ok and e.details["generation"] == generation
+    assert e.usd == pytest.approx(SF_GEN1_USD * 1.35, rel=0.01)
+    ad2, _ = sf_priced(("AGENT_WH", "STANDARD", "X-Small", constraint), gen2_credit_multiplier=1.5)
+    assert ad2.estimate("SELECT id FROM orders").usd == pytest.approx(SF_GEN1_USD * 1.5, rel=0.01)
+
+
+def test_snowflake_gen2_multiplier_cannot_lower_the_estimate():
+    with pytest.raises(Exception):
+        sf_conf(gen2_credit_multiplier=0.9)
+
+
+@pytest.mark.parametrize("constraint", ["MEMORY_16X", "MEMORY_1X_x86", "SOMETHING_NEW"])
+def test_snowflake_unpriced_resource_constraint_fails_the_estimate(constraint):
+    ad, _ = sf_priced(("AGENT_WH", "STANDARD", "X-Small", constraint))
+    e = ad.estimate("SELECT id FROM orders")
+    assert not e.ok and "resource constraint" in e.error
+
+
+def test_snowflake_query_acceleration_raises_the_estimate():
+    ad, _ = sf_priced(("AGENT_WH", "STANDARD", "X-Small", "STANDARD_GEN_1", "true", 8))
+    e = ad.estimate("SELECT id FROM orders")
+    assert e.ok and e.details["query_acceleration_factor"] == 9.0
+    assert e.usd == pytest.approx(SF_GEN1_USD * 9, rel=0.01)
+
+
+@pytest.mark.parametrize("scale", [0, None, "unlimited", -1])
+def test_snowflake_unbounded_query_acceleration_fails_the_estimate(scale):
+    ad, _ = sf_priced(("AGENT_WH", "STANDARD", "X-Small", "STANDARD_GEN_1", "true", scale))
+    e = ad.estimate("SELECT id FROM orders")
+    assert not e.ok and "Query Acceleration" in e.error
+
+
+def test_snowflake_prices_the_larger_of_configured_and_actual_size():
+    tiny = {"GlobalStats": {"partitionsTotal": 1, "partitionsAssigned": 1, "bytesAssigned": 1024}}
+    resp = {"EXPLAIN USING JSON": (["plan"], [(json.dumps(tiny),)])}
+    # The warehouse is really LARGE (8 credits/h); the config says X-SMALL. The 60 s
+    # minimum is then 8/60 credits, not 1/60.
+    ad, _ = sf_adapter({**resp, "SHOW WAREHOUSES LIKE": sf_warehouses(("AGENT_WH", "STANDARD", "Large"))})
+    e = ad.estimate("SELECT 1 FROM t")
+    assert e.details["warehouse_size"] == "LARGE" and e.usd == pytest.approx(8 * 60 / 3600 * 3.0, rel=0.001)
+    # Configured larger than actual: the configured size stands.
+    ad, _ = sf_adapter({**resp, "SHOW WAREHOUSES LIKE": sf_warehouses(("AGENT_WH", "STANDARD", "X-Small"))}, warehouse_size="MEDIUM")
+    assert ad.estimate("SELECT 1 FROM t").details["warehouse_size"] == "MEDIUM"
+    # An unknown reported size fails closed.
+    ad, _ = sf_adapter({**resp, "SHOW WAREHOUSES LIKE": sf_warehouses(("AGENT_WH", "STANDARD", "Huge"))})
+    assert not ad.estimate("SELECT 1 FROM t").ok
+
+
+def test_snowflake_warehouse_lookup_matches_the_exact_name():
+    """SHOW WAREHOUSES LIKE treats _ as a wildcard: AGENTXWH must not stand in for AGENT_WH."""
+    ad, _ = sf_priced(("AGENTXWH", "STANDARD", "X-Small"), ("AGENT_WH", "ADAPTIVE", None, None))
+    assert not ad.estimate("SELECT id FROM orders").ok
+    ad, _ = sf_priced(("AGENTXWH", "STANDARD", "X-Small"))
+    e = ad.estimate("SELECT id FROM orders")
+    assert not e.ok and "not found" in e.error
+    ad, _ = sf_priced(("AGENTXWH", "ADAPTIVE", None, None), ("AGENT_WH", "STANDARD", "X-Small"))
+    assert ad.estimate("SELECT id FROM orders").ok
+
+
+def test_snowflake_unreadable_warehouse_fails_closed():
+    ad, _ = sf_adapter({**SF_EXPLAIN, "SHOW WAREHOUSES LIKE": ([], RuntimeError("insufficient privileges"))})
+    e = ad.estimate("SELECT id FROM orders")
+    assert not e.ok and "fail-closed" in e.error
+
+
+def test_snowflake_warehouse_type_is_read_on_every_estimate():
+    """A warehouse converted to ADAPTIVE after startup is caught on the next query."""
+    ad, conns = sf_priced(("AGENT_WH", "STANDARD", "X-Small"))
+    assert ad.estimate("SELECT id FROM orders").ok
+    conns[None].responses["SHOW WAREHOUSES LIKE"] = sf_warehouses(("AGENT_WH", "ADAPTIVE", None, None))
+    assert not ad.estimate("SELECT id FROM orders").ok
+
+
+def test_snowflake_routing_to_an_adaptive_warehouse_is_blocked(policy_factory):
+    ad, conns = sf_priced(("AGENT_WH", "STANDARD", "X-Small"), ("HEAVY_WH", "ADAPTIVE", None, None))
+    p = policy_factory(routing={"heavy_query_usd": 0.1, "warehouse": "HEAVY_WH"}, cost={"approval_usd": 5, "max_usd": 10})
+    o = Guard(p, ad).run("SELECT id FROM orders", agent_id="a", session_id="s")
+    assert o.status == "blocked" and "routing warehouse" in o.reasons[0]["message"] and "ADAPTIVE" in o.reasons[0]["message"]
+    assert "HEAVY_WH" not in conns or not any(q.startswith("SELECT id") for q, _ in conns["HEAVY_WH"].log)
+
+
+def test_snowflake_routed_query_is_priced_for_the_routing_warehouse(policy_factory):
+    tiny = {"GlobalStats": {"partitionsTotal": 1, "partitionsAssigned": 1, "bytesAssigned": 50 * 1024**3}}
+    resp = {"EXPLAIN USING JSON": (["plan"], [(json.dumps(tiny),)]), "SELECT": (["N"], [(1,)]),
+            "SHOW WAREHOUSES LIKE": sf_warehouses(("AGENT_WH", "STANDARD", "X-Small"), ("HEAVY_WH", "STANDARD", "4X-Large"))}
+    # On X-Small: 100 s at 1 credit/h = $0.08, over the $0.05 routing threshold. On the
+    # 4X-Large routing warehouse the 60 s minimum alone is 128/60 credits = $6.40.
+    ad, conns = sf_adapter(resp, routing_warehouse_size="4X-LARGE")
+    p = policy_factory(routing={"heavy_query_usd": 0.05, "warehouse": "HEAVY_WH"}, cost={"approval_usd": 5, "max_usd": 10},
+                       budgets={"per_session_usd": None, "per_agent_usd": None})
+    o = Guard(p, ad).run("SELECT id FROM orders", agent_id="a", session_id="s")
+    assert o.status == "held" and o.estimate["usd"] == pytest.approx(6.4, rel=0.01), (o.status, o.reasons)
+    assert o.estimate["details"]["routed"]["warehouse_size"] == "4X-LARGE"
+    # Over the hard cap on the routing warehouse: blocked, though cheap on the default one.
+    o = Guard(policy_factory(routing={"heavy_query_usd": 0.05, "warehouse": "HEAVY_WH"}, cost={"approval_usd": 1, "max_usd": 2}), ad).run(
+        "SELECT id FROM orders", agent_id="a", session_id="s")
+    assert o.status == "blocked" and o.reasons[0]["rule"] == "max_usd"
+    assert "HEAVY_WH" not in conns
+
+
+def test_snowflake_routed_estimate_never_drops_below_the_default_one(policy_factory):
+    ad, _ = sf_priced(("AGENT_WH", "STANDARD", "Large"), ("HEAVY_WH", "STANDARD", "X-Small"))
+    base = ad.estimate("SELECT id FROM orders")
+    routed = ad.estimate_on_warehouse(base, "HEAVY_WH")
+    assert routed.ok and routed.usd >= base.usd
 
 
 def test_snowflake_public_feature_privileges_are_warnings_not_refusals():

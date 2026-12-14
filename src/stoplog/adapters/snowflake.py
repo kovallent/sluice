@@ -4,6 +4,15 @@
   ``GlobalStats.bytesAssigned`` is the scan size after compile-time partition pruning,
   an upper bound on bytes read. Credits and USD are then a heuristic from warehouse
   size and a tunable scan throughput, so the estimate's tier is ``heuristic``.
+- Warehouse check: every estimate reads the warehouse the query will run on with
+  ``SHOW WAREHOUSES`` (metadata only, no credits). The credit model only fits a
+  STANDARD warehouse, so any other type fails the estimate, which blocks the query
+  whenever cost rules, budgets or routing are on. That covers ADAPTIVE warehouses
+  (the default in new accounts): they bill per query at a rate Snowflake does not
+  publish, so no pre-flight figure can be shown to stay above the bill. The credit
+  rate uses the larger of the configured and the actual size, a multiplier for
+  generation 2 warehouses (and for an unknown generation), and the Query
+  Acceleration Service's maximum scale factor; unlimited acceleration fails too.
 - Execution: ``STATEMENT_TIMEOUT_IN_SECONDS`` and a JSON ``QUERY_TAG`` (agent, session,
   Stoplog query id) are set on the session before every query.
 - Routing: heavy queries run on a separate connection bound to the capped warehouse.
@@ -28,7 +37,7 @@ import re
 import threading
 from typing import Any, Callable
 
-from ..cost import CostEstimate, snowflake_usd
+from ..cost import SNOWFLAKE_CREDITS_PER_HOUR, CostEstimate, snowflake_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult
 
 ADMIN_ROLES = {"ACCOUNTADMIN", "SYSADMIN", "SECURITYADMIN", "USERADMIN", "ORGADMIN", "GLOBALORGADMIN"}
@@ -79,6 +88,24 @@ def _no_secondary_roles(value) -> bool:
     except (TypeError, ValueError):
         return False
     return isinstance(data, dict) and not str(data.get("roles", "x")).strip() and not str(data.get("value", "x")).strip()
+
+
+#: Values of SHOW WAREHOUSES ``resource_constraint`` billed at the generation 1 rate.
+GEN1_CONSTRAINTS = {"STANDARD_GEN_1"}
+GEN2_CONSTRAINTS = {"STANDARD_GEN_2"}
+
+
+class WarehouseNotPriceable(AdapterError):
+    """The warehouse bills in a way the credit model cannot bound from above."""
+
+
+def _truthy(v) -> bool:
+    return str(v).strip().lower() in {"true", "1", "yes", "y", "on"}
+
+
+def _credits_per_hour(size: str) -> int | None:
+    s = str(size or "").upper().replace("_", "-").strip()
+    return SNOWFLAKE_CREDITS_PER_HOUR.get(s) or SNOWFLAKE_CREDITS_PER_HOUR.get(s.replace("-", ""))
 
 
 class SnowflakeAdapter(Adapter):
@@ -203,22 +230,96 @@ class SnowflakeAdapter(Adapter):
         return warnings
 
     def _warehouse_type_warnings(self) -> list[str]:
-        """The credit estimate models a standard, sized warehouse. Adaptive warehouses
-        (the default in newer accounts) have no size and bill per query."""
-        out = []
-        for wh in {self.conf.warehouse.upper()}:
+        """Warn at startup when the warehouse cannot be priced. Queries are blocked
+        later, in estimate(), only if a cost rule, budget or routing needs a figure."""
+        try:
+            self._warehouse_pricing(self.conf.warehouse, self.conf.warehouse_size)
+        except WarehouseNotPriceable as e:
+            return [f"{e} Queries are blocked while cost rules, budgets or routing are on."]
+        except Exception as e:
+            return [f"could not read warehouse {self.conf.warehouse}: {str(e)[:200]}"]
+        return []
+
+    def _warehouse_row(self, warehouse: str) -> dict:
+        """The SHOW WAREHOUSES row of exactly this warehouse, keys lower-cased."""
+        name = warehouse.strip()
+        exact = name.replace('"', "") if name.startswith('"') else name.upper()
+        try:
+            cols, rows = self._query("SHOW WAREHOUSES LIKE %s", (exact,))
+        except Exception as e:
+            raise AdapterError(f"could not read warehouse {warehouse} (fail-closed): {str(e)[:200]}") from e
+        keys = [str(c).lower() for c in cols]
+        # LIKE treats _ and % as wildcards and ignores case: keep only the exact name.
+        found = [dict(zip(keys, r)) for r in rows]
+        found = [r for r in found if str(r.get("name", "")) == exact]
+        if len(found) != 1:
+            raise AdapterError(f"warehouse {warehouse} not found, or not visible to role {self.conf.role} (fail-closed)")
+        return found[0]
+
+    def _warehouse_pricing(self, warehouse: str, configured_size: str) -> dict:
+        """How `warehouse` bills, for the credit model. Raises WarehouseNotPriceable
+        when no estimate can be shown to stay at or above the bill."""
+        row = self._warehouse_row(warehouse)
+        kind = str(row.get("type") or "").upper().strip()
+        if kind != "STANDARD":
+            raise WarehouseNotPriceable(
+                f"warehouse {warehouse} is {kind or 'of unknown type'}, not STANDARD. Stoplog's credit estimate only fits "
+                "a STANDARD warehouse; ADAPTIVE warehouses bill per query at a rate Snowflake does not publish, so no "
+                "estimate can be guaranteed to stay above the bill. Use a STANDARD warehouse "
+                "(CREATE WAREHOUSE ... WAREHOUSE_TYPE = STANDARD)."
+            )
+        conf_cph = _credits_per_hour(configured_size)
+        if conf_cph is None:
+            raise WarehouseNotPriceable(f"unknown Snowflake warehouse size '{configured_size}' in the connection config")
+        actual_size = str(row.get("size") or "")
+        actual_cph = _credits_per_hour(actual_size)
+        if actual_cph is None:
+            raise WarehouseNotPriceable(f"warehouse {warehouse} reports an unknown size '{actual_size}'")
+        size = configured_size if conf_cph >= actual_cph else actual_size
+        constraint = str(row.get("resource_constraint") or "").upper().strip()
+        if constraint in GEN1_CONSTRAINTS:
+            generation, rate = "gen1", 1.0
+        elif constraint in GEN2_CONSTRAINTS or not constraint:
+            # An unknown generation is priced as the dearer one.
+            generation, rate = ("gen2" if constraint else "unknown (priced as gen2)"), self.conf.gen2_credit_multiplier
+        else:
+            raise WarehouseNotPriceable(
+                f"warehouse {warehouse} has resource constraint {constraint}, which Stoplog's credit model does not price."
+            )
+        qas = 1.0
+        if _truthy(row.get("enable_query_acceleration")):
             try:
-                cols, rows = self._query("SHOW WAREHOUSES LIKE %s", (wh.strip('"'),))
-            except Exception as e:
-                out.append(f"could not read the type of warehouse {wh}: {str(e)[:200]}")
-                continue
-            idx = {c.lower(): i for i, c in enumerate(cols)}
-            for r in rows:
-                kind = str(r[idx["type"]]).upper() if "type" in idx else ""
-                if kind and kind != "STANDARD":
-                    out.append(f"warehouse {wh} is {kind}: Stoplog's credit estimate assumes a STANDARD warehouse of "
-                               f"size {self.conf.warehouse_size}, so USD estimates and cost rules may not match billing.")
-        return out
+                scale = float(row.get("query_acceleration_max_scale_factor"))
+            except (TypeError, ValueError):
+                scale = 0.0
+            if not math.isfinite(scale) or scale <= 0:
+                raise WarehouseNotPriceable(
+                    f"warehouse {warehouse} has the Query Acceleration Service on with no maximum scale factor, so a "
+                    "query's extra credits have no upper bound. Set QUERY_ACCELERATION_MAX_SCALE_FACTOR, or turn it off."
+                )
+            qas = 1.0 + scale
+        return {
+            "warehouse": warehouse,
+            "warehouse_type": kind,
+            "warehouse_size": str(size).upper(),
+            "configured_size": str(configured_size).upper(),
+            "actual_size": actual_size.upper(),
+            "generation": generation,
+            "credit_multiplier": round(rate * qas, 6),
+            "query_acceleration_factor": qas,
+        }
+
+    def _price(self, nbytes: int, warehouse: str, configured_size: str) -> tuple[float, dict]:
+        pricing = self._warehouse_pricing(warehouse, configured_size)
+        usd, details = snowflake_usd(
+            nbytes,
+            warehouse_size=pricing["warehouse_size"],
+            credit_usd=self.conf.credit_usd * pricing["credit_multiplier"],
+            scan_bytes_per_second_per_credit=self.conf.scan_bytes_per_second_per_credit,
+        )
+        details["estimated_credits"] = round(details["estimated_credits"] * pricing["credit_multiplier"], 6)
+        details.update(pricing)
+        return usd, details
 
     def _write_grants(self, kind: str, role: str, seen: set[str], depth: int = 0, features: list[str] | None = None) -> list[str]:
         key = f"{kind}:{role.upper()}"
@@ -263,14 +364,14 @@ class SnowflakeAdapter(Adapter):
             p_assigned = int(gs.get("partitionsAssigned") or 0)
             nbytes, factor = _pruned_scan_bytes(assigned, p_assigned, p_total, self.conf.pruned_scan_factor)
             nbytes = math.ceil(nbytes * self.conf.scan_overhead_factor)
-            usd, details = snowflake_usd(
-                nbytes,
-                warehouse_size=self.conf.warehouse_size,
-                credit_usd=self.conf.credit_usd,
-                scan_bytes_per_second_per_credit=self.conf.scan_bytes_per_second_per_credit,
-            )
         except (TypeError, ValueError) as e:
             return CostEstimate.failed("snowflake.explain", str(e))
+        try:
+            usd, details = self._price(nbytes, self.conf.warehouse, self.conf.warehouse_size)
+        except AdapterError as e:
+            return CostEstimate.failed("snowflake.warehouse", str(e))
+        except (TypeError, ValueError) as e:
+            return CostEstimate.failed("snowflake.warehouse", f"{type(e).__name__}: {str(e)[:300]}")
         details.update(
             partitions_total=gs.get("partitionsTotal"),
             partitions_assigned=gs.get("partitionsAssigned"),
@@ -281,14 +382,26 @@ class SnowflakeAdapter(Adapter):
             note=("bytes = bytesAssigned (micro-partitions left after compile-time pruning, all columns) times "
                   "scan_overhead_factor (and pruned_scan_factor, default 1, when pruning skipped partitions); live, "
                   "every TableScan read only assigned partitions and at most 0.22% over bytesAssigned. "
-                  "Credits are a heuristic from warehouse size."),
+                  "Credits are a heuristic from warehouse size, times the generation 2 and query acceleration "
+                  "multipliers when they apply."),
         )
         return CostEstimate(bytes=nbytes, usd=usd, accuracy="heuristic", source="snowflake.explain", details=details)
 
-    def estimate_for_warehouse(self, nbytes: int, size: str) -> float:
-        usd, _ = snowflake_usd(nbytes, warehouse_size=size, credit_usd=self.conf.credit_usd,
-                               scan_bytes_per_second_per_credit=self.conf.scan_bytes_per_second_per_credit)
-        return usd
+    def estimate_on_warehouse(self, estimate: CostEstimate, warehouse: str) -> CostEstimate:
+        """Re-price a routed query for the warehouse it will run on (its own type,
+        size and generation), keeping the higher of the two figures."""
+        if estimate.bytes is None or not estimate.ok:
+            return CostEstimate.failed("snowflake.warehouse", "no byte estimate to re-price for the routing warehouse")
+        size = self.conf.routing_warehouse_size
+        try:
+            usd, routed = self._price(int(estimate.bytes), warehouse, size)
+        except AdapterError as e:
+            return CostEstimate.failed("snowflake.warehouse", str(e))
+        except (TypeError, ValueError) as e:
+            return CostEstimate.failed("snowflake.warehouse", f"{type(e).__name__}: {str(e)[:300]}")
+        details = dict(estimate.details, routed=routed)
+        return CostEstimate(bytes=estimate.bytes, usd=max(usd, estimate.usd or 0.0), accuracy=estimate.accuracy,
+                            source=estimate.source, details=details, statement_type=estimate.statement_type)
 
     def execute(self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None) -> QueryResult:
         try:

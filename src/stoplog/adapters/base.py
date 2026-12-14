@@ -89,6 +89,12 @@ class Adapter(ABC):
         """Pre-flight cost estimate. Must not execute the query. Errors go into
         CostEstimate.error, never raise."""
 
+    def estimate_on_warehouse(self, estimate: CostEstimate, warehouse: str) -> CostEstimate:
+        """Re-price `estimate` for the routing `warehouse` before a routed query runs.
+        Never lower than `estimate`; errors go into CostEstimate.error. Default: the
+        same estimate (the adapter prices every warehouse alike)."""
+        return estimate
+
     @abstractmethod
     def execute(
         self,

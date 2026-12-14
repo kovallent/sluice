@@ -239,6 +239,43 @@ def test_query_tag_and_timeout_reach_query_history(ro):
     assert str(rows[0][1]) == "45", rows
 
 
+def test_estimate_reads_the_real_warehouse(snowflake_engine, ro):
+    """SHOW WAREHOUSES on a real account gives the type, size and generation the
+    credit model needs, for the default and the routing warehouse."""
+    e = ro.estimate(f"SELECT SUM(amount) FROM {T}.ORDERS")
+    assert e.ok, e.error
+    d = e.details
+    assert d["warehouse_type"] == "STANDARD" and d["actual_size"] == "X-SMALL", d
+    assert d["generation"] in ("gen1", "gen2", "unknown (priced as gen2)"), d
+    routed = ro.estimate_on_warehouse(e, snowflake_engine.capped_warehouse)
+    assert routed.ok and routed.usd >= e.usd and routed.details["routed"]["warehouse_type"] == "STANDARD"
+    report = os.environ.get("STOPLOG_LIVE_REPORT_DIR")
+    if report:
+        Path(report).mkdir(parents=True, exist_ok=True)
+        (Path(report) / "snowflake-warehouses.json").write_text(json.dumps({"default": d, "routed": routed.details["routed"]}, indent=2, default=str))
+
+
+ADAPTIVE_WH = os.environ.get("SNOWFLAKE_ADAPTIVE_WAREHOUSE", "STOPLOG_ADAPTIVE_WH")
+
+
+def test_adaptive_warehouse_is_blocked_while_cost_rules_are_on(snowflake_engine, tmp_path):
+    """Needs the optional adaptive warehouse from tests/live/snowflake/adaptive.sql.
+    Nothing runs on it: the estimate is compile-only and SHOW WAREHOUSES is metadata."""
+    ad = snowflake_engine.make("ro", warehouse=ADAPTIVE_WH)
+    try:
+        try:
+            ad._warehouse_row(ADAPTIVE_WH)
+        except AdapterError:
+            pytest.skip(f"{ADAPTIVE_WH} does not exist; run tests/live/snowflake/adaptive.sql to cover adaptive warehouses")
+        e = ad.estimate(f"SELECT COUNT(*) FROM {T}.CUSTOMERS")
+        assert not e.ok and "ADAPTIVE" in e.error, e
+        assert any("ADAPTIVE" in w for w in ad.preflight())
+        o = Guard(make_policy(tmp_path), ad).run(f"SELECT COUNT(*) AS n FROM {T}.CUSTOMERS", agent_id="live", session_id="adaptive")
+        assert o.status == "blocked" and not o.executed and "ADAPTIVE" in o.reasons[0]["message"], o.to_dict()
+    finally:
+        ad.close()
+
+
 def test_routed_query_runs_on_the_capped_warehouse(snowflake_engine, ro):
     capped = snowflake_engine.capped_warehouse
     r = ro.execute(f"SELECT COUNT(*) AS n FROM {T}.CUSTOMERS", timeout_seconds=60, max_rows=1, warehouse=capped,
@@ -358,8 +395,10 @@ def test_cost_estimate_accuracy(ro):
             "execution_seconds": exec_s,
             "elapsed_seconds": (h.get("TOTAL_ELAPSED_TIME") or 0) / 1000.0,
             "warehouse_size": h.get("WAREHOUSE_SIZE"),
-            # Marginal compute on a running X-Small (1 credit/hour), at the configured $/credit.
-            "actual_usd_marginal": round(exec_s / 3600.0 * ro.conf.credit_usd, 6),
+            "generation": est.details.get("generation"),
+            # Marginal compute on a running X-Small (1 credit/hour), at the configured $/credit
+            # times the generation multiplier the estimate assumed (1.0 on generation 1).
+            "actual_usd_marginal": round(exec_s / 3600.0 * ro.conf.credit_usd * est.details.get("credit_multiplier", 1.0), 6),
             "throughput_bytes_per_s": round(scanned / exec_s) if exec_s > 0.5 else None,
             "plan_global_stats": json.loads(raw_plan).get("GlobalStats"),
             "table_scans": scans,

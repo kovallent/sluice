@@ -64,6 +64,7 @@ SITES = {
     "enforce_limit": ("module", None, "enforce_limit"),
     "cost_decision": ("module", None, "cost_decision"),
     "adapter.estimate": ("attr", "adapter", "estimate"),
+    "adapter.estimate_on_warehouse": ("attr", "adapter", "estimate_on_warehouse"),
     "adapter.execute": ("attr", "adapter", "execute"),
     "budgets.check": ("attr", "budgets", "check"),
     "budgets.snapshot": ("attr", "budgets", "snapshot"),
@@ -99,13 +100,15 @@ BENIGN = {
 #: real store can do; only its raising modes are meaningful.
 SKIP = {("approvals.consume", "returns-none"), ("approvals.consume", "returns-garbage")}
 
-#: name -> (estimated usd, execute, pre-approved)
+#: name -> (estimated usd, execute, pre-approved, routed to the capped warehouse)
 SCENARIOS = {
-    "cheap-read": (0.01, True, False),
-    "held": (4.0, True, False),
-    "approved-resend": (4.0, True, True),
-    "explain-only": (0.01, False, False),
+    "cheap-read": (0.01, True, False, False),
+    "held": (4.0, True, False, False),
+    "approved-resend": (4.0, True, True, False),
+    "explain-only": (0.01, False, False, False),
+    "routed": (0.5, True, False, True),
 }
+ROUTING = {"heavy_query_usd": 0.1, "warehouse": "CAPPED_WH"}
 
 
 class Recorder:
@@ -148,9 +151,9 @@ def _audit_records(policy) -> list[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def _build(policy_factory, usd: float, approved: bool):
-    p = policy_factory()
-    ad = FakeAdapter(usd=usd)
+def _build(policy_factory, usd: float, approved: bool, routed: bool = False):
+    p = policy_factory(routing=ROUTING) if routed else policy_factory()
+    ad = FakeAdapter(usd=usd, routing=routed)
     g = Guard(p, ad)
     approval_id = None
     if approved:
@@ -174,8 +177,8 @@ def _slots_free(g: Guard) -> bool:
 @pytest.mark.parametrize("scenario", list(SCENARIOS))
 @pytest.mark.parametrize("site,mode", [(s, m) for s in SITES for m in MODES if (s, m) not in SKIP])
 def test_fault_at_every_step(policy_factory, monkeypatch, site, mode, scenario):
-    usd, execute, approved = SCENARIOS[scenario]
-    p, ad, g, approval_id = _build(policy_factory, usd, approved)
+    usd, execute, approved, routed = SCENARIOS[scenario]
+    p, ad, g, approval_id = _build(policy_factory, usd, approved, routed)
     rec = Recorder()
     real_execute = ad.execute
 
@@ -195,7 +198,8 @@ def test_fault_at_every_step(policy_factory, monkeypatch, site, mode, scenario):
 
     if not fired:
         # The step is not on this path: the scenario's normal outcome.
-        want = {"cheap-read": "rewritten", "held": "held", "approved-resend": "rewritten", "explain-only": "rewritten"}[scenario]
+        want = {"cheap-read": "rewritten", "held": "held", "approved-resend": "rewritten", "explain-only": "rewritten",
+                "routed": "routed"}[scenario]
         assert o.status == want
     elif not benign:
         assert o.status not in SUCCESS, f"{site} {mode}: refused step still produced {o.status}"

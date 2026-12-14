@@ -10,7 +10,8 @@
    openssl rsa -in stoplog_ci_key.p8 -pubout -out stoplog_ci_key.pub
    ```
 2. In `setup.sql`, replace `PASTE_PUBLIC_KEY_HERE` with the body of `stoplog_ci_key.pub` on one line, and run the script in a Snowsight worksheet as `ACCOUNTADMIN`. It creates two X-Small warehouses with a 60-second auto-suspend under a 10-credit monthly resource monitor, a small test database, the read-only role `STOPLOG_RO`, two write-capable roles Stoplog must refuse (`STOPLOG_RW`, and `STOPLOG_NESTED` which inherits it), and the service user `STOPLOG_CI`.
-3. In GitHub, create the environment `snowflake-live` and add the secrets `SNOWFLAKE_ACCOUNT` (the `orgname-accountname` identifier the script prints last) and `SNOWFLAKE_PRIVATE_KEY` (the whole `.p8` file). Never commit or paste them anywhere else.
+3. Optional: run `adaptive.sql` as `ACCOUNTADMIN` to add an adaptive warehouse, `STOPLOG_ADAPTIVE_WH`. `test_adaptive_warehouse_is_blocked_while_cost_rules_are_on` checks that Stoplog blocks it while cost rules are on, without running anything on it; without the warehouse the test skips.
+4. In GitHub, create the environment `snowflake-live` and add the secrets `SNOWFLAKE_ACCOUNT` (the `orgname-accountname` identifier the script prints last) and `SNOWFLAKE_PRIVATE_KEY` (the whole `.p8` file). Never commit or paste them anywhere else.
 
 The `Live Snowflake` workflow (`.github/workflows/live-snowflake.yml`) runs on pull requests that touch the Snowflake adapter or these tests, and on demand.
 
