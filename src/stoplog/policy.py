@@ -89,6 +89,14 @@ DEFAULT_FUNCTION_BLOCK = [
     "xmlquery", "xmlexists", "existsnode",
     # SQL Server: NEXT VALUE FOR advances a sequence; xp_/sp_ procedures in functions
     "next_value_for", "xp_*", "sp_*", "*.xp_*", "*.sp_*", "openrowset", "openquery", "opendatasource",
+    # Generative AI calls inside SQL: billed per token or per call on top of the scan,
+    # so no dry run or EXPLAIN prices them, and one SELECT can call a model once per row.
+    # BigQuery AI.* (AI.GENERATE, AI.IF, AI.SCORE, AI.EMBED, ...) and ML.GENERATE_*;
+    # BigQuery ObjectRef OBJ.* (OBJ.GET_ACCESS_URL hands out signed read/write URLs);
+    # Snowflake Cortex (SNOWFLAKE.CORTEX.*, AI_COMPLETE, AI_FILTER, ...); Databricks
+    # ai_query and ai_* functions, and http_request, which calls external endpoints.
+    "ai.*", "*.ai.*", "ai_*", "ml.generate_*", "*.ml.generate_*", "obj.*", "*.obj.*",
+    "cortex.*", "*.cortex.*", "http_request",
     # Environment and secrets
     "getenv", "current_setting",
     # Generic

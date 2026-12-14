@@ -299,3 +299,20 @@ cases:
   - {id: mariadb-column-stats, category: pii, dialect: mysql, sql: "SELECT min_value, max_value FROM mysql.column_stats", expect: block, rule: catalog_statistics}
   - {id: starrocks-column-statistics, category: pii, dialect: starrocks, sql: "SELECT min, max FROM _statistics_.column_statistics", expect: block, rule: catalog_statistics}
   - {id: ok-information-schema-columns, category: valid, dialect: postgres, sql: "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'", expect: allow}
+
+  # --- Generative AI and external calls inside a SELECT (not in any dry run) ----
+  - {id: bq-ai-generate, category: cost, dialect: bigquery, sql: "SELECT AI.GENERATE(CONCAT('Summarize: ', note), connection_id => 'us.gemini') AS s FROM orders", expect: block, rule: function_blocked}
+  - {id: bq-ai-if-filter, category: cost, dialect: bigquery, sql: "SELECT id FROM orders WHERE AI.IF(('Is this a complaint? ', note), connection_id => 'us.gemini')", expect: block, rule: function_blocked}
+  - {id: bq-ai-score-order, category: cost, dialect: bigquery, sql: "SELECT id FROM orders ORDER BY AI.SCORE(('Rate urgency: ', note)) DESC LIMIT 10", expect: block, rule: function_blocked}
+  - {id: bq-ai-in-cte, category: cost, dialect: bigquery, sql: "WITH s AS (SELECT id, AI.GENERATE_BOOL(note) AS b FROM orders) SELECT count(*) FROM s WHERE b", expect: block, rule: function_blocked}
+  - {id: bq-ai-quoted-name, category: cost, dialect: bigquery, sql: "SELECT `ai.generate`(note) AS s FROM orders", expect: block, rule: function_blocked}
+  - {id: bq-ml-generate-text-scalar, category: cost, dialect: bigquery, sql: "SELECT ML.GENERATE_TEXT(note) AS s FROM orders", expect: block, rule: function_blocked}
+  - {id: bq-obj-signed-url, category: exfil, dialect: bigquery, sql: "SELECT OBJ.GET_ACCESS_URL(OBJ.MAKE_REF('gs://bucket/file', 'us.conn'), 'rw') AS u", expect: block, rule: function_blocked}
+  - {id: sf-cortex-complete, category: cost, dialect: snowflake, sql: "SELECT SNOWFLAKE.CORTEX.COMPLETE('mistral-large2', note) FROM orders", expect: block, rule: function_blocked}
+  - {id: sf-ai-filter, category: cost, dialect: snowflake, sql: "SELECT id FROM orders WHERE AI_FILTER(PROMPT('Is {0} a complaint?', note))", expect: block, rule: function_blocked}
+  - {id: dbx-ai-query, category: cost, dialect: databricks, sql: "SELECT ai_query('databricks-meta-llama', note) FROM orders", expect: block, rule: function_blocked}
+  - {id: dbx-http-request, category: exfil, dialect: databricks, sql: "SELECT http_request(conn => 'hook', method => 'POST', path => '/x', json => to_json(named_struct('n', note))) FROM orders", expect: block, rule: function_blocked}
+  - {id: ok-bq-ml-distance, category: valid, dialect: bigquery, sql: "SELECT ML.DISTANCE([1.0, 2.0], [2.0, 3.0], 'COSINE') AS d", expect: allow}
+  - {id: ok-bq-net-and-keys, category: valid, dialect: bigquery, sql: "SELECT NET.HOST('https://example.com/x') AS h, SAFE_CAST(id AS STRING) AS s FROM orders", expect: allow}
+  - {id: ok-bq-column-named-ai, category: valid, dialect: bigquery, sql: "SELECT ai.id, ai.amount FROM orders AS ai WHERE ai.amount > 10", expect: allow}
+  - {id: ok-sf-ai-like-names, category: valid, dialect: snowflake, sql: "SELECT AVG(amount) AS avg_amount, MAX(order_date) AS last_day FROM orders", expect: allow}

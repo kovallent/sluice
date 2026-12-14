@@ -4,16 +4,19 @@ Stoplog estimates cost before execution with the warehouse's own planner, then a
 
 | Tier | Meaning |
 |---|---|
-| `exact` | The warehouse reports the bytes it will bill (BigQuery on-demand). |
+| `exact` | The warehouse reports the bytes it will bill (BigQuery on-demand, plain tables). |
 | `upper_bound` | A scan size after compile-time pruning; the real scan is usually smaller. |
 | `heuristic` | A model with stated assumptions. |
 
 `cost.min_accuracy` makes Stoplog treat lower tiers as "no estimate" (and so block when cost rules are on).
 
 ## BigQuery
-- Dry-run job with `use_query_cache=False`; `total_bytes_processed` and `statement_type`.
-- USD = max(bytes, 10 MiB) / TiB × `usd_per_tib` (default 6.25, the on-demand list price; set yours). Under capacity (editions) pricing the bytes are still exact but the USD figure is not your marginal cost; use byte caps instead.
-- At run time `maximum_bytes_billed` is set to the estimate + 20% + 10 MiB, so BigQuery itself fails the job if it would bill more.
+- Dry-run job with `use_query_cache=False`: `total_bytes_processed`, `statement_type`, the referenced tables and the referenced routines.
+- On-demand pricing bills at least 10 MB per referenced table and per query, rounded up to the MB. The estimate keeps the dry run's bytes in `bytes` and prices `details.billed_bytes_upper` = round-up(bytes) + 11 MiB per referenced table, at least 10 MiB. USD = that / TiB × `usd_per_tib` (default 6.25, the on-demand list price; set yours). Under capacity (editions) pricing the bytes are still right but the USD figure is not your marginal cost; use byte caps instead.
+- Tier: `exact` when every referenced table is a plain table; `upper_bound` when one is clustered (block pruning happens at run time, so the dry run counts the partitions it cannot rule out at plan time) or is a view or materialized view; `heuristic` when one is external.
+- At run time `maximum_bytes_billed` is set to the billed upper bound + 20% + 10 MiB, so BigQuery itself fails the job if it would bill more.
+- Queries that call remote functions or Python UDFs are not priced by the dry run and are blocked; generative AI functions (`AI.*`, `ML.GENERATE_*`) are blocked by the guard for the same reason.
+- Measured live: see `tests/live/test_bigquery.py::test_cost_estimate_accuracy` (report `bigquery-accuracy.json`).
 
 ## Snowflake
 - `EXPLAIN USING JSON <sql>` compiles without running. `GlobalStats.bytesAssigned` is the size of the micro-partitions left after compile-time pruning, all columns included (reading fewer columns does not lower it).

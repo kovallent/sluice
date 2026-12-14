@@ -36,6 +36,10 @@ The heavy profile adds SQL Server 2022 (Developer edition, port 11433), Oracle D
 
 `tests/live/test_snowflake.py` runs the Snowflake adapter against a real account set up by [`tests/live/snowflake/setup.sql`](../tests/live/snowflake/setup.sql) (steps in [`tests/live/snowflake/README.md`](../tests/live/snowflake/README.md)). It needs credentials, so it runs only when `STOPLOG_LIVE_ENGINES` names `snowflake`, in the `Live Snowflake` workflow with secrets from the `snowflake-live` environment. It checks that preflight refuses admin roles and the write-capable `STOPLOG_RW` and `STOPLOG_NESTED` roles from real `SHOW GRANTS` output; that a plain read-only session can write through a secondary role while Stoplog's session cannot; that `EXPLAIN USING JSON` prunes, counts columns and repeated scans, and runs nothing; the row cap, the server-side timeout, a slow query not holding up estimates, stacked statements refused by the connector; that the query tag, role and warehouse appear in `QUERY_HISTORY` and routed queries run on the capped warehouse; and the full `Guard` path. The lexer probes run there too. `test_cost_estimate_accuracy` compares estimates with `QUERY_HISTORY` on the test data and TPC-H SF1 and SF10 and writes `snowflake-accuracy.json`.
 
+## Live tests against BigQuery
+
+`tests/live/test_bigquery.py` runs the BigQuery adapter against a real project (the free sandbox) set up by [`tests/live/bigquery/setup.sh`](../tests/live/bigquery/setup.sh) (steps in [`tests/live/bigquery/README.md`](../tests/live/bigquery/README.md)). It runs only when `STOPLOG_LIVE_ENGINES` names `bigquery`, in the `Live BigQuery` workflow, which signs in with no secret through workload identity federation from the `bigquery-live` environment. It checks that preflight accepts the read-only service account and refuses a dataset-level writer and a project-level `dataEditor` from real IAM answers, and that both decoys really can create tables; that BigQuery runs stacked statements as a script while the adapter refuses them; that dry runs prune partitions and columns, mark clustered tables `upper_bound`, count the 10 MB minimum per table, list routines, return errors and run nothing; labels, `job_timeout_ms` and the identity on the job; `maximum_bytes_billed` stopping an over-cap job; the timeout stopping the job on the server; a slow query not holding up estimates; and the full `Guard` path, including a join of three tiny tables and an `INFORMATION_SCHEMA` query under the byte backstop. The lexer probes run there too. `test_cost_estimate_accuracy` writes `bigquery-accuracy.json`.
+
 ## Generated adversarial suites
 
 `tests/adversarial/` builds cases from named parts, so a failing id says which combination got through (for example `mysql-in-cte@schema-quoted`). Every family asserts a decision, and every must-block family has must-pass twins so the guard is not simply blocking everything:
@@ -66,7 +70,7 @@ A failing seed in `test_fuzz.py` replays exactly; fix the guard and keep the see
 - `stoplog bench` over the dangerous-SQL corpus.
 - A wheel and sdist build, then `stoplog demo` from the wheel in a clean virtualenv.
 
-Actions are pinned by commit SHA and the workflow has read-only `contents` permission. The Postgres, ClickHouse, Trino, MySQL, MariaDB, SQL Server, Oracle, StarRocks and Dremio tests run against real servers; the Snowflake, BigQuery and Databricks tests are still mocked.
+Actions are pinned by commit SHA and the workflow has read-only `contents` permission. The Postgres, ClickHouse, Trino, MySQL, MariaDB, SQL Server, Oracle, StarRocks and Dremio tests run against real servers; Snowflake and BigQuery also run live in their own workflows; Databricks is still mocked.
 
 | Area | File | Against |
 |---|---|---|

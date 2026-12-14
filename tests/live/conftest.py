@@ -1,10 +1,12 @@
 """Fixtures for the live adapter tests: real Postgres, ClickHouse, Trino, MySQL,
 MariaDB, SQL Server, Oracle Free, StarRocks and Dremio servers started from
-tests/live/compose.yaml, and, only when named, a real Snowflake account.
+tests/live/compose.yaml, and, only when named, a real Snowflake account and a real
+BigQuery project.
 
-Cloud engines (Snowflake) need an account and credentials, so they run only when
-STOPLOG_LIVE_ENGINES names them; otherwise their tests are deselected, not skipped.
-See tests/live/snowflake/README.md and .github/workflows/live-snowflake.yml.
+Cloud engines (Snowflake, BigQuery) need an account and credentials, so they run only
+when STOPLOG_LIVE_ENGINES names them; otherwise their tests are deselected, not
+skipped. See tests/live/snowflake/README.md, tests/live/bigquery/README.md and the
+live-snowflake and live-bigquery workflows.
 
 Set STOPLOG_LIVE=1 to run them. Without it every test here is skipped, and CI, which
 fails on any skip, always sets it and starts the containers first.
@@ -23,10 +25,12 @@ customers, users_pii, scratch) and creates three identities:
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
+from urllib.parse import quote
 
 import pytest
 
@@ -38,7 +42,7 @@ RW_PASSWORD = "stoplog-rw-pass"
 
 ALL_ENGINES = ["postgres", "clickhouse", "trino", "mysql", "mariadb", "sqlserver", "oracle", "starrocks", "dremio"]
 #: Need an account: run only when STOPLOG_LIVE_ENGINES names them.
-CLOUD_ENGINES = ["snowflake"]
+CLOUD_ENGINES = ["snowflake", "bigquery"]
 _selected = os.environ.get("STOPLOG_LIVE_ENGINES", "").strip()
 _names = {x.strip() for x in _selected.split(",") if x.strip()}
 #: Self-hosted engines selected (the conformance suite's `engine` fixture runs on these).
@@ -862,3 +866,103 @@ def snowflake_engine(tmp_path_factory) -> SnowflakeEnv:
             conn.close()
 
     return SnowflakeEnv(make, raw, scratch_count, warehouse, capped, database, schema)
+
+
+# ---------------------------------------------------------------- BigQuery (cloud)
+
+
+@dataclass
+class BigQueryEnv:
+    """A real BigQuery project prepared by tests/live/bigquery/setup.sh."""
+
+    make: Callable[..., Any]  # make(identity="ro"|"rw"|"proj", **conf_overrides) -> BigQueryAdapter
+    client: Callable[..., Any]  # client(identity) -> a plain google.cloud.bigquery.Client as that identity
+    table_exists: Callable[[str], bool]
+    project: str
+    dataset: str
+    location: str
+    emails: dict
+
+
+def _github_wif_config(provider: str, email: str) -> dict:
+    """An external-account credential config that exchanges the GitHub Actions OIDC
+    token for a Google access token as `email`: no key anywhere. The OIDC request URL
+    and token come from the runner (`permissions: id-token: write`); google-auth
+    fetches a fresh token whenever it refreshes."""
+    url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+    audience = f"https://iam.googleapis.com/{provider}"
+    return {
+        "type": "external_account",
+        "audience": f"//iam.googleapis.com/{provider}",
+        "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+        "token_url": "https://sts.googleapis.com/v1/token",
+        "service_account_impersonation_url":
+            f"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{email}:generateAccessToken",
+        "credential_source": {
+            "url": url + ("&" if "?" in url else "?") + "audience=" + quote(audience, safe=""),
+            "headers": {"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]},
+            "format": {"type": "json", "subject_token_field_name": "value"},
+        },
+    }
+
+
+@pytest.fixture(scope="session")
+def bigquery_engine(tmp_path_factory) -> BigQueryEnv:
+    """Needs GCP_PROJECT. In GitHub Actions also GCP_WIF_PROVIDER (the workload
+    identity provider that setup.sh prints) and an OIDC token; locally, Application
+    Default Credentials that may impersonate the three service accounts. Missing
+    configuration is an error, not a skip: this fixture only runs when
+    STOPLOG_LIVE_ENGINES names bigquery."""
+    _require_live()
+    import google.auth
+    from google.auth import impersonated_credentials
+    from google.cloud import bigquery
+
+    from stoplog.adapters.bigquery import SCOPES, BigQueryAdapter
+    from stoplog.config import BigQueryConnection
+
+    project = os.environ.get("GCP_PROJECT", "").strip()
+    provider = os.environ.get("GCP_WIF_PROVIDER", "").strip()
+    if not project:
+        raise RuntimeError("BigQuery live tests need GCP_PROJECT (and GCP_WIF_PROVIDER in GitHub Actions)")
+    dataset, location = "stoplog_test", os.environ.get("GCP_BQ_LOCATION", "US")
+    emails = {k: f"stoplog-{k}@{project}.iam.gserviceaccount.com" for k in ("ro", "rw", "proj")}
+    files: dict[str, str] = {}
+    if provider:
+        if not os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"):
+            raise RuntimeError("GCP_WIF_PROVIDER is set but there is no GitHub OIDC token; the job needs `permissions: id-token: write`")
+        d = tmp_path_factory.mktemp("gcp")
+        for k, email in emails.items():
+            path = d / f"{k}.json"
+            path.touch(mode=0o600)
+            path.write_text(json.dumps(_github_wif_config(provider, email)))
+            files[k] = str(path)
+
+    def conf_for(identity: str, **kw) -> dict:
+        c = {"type": "bigquery", "project": project, "location": location, "default_dataset": dataset}
+        if files:
+            c["credentials_file"] = files[identity]
+        else:
+            c["impersonate_service_account"] = emails[identity]
+        return {**c, **kw}
+
+    def make(identity: str = "ro", **kw):
+        return BigQueryAdapter.connect(BigQueryConnection.model_validate(conf_for(identity, **kw)))
+
+    def client(identity: str = "ro"):
+        if files:
+            creds, _ = google.auth.load_credentials_from_file(files[identity], scopes=SCOPES)
+        else:
+            base, _ = google.auth.default(scopes=SCOPES)
+            creds = impersonated_credentials.Credentials(source_credentials=base, target_principal=emails[identity], target_scopes=SCOPES)
+        return bigquery.Client(project=project, location=location, credentials=creds)
+
+    def table_exists(name: str) -> bool:
+        from google.api_core.exceptions import NotFound
+        try:
+            client("ro").get_table(f"{project}.{dataset}.{name}")
+            return True
+        except NotFound:
+            return False
+
+    return BigQueryEnv(make, client, table_exists, project, dataset, location, emails)

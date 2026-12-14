@@ -66,10 +66,14 @@ class Outcome:
 
 
 def _backstop(e: CostEstimate | None) -> int | None:
-    """Hard byte ceiling for the real job: the estimate plus 20% and 10 MiB of slack."""
-    if e is None or e.bytes is None or e.accuracy != "exact":
+    """Hard byte ceiling for the real job: the estimate plus 20% and 10 MiB of slack.
+    Only for estimates that bound the bill from above (exact or upper_bound). Where
+    the adapter reports an upper bound on bytes billed (BigQuery's 10 MB minimum per
+    referenced table), the ceiling starts from that."""
+    if e is None or e.bytes is None or e.accuracy not in ("exact", "upper_bound"):
         return None
-    return int(e.bytes * 1.2) + 10 * 1024**2
+    base = max(int(e.bytes), int((e.details or {}).get("billed_bytes_upper") or 0))
+    return int(base * 1.2) + 10 * 1024**2
 
 
 def _estimate_dict(e: CostEstimate | None) -> dict | None:

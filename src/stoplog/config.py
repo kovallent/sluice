@@ -60,8 +60,15 @@ class BigQueryConnection(_Strict):
     project: str
     location: str | None = None
     default_dataset: str | None = None
+    #: A service-account key or an external-account (workload identity federation)
+    #: config file. Without it, Application Default Credentials are used.
     credentials_file: str | None = None
+    #: Run as this service account (impersonated from the credentials above), so no key
+    #: file is needed. The caller needs roles/iam.serviceAccountTokenCreator on it.
+    impersonate_service_account: str | None = None
     usd_per_tib: float = 6.25  # on-demand list price; set to your rate
+    #: Serve an identity that IAM lets write (refused at startup otherwise).
+    allow_write_grants: bool = False
 
 
 class DatabricksConnection(_Strict):

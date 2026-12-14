@@ -295,16 +295,32 @@ def test_snowflake_guard_routes_heavy_query(policy_factory):
 # ----------------------------------------------------------------- BigQuery
 
 
+def _tref(table_id, dataset="sales", project="proj"):
+    return SimpleNamespace(project=project, dataset_id=dataset, table_id=table_id)
+
+
 class FakeBQJob:
-    def __init__(self, bytes_processed=0, statement_type="SELECT", rows=None, billed=None):
+    def __init__(self, bytes_processed=0, statement_type="SELECT", rows=None, billed=None, tables=None, routines=None,
+                 raise_on_result=None):
         self.total_bytes_processed = bytes_processed
         self.statement_type = statement_type
         self.total_bytes_billed = billed
+        self.referenced_tables = [_tref(t) for t in (tables or [])]
+        self._properties = {"statistics": {"query": {"referencedRoutines": routines or []}}}
         self.job_id = "job_1"
+        self.cache_hit = False
+        self.location = "US"
+        self.cancelled = False
         self._rows = rows or []
+        self._raise = raise_on_result
 
     def result(self, max_results=None, timeout=None):
+        if self._raise:
+            raise self._raise
         return _Iter(self._rows[:max_results])
+
+    def cancel(self):
+        self.cancelled = True
 
 
 class _Iter(list):
@@ -312,9 +328,13 @@ class _Iter(list):
 
 
 class FakeBQClient:
-    def __init__(self, dry=None, real=None, raise_on_dry=None):
+    def __init__(self, dry=None, real=None, raise_on_dry=None, tables=None, routines=None, datasets=None, table_perms=None):
         self.calls: list = []
-        self.dry, self.real, self.raise_on_dry = dry, real, raise_on_dry
+        self.dry, self.real, self.raise_on_dry = dry, real, raise_on_dry or None
+        self.tables = tables or {}  # "proj.sales.t" -> SimpleNamespace(table_type, clustering_fields, schema)
+        self.routines = routines or {}
+        self.datasets = datasets or {}  # "proj.sales" -> list of access entries
+        self.table_perms = table_perms or {}  # "proj.sales.t" -> granted permissions
 
     def query(self, sql, job_config=None):
         self.calls.append((sql, job_config))
@@ -324,27 +344,123 @@ class FakeBQClient:
             return self.dry
         return self.real
 
+    def get_table(self, key):
+        return self.tables.get(key) or SimpleNamespace(table_type="TABLE", clustering_fields=None, schema=[])
 
-def bq_adapter(client, **kw):
+    def get_routine(self, key):
+        return self.routines[key]
+
+    def get_dataset(self, key):
+        return SimpleNamespace(access_entries=self.datasets.get(key, []))
+
+    def list_tables(self, ds, max_results=None):
+        p, d = ds.split(".")
+        return [_tref(k.split(".")[-1], d, p) for k in self.table_perms if k.startswith(ds + ".")] or [_tref("orders", d, p)]
+
+    def test_iam_permissions(self, table, permissions):
+        return {"permissions": [x for x in self.table_perms.get(table, []) if x in permissions]}
+
+
+class FakeHTTP:
+    def __init__(self, granted=(), status=200):
+        self.granted, self.status, self.calls = list(granted), status, []
+
+    def post(self, url, json=None, timeout=None):
+        self.calls.append((url, json))
+        granted = [p for p in self.granted if p in json["permissions"]]
+        return SimpleNamespace(status_code=self.status, text="denied", json=lambda: {"permissions": granted})
+
+
+def bq_adapter(client, http=None, identity="stoplog-ro@proj.iam.gserviceaccount.com", **kw):
     # Skip per test, not per module: a module-level importorskip here used to skip
     # the Snowflake and Databricks tests below it too.
     bigquery = pytest.importorskip("google.cloud.bigquery")
-    conf = BigQueryConnection.model_validate({"type": "bigquery", "project": "proj", "default_dataset": "sales", **kw})
-    return BigQueryAdapter(conf, client, bigquery)
+    conf = BigQueryConnection.model_validate({"type": "bigquery", "project": "proj", "default_dataset": "sales",
+                                              "credentials_file": "/dev/null", **kw})
+    return BigQueryAdapter(conf, client, bigquery, http=http, identity=identity)
 
 
 def test_bigquery_dry_run_estimate_is_exact():
-    client = FakeBQClient(dry=FakeBQJob(bytes_processed=2 * 1024**4))
+    client = FakeBQClient(dry=FakeBQJob(bytes_processed=2 * 1024**4, tables=["events"]))
     e = bq_adapter(client).estimate("SELECT * FROM events")
-    assert e.accuracy == "exact" and e.bytes == 2 * 1024**4 and e.usd == pytest.approx(12.5)
+    assert e.accuracy == "exact" and e.bytes == 2 * 1024**4 and e.usd == pytest.approx(12.5, rel=1e-4)
     cfg = client.calls[0][1]
     assert cfg.dry_run is True and cfg.use_query_cache is False
     assert cfg.default_dataset.dataset_id == "sales"
 
 
-def test_bigquery_minimum_billing():
-    e = bq_adapter(FakeBQClient(dry=FakeBQJob(bytes_processed=1))).estimate("SELECT 1 FROM t")
-    assert e.usd == pytest.approx(10 * 1024**2 / 1024**4 * 6.25, rel=0.01)
+def test_bigquery_minimum_billing_is_per_referenced_table():
+    one = bq_adapter(FakeBQClient(dry=FakeBQJob(bytes_processed=1, tables=["a"]))).estimate("SELECT 1 FROM a")
+    three = bq_adapter(FakeBQClient(dry=FakeBQJob(bytes_processed=3, tables=["a", "b", "c"]))).estimate("SELECT 1 FROM a, b, c")
+    assert one.details["billed_bytes_upper"] >= 10 * 1024**2
+    assert three.details["billed_bytes_upper"] >= 30 * 1024**2
+    assert three.usd > 2.5 * one.usd
+
+
+def test_bigquery_backstop_covers_the_per_table_minimum(policy_factory):
+    """Three tiny tables bill at least 30 MB; a backstop of estimate + 10 MiB would fail
+    the job, so the ceiling starts from the billed upper bound."""
+    real = FakeBQJob(billed=30 * 1024**2, rows=[SimpleNamespace(values=lambda: [1])])
+    client = FakeBQClient(dry=FakeBQJob(bytes_processed=3000, tables=["orders", "customers", "regions"]), real=real)
+    o = Guard(policy_factory(), bq_adapter(client)).run(
+        "SELECT count(*) AS n FROM orders o JOIN customers c ON o.customer_id = c.customer_id JOIN regions r ON r.id = c.region_id",
+        agent_id="a", session_id="s")
+    assert o.executed, o.reasons
+    assert client.calls[-1][1].maximum_bytes_billed >= 30 * 1024**2
+
+
+def test_bigquery_clustered_and_external_tables_are_not_exact():
+    tables = {"proj.sales.events": SimpleNamespace(table_type="TABLE", clustering_fields=["user_id"], schema=[]),
+              "proj.sales.ext": SimpleNamespace(table_type="EXTERNAL", clustering_fields=None, schema=[])}
+    c = bq_adapter(FakeBQClient(dry=FakeBQJob(bytes_processed=10**9, tables=["events"]), tables=tables)).estimate("SELECT 1 FROM events")
+    assert c.accuracy == "upper_bound" and c.details["clustered_tables"] == ["sales.events"]
+    x = bq_adapter(FakeBQClient(dry=FakeBQJob(bytes_processed=10**9, tables=["ext"]), tables=tables)).estimate("SELECT 1 FROM ext")
+    assert x.accuracy == "heuristic"
+
+
+def test_bigquery_information_schema_and_unreadable_tables_lower_the_tier():
+    """Found live: dry runs list INFORMATION_SCHEMA views as referenced tables, and
+    get_table on them is a 404. That must not fail the estimate."""
+    class NoMeta(FakeBQClient):
+        def get_table(self, key):
+            raise RuntimeError("404 Not found: Dataset proj:sales.INFORMATION_SCHEMA")
+    meta = FakeBQJob(bytes_processed=0, tables=[])
+    meta.referenced_tables = [_tref("TABLES", "sales.INFORMATION_SCHEMA")]
+    e = bq_adapter(NoMeta(dry=meta)).estimate("SELECT table_name FROM sales.INFORMATION_SCHEMA.TABLES")
+    assert e.ok and e.accuracy == "upper_bound" and e.details["billed_bytes_upper"] >= 10 * 1024**2
+    e = bq_adapter(NoMeta(dry=FakeBQJob(bytes_processed=10, tables=["orders"]))).estimate("SELECT 1 FROM orders")
+    assert e.ok and e.accuracy == "heuristic"
+
+
+def test_bigquery_upper_bound_estimates_keep_the_byte_backstop(policy_factory):
+    tables = {"proj.sales.events": SimpleNamespace(table_type="TABLE", clustering_fields=["user_id"], schema=[])}
+    real = FakeBQJob(billed=10 * 1024**2, rows=[SimpleNamespace(values=lambda: [7])])
+    client = FakeBQClient(dry=FakeBQJob(bytes_processed=1024**3, tables=["events"]), real=real, tables=tables)
+    o = Guard(policy_factory(), bq_adapter(client)).run("SELECT count(*) AS n FROM events", agent_id="a", session_id="s")
+    assert o.executed and client.calls[-1][1].maximum_bytes_billed is not None
+
+
+@pytest.mark.parametrize("routine, why", [
+    (SimpleNamespace(remote_function_options=object(), language="SQL"), "remote function"),
+    (SimpleNamespace(remote_function_options=None, language="PYTHON"), "PYTHON routine"),
+])
+def test_bigquery_remote_and_python_routines_fail_the_estimate(routine, why, policy_factory):
+    ref = {"projectId": "proj", "datasetId": "sales", "routineId": "enrich"}
+    client = FakeBQClient(dry=FakeBQJob(bytes_processed=100, tables=["orders"], routines=[ref]),
+                          routines={"proj.sales.enrich": routine})
+    e = bq_adapter(client).estimate("SELECT sales.enrich(note) AS x FROM orders")
+    assert not e.ok and why in e.error
+    o = Guard(policy_factory(), bq_adapter(client)).run("SELECT sales.enrich(note) AS x FROM orders", agent_id="a", session_id="s")
+    assert o.status == "blocked" and not o.executed
+
+
+def test_bigquery_sql_and_javascript_udfs_are_allowed():
+    refs = [{"projectId": "proj", "datasetId": "sales", "routineId": "f"}, {"projectId": "proj", "datasetId": "sales", "routineId": "g"}]
+    client = FakeBQClient(dry=FakeBQJob(bytes_processed=100, tables=["orders"], routines=refs),
+                          routines={"proj.sales.f": SimpleNamespace(remote_function_options=None, language="SQL"),
+                                    "proj.sales.g": SimpleNamespace(remote_function_options=None, language="JAVASCRIPT")})
+    e = bq_adapter(client).estimate("SELECT sales.f(id), sales.g(id) FROM orders")
+    assert e.ok and e.details["routines"] == 2
 
 
 def test_bigquery_dry_run_error_fails():
@@ -355,12 +471,46 @@ def test_bigquery_dry_run_error_fails():
 def test_bigquery_execute_sets_byte_cap_timeout_and_labels():
     real = FakeBQJob(billed=20 * 1024**2)
     real._rows = _Iter([SimpleNamespace(values=lambda: [1]), SimpleNamespace(values=lambda: [2])])
-    client = FakeBQClient(real=real)
+    client = FakeBQClient(dry=FakeBQJob(), real=real)
     r = bq_adapter(client).execute("SELECT n FROM t", timeout_seconds=30, max_rows=1, tags={"agent_id": "Claude Desktop"}, max_bytes_billed=12345)
-    cfg = client.calls[0][1]
+    assert client.calls[0][1].dry_run is True  # the statement type is checked first
+    cfg = client.calls[1][1]
     assert int(cfg.maximum_bytes_billed) == 12345 and int(cfg.job_timeout_ms) == 30000
     assert cfg.labels["agent_id"] == "claude_desktop"
     assert r.rows == [[1]] and r.truncated and r.actual_bytes == 20 * 1024**2 and r.actual_usd is not None
+
+
+def test_bigquery_execute_reuses_the_estimate_statement_type():
+    client = FakeBQClient(dry=FakeBQJob(bytes_processed=100, tables=["t"]), real=FakeBQJob(billed=0))
+    ad = bq_adapter(client)
+    ad.estimate("SELECT n FROM t")
+    ad.execute("SELECT n FROM t", timeout_seconds=30, max_rows=1)
+    assert [bool(c[1].dry_run) for c in client.calls] == [True, False]
+
+
+@pytest.mark.parametrize("stype", ["SCRIPT", "DROP_TABLE", "CREATE_TABLE_AS_SELECT", "INSERT", None])
+def test_bigquery_execute_refuses_anything_but_select(stype):
+    """BigQuery runs `SELECT 1; DROP TABLE t` as a script, so the adapter refuses any
+    non-SELECT statement type itself, under the AST guard."""
+    client = FakeBQClient(dry=FakeBQJob(statement_type=stype), real=FakeBQJob())
+    with pytest.raises(AdapterError, match="not SELECT"):
+        bq_adapter(client).execute("SELECT 1; DROP TABLE t", timeout_seconds=30, max_rows=1)
+    assert all(c[1].dry_run for c in client.calls)
+
+
+def test_bigquery_execute_allows_writes_only_with_allow_write_grants():
+    client = FakeBQClient(dry=FakeBQJob(statement_type="INSERT"), real=FakeBQJob(billed=0))
+    bq_adapter(client, allow_write_grants=True).execute("INSERT INTO t VALUES (1)", timeout_seconds=30, max_rows=1)
+    assert [bool(c[1].dry_run) for c in client.calls] == [False]
+
+
+def test_bigquery_client_timeout_cancels_the_job():
+    from concurrent.futures import TimeoutError as FutureTimeout
+    real = FakeBQJob(raise_on_result=FutureTimeout())
+    client = FakeBQClient(dry=FakeBQJob(), real=real)
+    with pytest.raises(AdapterError, match="timeout"):
+        bq_adapter(client).execute("SELECT n FROM t", timeout_seconds=1, max_rows=1)
+    assert real.cancelled
 
 
 def test_bigquery_guard_blocks_non_select_statement_type(policy_factory):
@@ -373,17 +523,82 @@ def test_bigquery_guard_blocks_non_select_statement_type(policy_factory):
 def test_bigquery_guard_end_to_end_with_backstop(policy_factory):
     real = FakeBQJob(billed=10 * 1024**2)
     real._rows = _Iter([SimpleNamespace(values=lambda: [7])])
-    client = FakeBQClient(dry=FakeBQJob(bytes_processed=1024**3), real=real)
+    client = FakeBQClient(dry=FakeBQJob(bytes_processed=1024**3, tables=["orders"]), real=real)
     o = Guard(policy_factory(), bq_adapter(client)).run("SELECT count(*) AS n FROM `proj.sales.orders`", agent_id="a", session_id="s")
     assert o.status == "rewritten" and o.result.rows == [[7]]
     real_cfg = client.calls[1][1]
-    assert real_cfg.maximum_bytes_billed == int(1024**3 * 1.2) + 10 * 1024**2
+    billed = 1024**3 + 11 * 1024**2
+    assert real_cfg.maximum_bytes_billed == int(billed * 1.2) + 10 * 1024**2
 
 
 def test_bigquery_cannot_route(policy_factory):
     client = FakeBQClient(dry=FakeBQJob(bytes_processed=1024**4))
     p = policy_factory(routing={"heavy_query_usd": 1, "warehouse": "x"}, cost={"approval_usd": 9, "max_usd": 10})
     assert Guard(p, bq_adapter(client)).run("SELECT 1 AS a", agent_id="a", session_id="s").status == "blocked"
+
+
+# BigQuery preflight: real IAM checks (mocked here, live in tests/live/test_bigquery.py)
+
+
+def test_bigquery_preflight_accepts_a_read_only_identity():
+    http = FakeHTTP(granted=["bigquery.jobs.create"])
+    warnings = bq_adapter(FakeBQClient(), http=http).preflight()
+    assert http.calls and "proj:testIamPermissions" in http.calls[0][0]
+    assert all("can write" not in w for w in warnings)
+
+
+@pytest.mark.parametrize("perm", ["bigquery.tables.updateData", "bigquery.datasets.create", "bigquery.tables.delete"])
+def test_bigquery_preflight_refuses_project_write_permissions(perm):
+    with pytest.raises(PreflightError, match=perm.replace(".", r"\.")):
+        bq_adapter(FakeBQClient(), http=FakeHTTP(granted=["bigquery.jobs.create", perm])).preflight()
+
+
+def test_bigquery_preflight_write_permissions_allowed_explicitly():
+    w = bq_adapter(FakeBQClient(), http=FakeHTTP(granted=["bigquery.jobs.create", "bigquery.tables.create"]),
+                   allow_write_grants=True).preflight()
+    assert any("allow_write_grants is on" in x for x in w)
+
+
+@pytest.mark.parametrize("perm", ["resourcemanager.projects.setIamPolicy", "iam.serviceAccounts.actAs"])
+def test_bigquery_preflight_refuses_admin_permissions_even_with_allow_write_grants(perm):
+    with pytest.raises(PreflightError, match="admin"):
+        bq_adapter(FakeBQClient(), http=FakeHTTP(granted=["bigquery.jobs.create", perm]), allow_write_grants=True).preflight()
+
+
+def test_bigquery_preflight_refuses_table_write_permissions():
+    client = FakeBQClient(table_perms={"proj.sales.orders": ["bigquery.tables.updateData"]})
+    with pytest.raises(PreflightError, match=r"table sales\.orders: bigquery\.tables\.updateData"):
+        bq_adapter(client, http=FakeHTTP(granted=["bigquery.jobs.create"])).preflight()
+
+
+@pytest.mark.parametrize("entry", [
+    SimpleNamespace(role="WRITER", entity_type="userByEmail", entity_id="stoplog-ro@proj.iam.gserviceaccount.com"),
+    SimpleNamespace(role="roles/bigquery.dataEditor", entity_type="iamMember", entity_id="serviceAccount:stoplog-ro@proj.iam.gserviceaccount.com"),
+    SimpleNamespace(role="OWNER", entity_type="specialGroup", entity_id="allAuthenticatedUsers"),
+])
+def test_bigquery_preflight_refuses_dataset_acl_writes(entry):
+    """An empty dataset has no table to test, so its access list is read too."""
+    client = FakeBQClient(datasets={"proj.sales": [entry]})
+    with pytest.raises(PreflightError, match="dataset proj.sales"):
+        bq_adapter(client, http=FakeHTTP(granted=["bigquery.jobs.create"])).preflight()
+
+
+def test_bigquery_preflight_warns_on_group_writers():
+    client = FakeBQClient(datasets={"proj.sales": [SimpleNamespace(role="WRITER", entity_type="groupByEmail", entity_id="eng@example.com")]})
+    w = bq_adapter(client, http=FakeHTTP(granted=["bigquery.jobs.create"])).preflight()
+    assert any("eng@example.com" in x for x in w)
+
+
+def test_bigquery_preflight_fails_closed_when_iam_cannot_be_tested():
+    with pytest.raises(PreflightError, match="fail-closed"):
+        bq_adapter(FakeBQClient(), http=FakeHTTP(status=403)).preflight()
+    with pytest.raises(PreflightError, match="fail-closed"):
+        bq_adapter(FakeBQClient(), http=None).preflight()
+
+
+def test_bigquery_preflight_needs_job_create():
+    with pytest.raises(PreflightError, match="jobUser"):
+        bq_adapter(FakeBQClient(), http=FakeHTTP(granted=[])).preflight()
 
 
 # --------------------------------------------------------------- Databricks
