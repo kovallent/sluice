@@ -223,7 +223,8 @@ def test_governed_path_end_to_end(engine, tmp_path):
         # A tiny approval threshold turns the same query into a hold with the estimate attached.
         hold_policy = make_policy(tmp_path / "hold", cost={"approval_usd": 0.0, "max_usd": 10.0})
         held = Guard(hold_policy, adapter).run(engine.sql["governed_ok"], agent_id="a", session_id="s")
-        assert held.status == "held" and not held.executed and held.approval_id, (held.status, held.estimate)
+        assert held.status == "held" and not held.executed and held.approval_id, (
+            held.status, held.sql, (held.estimate or {}).get("details"))
     finally:
         adapter.close()
     records = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
