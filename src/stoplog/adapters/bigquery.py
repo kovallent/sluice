@@ -6,7 +6,8 @@
   (and per query), rounded up to the MB, so the USD figure uses an upper bound on the
   bytes billed. The tier is ``exact`` for plain tables and ``upper_bound`` when a
   referenced table is clustered (block pruning happens at run time, so the dry run
-  over-counts) or is a view or materialized view; external tables are ``heuristic``.
+  over-counts) or is a view, materialized view or INFORMATION_SCHEMA view; external
+  tables and tables whose metadata cannot be read are ``heuristic``.
 - Routines: a dry run reports the routines a query calls. Remote functions (Cloud Run
   or Cloud Functions behind a SQL name) and non-SQL, non-JavaScript UDFs run code
   outside BigQuery that the byte estimate does not price and that can call any
@@ -249,11 +250,20 @@ class BigQueryAdapter(Adapter):
     # ------------------------------------------------------------ estimate
 
     def _table_kind(self, ref) -> tuple[str, list[str] | None]:
+        """(table type, clustering fields). Dry runs list INFORMATION_SCHEMA views as
+        referenced tables (live, 2026-12-14), and they have no table metadata: they are
+        "METADATA". A table whose metadata cannot be read is "UNKNOWN"; both lower the
+        tier instead of failing the estimate."""
+        if "information_schema" in f"{ref.dataset_id}.{ref.table_id}".lower():
+            return ("METADATA", None)
         key = f"{ref.project}.{ref.dataset_id}.{ref.table_id}"
         hit = self._tables.get(key)
         if hit is None:
-            t = self.client.get_table(key)
-            hit = (str(getattr(t, "table_type", "") or "TABLE"), list(getattr(t, "clustering_fields", None) or []) or None)
+            try:
+                t = self.client.get_table(key)
+                hit = (str(getattr(t, "table_type", "") or "TABLE"), list(getattr(t, "clustering_fields", None) or []) or None)
+            except Exception:
+                hit = ("UNKNOWN", None)
             self._tables.put(key, hit)
         return hit
 
@@ -287,8 +297,8 @@ class BigQueryAdapter(Adapter):
             return CostEstimate.failed("bigquery.dry_run", "the query calls code outside BigQuery that the dry run does not price "
                                        "and that can reach any endpoint: " + "; ".join(bad))
         clustered = sorted(k for k, (_, cl) in kinds.items() if cl)
-        external = sorted(k for k, (tt, _) in kinds.items() if tt == "EXTERNAL")
-        views = sorted(k for k, (tt, _) in kinds.items() if tt in ("VIEW", "MATERIALIZED_VIEW"))
+        external = sorted(k for k, (tt, _) in kinds.items() if tt in ("EXTERNAL", "UNKNOWN"))
+        views = sorted(k for k, (tt, _) in kinds.items() if tt in ("VIEW", "MATERIALIZED_VIEW", "METADATA"))
         accuracy = "heuristic" if external else ("upper_bound" if clustered or views else "exact")
         billed = billed_upper_bound(nbytes, len(tables))
         details: dict = {

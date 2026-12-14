@@ -418,6 +418,20 @@ def test_bigquery_clustered_and_external_tables_are_not_exact():
     assert x.accuracy == "heuristic"
 
 
+def test_bigquery_information_schema_and_unreadable_tables_lower_the_tier():
+    """Found live: dry runs list INFORMATION_SCHEMA views as referenced tables, and
+    get_table on them is a 404. That must not fail the estimate."""
+    class NoMeta(FakeBQClient):
+        def get_table(self, key):
+            raise RuntimeError("404 Not found: Dataset proj:sales.INFORMATION_SCHEMA")
+    meta = FakeBQJob(bytes_processed=0, tables=[])
+    meta.referenced_tables = [_tref("TABLES", "sales.INFORMATION_SCHEMA")]
+    e = bq_adapter(NoMeta(dry=meta)).estimate("SELECT table_name FROM sales.INFORMATION_SCHEMA.TABLES")
+    assert e.ok and e.accuracy == "upper_bound" and e.details["billed_bytes_upper"] >= 10 * 1024**2
+    e = bq_adapter(NoMeta(dry=FakeBQJob(bytes_processed=10, tables=["orders"]))).estimate("SELECT 1 FROM orders")
+    assert e.ok and e.accuracy == "heuristic"
+
+
 def test_bigquery_upper_bound_estimates_keep_the_byte_backstop(policy_factory):
     tables = {"proj.sales.events": SimpleNamespace(table_type="TABLE", clustering_fields=["user_id"], schema=[])}
     real = FakeBQJob(billed=10 * 1024**2, rows=[SimpleNamespace(values=lambda: [7])])
