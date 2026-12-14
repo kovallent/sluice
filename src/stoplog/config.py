@@ -48,10 +48,15 @@ class SnowflakeConnection(_Strict):
     #: 512 MiB/s is below every X-Small scan measured live (0.55 to 2.2 GiB/s, 2026-12-14),
     #: so the estimate stays on the high side.
     scan_bytes_per_second_per_credit: float = 512 * 1024**2
-    #: When compile-time pruning skipped partitions, bytesAssigned is multiplied by this
-    #: (capped at the whole table's partitions). Live, range filters scanned up to 4.0x
-    #: bytesAssigned (2026-12-14); full scans and equality filters matched it.
-    pruned_scan_factor: float = Field(default=4.0, ge=1.0)
+    #: Every estimate is bytesAssigned times this. Live (2026-12-14, 31 queries), each
+    #: TableScan read exactly the partitions compile-time pruning assigned and at most
+    #: 0.22% more bytes than bytesAssigned (partition headers).
+    scan_overhead_factor: float = Field(default=1.01, ge=1.0)
+    #: An optional extra margin when compile-time pruning skipped partitions (capped at
+    #: the whole table). Default 1.0: live, the scans never read more partitions than
+    #: assigned. QUERY_HISTORY.BYTES_SCANNED reports up to 4.2x bytesAssigned on range
+    #: filters, more than the TableScan reads; set 4.0 or more to cover that figure.
+    pruned_scan_factor: float = Field(default=1.0, ge=1.0)
     allow_write_grants: bool = False
 
 

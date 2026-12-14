@@ -501,3 +501,94 @@ def test_cost_estimate_accuracy(databricks_engine, ro, S):
     assert not summary["any_cache_hit"]
     over = [x["name"] for x in rows if x["read_bytes"] > x["estimated_bytes"]]
     assert not over, f"read more than the estimate's bytes: {over}"
+
+
+# ---------------------------------------------------------------- pruning probe
+
+PRUNING_PROBES = {
+    "full": "SELECT SUM(amount) FROM {t}",
+    "one-day": "SELECT SUM(amount) FROM {t} WHERE order_date = '2026-03-01'",
+    "one-week": "SELECT SUM(amount) FROM {t} WHERE order_date >= '2026-07-01' AND order_date < '2026-07-08'",
+    "one-month": "SELECT SUM(amount) FROM {t} WHERE order_date BETWEEN '2026-05-01' AND '2026-05-31'",
+    "one-customer": "SELECT SUM(amount) FROM {t} WHERE customer_id = 42",
+    "day-all-columns": "SELECT COUNT(DISTINCT note), SUM(amount), MAX(id) FROM {t} WHERE order_date = '2026-03-01'",
+}
+
+
+def _plan_sizes(plan: str) -> dict:
+    """Every node's sizeInBytes in an EXPLAIN COST plan, by node name, plus any
+    'Predicted Statistics'."""
+    out = []
+    for line in plan.split("== Physical Plan ==")[0].splitlines():
+        m = re.match(r"^[\s:+\-|]*([A-Za-z]\w*)", line)
+        sizes = re.findall(r"(Predicted )?Statistics\(sizeInBytes=([0-9.E+]+ ?\w*)", line)
+        if m and sizes:
+            out.append({"node": m.group(1), "sizes": [("predicted " if p else "") + s for p, s in sizes]})
+    return out
+
+
+def test_pruning_probe(databricks_engine, S):
+    """Diagnostic for tighter estimates: does EXPLAIN COST reflect partition pruning
+    or file skipping on a Delta table without ANALYZE statistics (a fresh copy made by
+    the decoy identity), and what do EXPLAIN EXTENDED and FORMATTED show? Records plan
+    sizes, DESCRIBE DETAIL and the bytes each query actually read to
+    $STOPLOG_LIVE_REPORT_DIR/databricks-pruning-probe.json."""
+    rw = databricks_engine.make("rw", allow_write_grants=True)
+    suffix = uuid.uuid4().hex[:8]
+    copies = {"analyzed": f"{S}.orders", "fresh-partitioned": f"{S}.probe_part_{suffix}",
+              "fresh-clustered": f"{S}.probe_clus_{suffix}", "fresh-unpartitioned": f"{S}.probe_flat_{suffix}"}
+    rows, extra = [], {}
+    with databricks_engine.raw("rw") as raw:
+        try:
+            _run(raw, f"CREATE TABLE {copies['fresh-partitioned']} PARTITIONED BY (order_date) AS SELECT * FROM {S}.orders")
+            _run(raw, f"CREATE TABLE {copies['fresh-clustered']} CLUSTER BY (order_date) AS SELECT * FROM {S}.orders")
+            _run(raw, f"CREATE TABLE {copies['fresh-unpartitioned']} AS SELECT * FROM {S}.orders ORDER BY order_date")
+            _run(raw, "SET use_cached_result = false")
+            runs = []
+            for kind, t in copies.items():
+                detail = raw.cursor()
+                detail.execute(f"DESCRIBE DETAIL {t}")
+                d = dict(zip([c[0] for c in detail.description], detail.fetchone()))
+                detail.close()
+                extra[kind] = {"size_in_bytes": d.get("sizeInBytes"), "num_files": d.get("numFiles"),
+                               "partition_columns": d.get("partitionColumns"), "clustering_columns": d.get("clusteringColumns")}
+                for name, q in PRUNING_PROBES.items():
+                    sql = q.format(t=t)
+                    plan = rw._plan(sql, cost=True)
+                    est = rw.estimate(sql)
+                    with raw.cursor() as cur:
+                        cur.execute(sql, query_tags={"app": "stoplog-tests", "probe": f"{kind}/{name}"})
+                        cur.fetchall()
+                        runs.append((kind, name, sql, plan, est, cur.query_id))
+                if kind == "fresh-partitioned":
+                    sql = PRUNING_PROBES["one-day"].format(t=t)
+                    for mode in ("EXTENDED", "FORMATTED"):
+                        extra[f"explain-{mode.lower()}-one-day"] = "\n".join(str(r[0]) for r in _run(raw, f"EXPLAIN {mode} {sql}"))[:8000]
+        finally:
+            for kind, t in copies.items():
+                if kind != "analyzed":
+                    _run(raw, f"DROP TABLE IF EXISTS {t}")
+    ids = [r[-1] for r in runs]
+    entries = _history(databricks_engine, "rw", statement_ids=ids,
+                       want=lambda es: len(es) == len(ids) and all(e.is_final and e.metrics for e in es))
+    by_id = {e.query_id: e for e in entries}
+    for kind, name, sql, plan, est, qid in runs:
+        m = by_id[qid].metrics
+        rows.append({"table": kind, "query": name, "estimated_bytes": est.bytes if est.ok else None,
+                     "estimate_error": est.error, "plan_sizes": _plan_sizes(plan),
+                     "read_bytes": m.read_bytes, "read_files_bytes": m.read_files_bytes, "pruned_bytes": m.pruned_bytes,
+                     "read_files": m.read_files_count, "pruned_files": m.pruned_files_count,
+                     "execution_ms": m.execution_time_ms, "result_from_cache": m.result_from_cache})
+    report = {"tables": extra, "queries": rows}
+    out = Path(os.environ.get("STOPLOG_LIVE_REPORT_DIR", ".")) / "databricks-pruning-probe.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2, default=str))
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write("### Databricks pruning probe\n\n| table | query | est MB | leaf/filter sizes | read MB | files read/pruned |\n|---|---|---|---|---|---|\n")
+            for x in rows:
+                sizes = "; ".join(f"{p['node']}={','.join(p['sizes'])}" for p in x["plan_sizes"] if p["node"] in ("Relation", "Filter"))
+                f.write(f"| {x['table']} | {x['query']} | {(x['estimated_bytes'] or 0) / 1e6:.1f} | {sizes} | "
+                        f"{(x['read_bytes'] or 0) / 1e6:.2f} | {x['read_files']}/{x['pruned_files']} |\n")
+    print(json.dumps(report, indent=2, default=str)[:20000])
+    assert all(x["estimated_bytes"] is not None for x in rows), [(x["table"], x["query"], x["estimate_error"]) for x in rows]

@@ -2,8 +2,9 @@
 (the all-in-one image); CelerData and shared-data clusters are untested.
 
 - Pre-flight estimate: ``EXPLAIN COSTS`` (plans only). Every scan node reports the
-  rows it expects to read (``cardinality``) and the width of the columns it reads
-  (``avgRowSize``); Stoplog sums rows x width. A scan node without both fails closed.
+  width of the columns it reads (``avgRowSize``); Stoplog sizes it at the table's
+  unfiltered rows (``EXPLAIN COSTS SELECT * FROM t``) x (width + one null-flag byte per
+  column), because the cardinality is after predicates and under-counts what is read. A scan node without both fails closed.
   It is an optimizer estimate, so the tier is ``heuristic``; StarRocks does not bill
   per query, so USD is a scan-price proxy.
 - Read-only. StarRocks has no read-only session or transaction (``SET
@@ -24,6 +25,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 from typing import Any, Callable
@@ -73,6 +75,7 @@ def parse_explain_costs(text: str) -> dict:
             cur["_stats"].append(st.group(1))
     for sc in scans:
         kinds = sc.pop("_stats")
+        sc["columns"] = len(kinds)
         # A native table with no statistics yet (just created or loaded, ANALYZE not run or
         # failed) is planned as one row with UNKNOWN columns, whatever it holds. Treat that
         # as no row estimate so a cost rule fails closed instead of pricing a full scan at ~0.
@@ -162,6 +165,29 @@ class StarRocksAdapter(Adapter):
         _, rows = self._run("EXPLAIN COSTS " + sql)
         return parse_explain_costs("\n".join(str(r[0]) for r in rows))
 
+    def _table_rows(self, sql: str) -> dict[str, float]:
+        """Unfiltered row count of every table the query names, keyed by bare table name
+        (EXPLAIN COSTS names a scan's table without its database). A scan's cardinality
+        is counted after its predicates, but StarRocks reads the predicate columns of
+        every row in the pruned tablets (measured live: a one-day filter read 75x its
+        cardinality), so each scan is sized at the whole table. Two tables with the same
+        bare name in different databases take the larger count."""
+        from ..ast_guard import analyze
+
+        out: dict[str, float] = {}
+        for t in analyze(sql, self.dialect).tables:
+            if t.is_function or t.is_path:
+                continue
+            parts = [p for p in (t.catalog, t.db or self.default_db, t.name) if p]
+            ref = ".".join("`" + p.replace("`", "``") + "`" for p in parts)
+            plan = self._explain(f"SELECT * FROM {ref}")
+            rows = [sc["rows"] for sc in plan["scans"] if sc["rows"] is not None]
+            if not rows:
+                raise ValueError(f"no row estimate for {'.'.join(parts)} (fail-closed)")
+            key = t.name.lower()
+            out[key] = max(out.get(key, 0.0), max(rows))
+        return out
+
     # ------------------------------------------------------------------
     def preflight(self) -> list[str]:
         warnings: list[str] = []
@@ -209,6 +235,10 @@ class StarRocksAdapter(Adapter):
             plan = self._explain(sql)
         except Exception as e:
             return CostEstimate.failed("starrocks.explain_costs", f"{type(e).__name__}: {str(e)[:300]}")
+        try:
+            table_rows = self._table_rows(sql) if plan["scans"] else {}
+        except Exception as e:
+            return CostEstimate.failed("starrocks.explain_costs", f"could not size the scanned tables: {type(e).__name__}: {str(e)[:300]}")
         total = 0
         scans = []
         for s in plan["scans"]:
@@ -220,9 +250,16 @@ class StarRocksAdapter(Adapter):
                     f"scan {s['node']} on {s['table']} has no statistics yet, so StarRocks plans it as one row "
                     f"whatever it holds (fail-closed); run ANALYZE TABLE {s['table']}",
                 )
-            b = int(s["rows"] * max(s["width"], 1.0))
+            name = (s["table"] or "").split(".")[-1].strip("`").lower()
+            full = table_rows.get(name)
+            if full is None and s["node"].endswith("OlapScanNode"):
+                return CostEstimate.failed("starrocks.explain_costs", f"scan {s['node']} on {s['table']} is not a table the query names (fail-closed)")
+            rows = max(s["rows"], full or 0.0)
+            # Plus one null-flag byte per column read (measured live: BytesRead counts them).
+            width = max(s["width"], 1.0) + (s["columns"] or max(1, int(s["width"])))
+            b = math.ceil(rows * width * 1.01)  # + page and header bytes (measured: +0.01%)
             total += b
-            scans.append({**s, "bytes": b})
+            scans.append({**s, "table_rows": full, "bytes": b})
         writes = [k for k in plan["sinks"] if k != "RESULT SINK"]
         return CostEstimate(
             bytes=total,
@@ -234,7 +271,7 @@ class StarRocksAdapter(Adapter):
                 "scans": scans[:50],
                 "sinks": plan["sinks"][:10],
                 "usd_per_tib": self.conf.usd_per_tib,
-                "note": "Optimizer rows x column width per scan. StarRocks does not bill per query; USD is a scan-price proxy.",
+                "note": "Whole-table rows x (column width + a null flag per column) per scan. StarRocks does not bill per query; USD is a scan-price proxy.",
             },
         )
 

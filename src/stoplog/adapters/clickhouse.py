@@ -2,8 +2,9 @@
 
 - Pre-flight estimate: ``EXPLAIN ESTIMATE`` returns, per MergeTree table, the parts,
   rows and marks left after primary-key and partition pruning (granule-level, so an
-  upper bound on rows read). Bytes are rows x the table's average stored bytes per row
-  (``system.tables``), so the tier is ``heuristic``. ClickHouse does not bill per
+  upper bound on rows read). Bytes are rows x the table's average uncompressed bytes
+  per row over all columns (``system.tables.total_bytes_uncompressed``; ClickHouse's own ``read_bytes`` counts
+  uncompressed), so the tier is ``heuristic``. ClickHouse does not bill per
   query (Cloud bills compute time); the USD figure is a scan-price proxy.
 - Fail closed: a referenced table that ``EXPLAIN ESTIMATE`` cannot see (Memory, Log,
   engines over other systems) has no estimate, so the estimate fails.
@@ -146,11 +147,24 @@ class ClickHouseAdapter(Adapter):
         a = analyze(sql, self.dialect)
         return sorted({(t.db or self.conf.database, t.name) for t in a.tables if not t.is_function and not t.is_path})
 
+    def _uncompressed_bytes(self, tables: list[tuple[str, str]]) -> dict[tuple[str, str], int]:
+        if not tables:
+            return {}
+        _, rows = self._query(
+            # Not system.columns (compact parts track no per-column sizes) and not
+            # system.parts (needs its own grant): system.tables, visible with SELECT.
+            "SELECT database, name, toInt64(ifNull(total_bytes_uncompressed, 0)) FROM system.tables "
+            "WHERE (database, name) IN {t:Array(Tuple(String, String))}",
+            {"t": tables},
+        )
+        return {(d, n): int(b) for d, n, b in rows}
+
     def estimate(self, sql: str) -> CostEstimate:
         try:
             _, rows = self._query("EXPLAIN ESTIMATE " + sql)
             tables = self._referenced_tables(sql)
             meta: dict[tuple[str, str], tuple[str, int, int]] = {}
+            raw: dict[tuple[str, str], int] = {}
             if tables:
                 _, mrows = self._query(
                     "SELECT database, name, engine, toInt64(ifNull(total_rows, 0)), toInt64(ifNull(total_bytes, 0)) "
@@ -158,6 +172,7 @@ class ClickHouseAdapter(Adapter):
                     {"t": tables},
                 )
                 meta = {(d, n): (e, r, b) for d, n, e, r, b in mrows}
+            raw = self._uncompressed_bytes(tables)
         except Exception as e:
             return CostEstimate.failed("clickhouse.explain_estimate", f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}")
 
@@ -183,9 +198,12 @@ class ClickHouseAdapter(Adapter):
                         "WHERE database = {d:String} AND name = {n:String}", {"d": database, "n": table},
                     )
                     total_rows, total_bytes = extra[0] if extra else (0, 0)
+                    raw.update(self._uncompressed_bytes([(database, table)]))
                 except Exception as e:
                     return CostEstimate.failed("clickhouse.explain_estimate", f"could not size {database}.{table}: {e}")
-            per_row = (total_bytes / total_rows) if total_rows else 0
+            # ClickHouse counts bytes read uncompressed (read_bytes, max_bytes_to_read), so
+            # size each row at the larger of its uncompressed and stored bytes, all columns.
+            per_row = (max(total_bytes, raw.get((database, table), 0)) / total_rows) if total_rows else 0
             b = int(int(trows) * per_row)
             nrows += int(trows)
             nbytes += b
@@ -205,7 +223,7 @@ class ClickHouseAdapter(Adapter):
                 "rows": nrows,
                 "scans": scans,
                 "usd_per_tib": self.conf.usd_per_tib,
-                "note": "Rows after index pruning x average stored bytes per row. ClickHouse does not bill per query; USD is a scan-price proxy.",
+                "note": "Rows after index pruning x average uncompressed bytes per row. ClickHouse does not bill per query; USD is a scan-price proxy.",
             },
         )
 

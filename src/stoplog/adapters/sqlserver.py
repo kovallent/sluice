@@ -43,6 +43,9 @@ PAGE = 8192
 #: Optimizer I/O cost of the first page of a scan, and of each further sequential page.
 IO_FIRST_PAGE = 0.003125
 IO_NEXT_PAGE = 0.000740741
+#: Pages each scan or seek reads above the leaf level: B-tree root and intermediate
+#: levels and the IAM page (a depth-5 index has four above its leaves).
+INDEX_OVERHEAD_PAGES = 4
 #: Statement types a read may plan as.
 READ_STATEMENTS = {"SELECT", "SELECT WITHOUT QUERY"}
 SAFE_SERVER_PERMISSIONS = {"CONNECT SQL", "VIEW ANY DATABASE"}
@@ -71,6 +74,9 @@ def parse_showplan(xml_docs: list[str]) -> list[dict]:
                     continue
                 pages = max(1, round((io - IO_FIRST_PAGE) / IO_NEXT_PAGE + 1)) if io > IO_FIRST_PAGE else 1
                 runs = 1 + float(op.get("EstimateRebinds", "0") or 0) + float(op.get("EstimateRewinds", "0") or 0)
+                # The I/O cost counts leaf pages only; a scan or seek also reads the index's
+                # upper levels and allocation pages (measured live: a 717-page scan read 721).
+                pages = math.ceil(pages * 1.01) + INDEX_OVERHEAD_PAGES
                 b = int(pages * PAGE * runs)
                 nbytes += b
                 obj = op.find(f".//{NS}Object")
