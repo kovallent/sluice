@@ -103,6 +103,34 @@ class Engine:
     debug: Callable[[], str] | None = None  # engine state printed when a shared test fails
 
 
+#: engine name -> (measure, probes). measure(sql) runs the query as the admin and
+#: returns what the engine says it read ({"bytes", "rows", "source", ...}); probes are
+#: the queries tests/live/test_estimate_accuracy.py compares with the estimate.
+ACCURACY: dict[str, tuple[Callable[[str], dict], dict[str, str]]] = {}
+
+
+def accuracy_probes(table: str, *, id: str = "id", cust: str = "customer_id", amount: str = "amount",
+                    date: str = "order_date", lit: Callable[[str], str] = lambda d: f"'{d}'",
+                    day: str = "2026-03-01", month: tuple[str, str] = ("2026-03-01", "2026-04-01"), key: int = 4242) -> dict[str, str]:
+    """The same query shapes on every engine: full scan, one column, primary-key point
+    lookup, one day, one month, group-by, and a self-join."""
+    return {
+        "full-scan": f"SELECT * FROM {table}",
+        "one-column": f"SELECT sum({amount}) FROM {table}",
+        "point-lookup": f"SELECT * FROM {table} WHERE {id} = {key}",
+        "one-day": f"SELECT * FROM {table} WHERE {date} = {lit(day)}",
+        "one-month": f"SELECT * FROM {table} WHERE {date} >= {lit(month[0])} AND {date} < {lit(month[1])}",
+        "group-by": f"SELECT {cust}, sum({amount}) AS total FROM {table} GROUP BY {cust}",
+        "self-join": f"SELECT count(*) FROM {table} a JOIN {table} b ON a.{id} = b.{id} WHERE a.{cust} = 7",
+    }
+
+
+def probe_tag() -> str:
+    import uuid
+
+    return "stoplog-probe-" + uuid.uuid4().hex[:12]
+
+
 # ---------------------------------------------------------------- Postgres
 
 
@@ -156,6 +184,18 @@ def postgres_engine() -> Engine:
     def scratch_count() -> int:
         with admin() as c:
             return c.execute("SELECT count(*) FROM stoplog_test.scratch").fetchone()[0]
+
+    def measure(sql: str) -> dict:
+        with admin() as c:
+            plan = c.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql).fetchone()[0]
+            block = int(c.execute("SELECT current_setting('block_size')").fetchone()[0])
+        root = (json.loads(plan) if isinstance(plan, str) else plan)[0]["Plan"]
+        blocks = sum(int(root.get(k, 0)) for k in ("Shared Hit Blocks", "Shared Read Blocks", "Local Hit Blocks",
+                                                    "Local Read Blocks", "Temp Read Blocks"))
+        return {"bytes": blocks * block, "blocks": blocks, "block_size": block, "result_rows": root.get("Actual Rows"),
+                "source": "EXPLAIN (ANALYZE, BUFFERS): shared + local + temp blocks read or hit"}
+
+    ACCURACY["postgres"] = (measure, accuracy_probes("stoplog_test.orders"))
 
     return Engine("postgres", make, scratch_count, {
         "big": "SELECT * FROM stoplog_test.orders",
@@ -225,6 +265,29 @@ def clickhouse_engine() -> Engine:
         finally:
             a.close()
 
+    def measure(sql: str) -> dict:
+        tag = probe_tag()
+        a = admin()
+        try:
+            a.query(f"/* {tag} */ {sql}")
+            a.command("SYSTEM FLUSH LOGS")
+            cols = ["read_rows", "read_bytes", "compressed", "selected_rows", "selected_bytes", "selected_marks"]
+            r = a.query(
+                "SELECT read_rows, read_bytes, ProfileEvents['ReadCompressedBytes'], ProfileEvents['SelectedRows'], "
+                "ProfileEvents['SelectedBytes'], ProfileEvents['SelectedMarks'] FROM system.query_log "
+                f"WHERE type = 'QueryFinish' AND query LIKE '%{tag}%' AND query NOT LIKE '%system.query_log%' "
+                "ORDER BY event_time DESC LIMIT 1"
+            ).result_rows
+        finally:
+            a.close()
+        if not r:
+            raise RuntimeError(f"no query_log entry for {tag}")
+        d = dict(zip(cols, (int(v) for v in r[0])))
+        return {"bytes": d["compressed"] or d["read_bytes"], "rows": d["read_rows"], **d,
+                "source": "system.query_log: ReadCompressedBytes (rows: read_rows)"}
+
+    ACCURACY["clickhouse"] = (measure, accuracy_probes("stoplog_test.orders"))
+
     return Engine("clickhouse", make, scratch_count, {
         "big": "SELECT * FROM stoplog_test.orders",
         "small": "SELECT * FROM stoplog_test.customers",
@@ -277,6 +340,24 @@ def trino_engine() -> Engine:
 
     def scratch_count() -> int:
         return int(run_admin("SELECT count(*) FROM memory.stoplog_test.scratch")[0][0])
+
+    def measure(sql: str) -> dict:
+        conn = trino.dbapi.connect(host=HOST, port=port, user="admin")
+        try:
+            cur = conn.cursor()
+            cur.execute(sql)
+            cur.fetchall()
+            st = dict(cur.stats or {})
+        finally:
+            conn.close()
+        st.pop("rootStage", None)
+        return {"bytes": int(st.get("physicalInputBytes") or st.get("processedBytes") or 0),
+                "rows": st.get("processedRows"), "stats": st,
+                "source": "query stats: physicalInputBytes, else processedBytes"}
+
+    ACCURACY["trino"] = (measure, accuracy_probes(
+        "tpch.sf1.orders", id="orderkey", cust="custkey", amount="totalprice", date="orderdate",
+        lit=lambda d: f"DATE '{d}'", day="1995-03-01", month=("1995-03-01", "1995-04-01")))
 
     return Engine("trino", make, scratch_count, {
         "big": "SELECT * FROM tpch.sf1.orders",
@@ -352,6 +433,31 @@ def _mysql_engine(name: str, port_env: str, default_port: str) -> Engine:
             return int(cur.fetchone()[0])
         finally:
             c.close()
+
+    def measure(sql: str) -> dict:
+        c = admin()
+        try:
+            cur = c.cursor()
+            cur.execute("SELECT AVG_ROW_LENGTH, DATA_LENGTH, TABLE_ROWS FROM information_schema.tables "
+                        "WHERE table_schema = 'stoplog_test' AND table_name = 'orders'")
+            avg, data_length, table_rows = (int(v or 0) for v in cur.fetchone())
+            cur.execute("SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_read_requests'")
+            before = int(cur.fetchone()[1])
+            cur.execute("FLUSH STATUS")
+            cur.execute(sql)
+            cur.fetchall()
+            cur.execute("SHOW SESSION STATUS LIKE 'Handler_read%'")
+            handler = {k: int(v) for k, v in cur.fetchall()}
+            cur.execute("SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_read_requests'")
+            pages = int(cur.fetchone()[1]) - before
+        finally:
+            c.close()
+        rows = sum(v for k, v in handler.items() if k != "Handler_read_first")
+        return {"bytes": rows * avg, "rows": rows, "avg_row_length": avg, "data_length": data_length,
+                "table_rows": table_rows, "handler": handler, "buffer_pool_page_requests": pages,
+                "source": "Handler_read_* rows x AVG_ROW_LENGTH"}
+
+    ACCURACY[name] = (measure, accuracy_probes("stoplog_test.orders"))
 
     return Engine(name, make, scratch_count, {
         "big": "SELECT * FROM stoplog_test.orders",
@@ -450,6 +556,29 @@ def sqlserver_engine() -> Engine:
         finally:
             c.close()
 
+    def measure(sql: str) -> dict:
+        tag = probe_tag()
+        c = admin("stoplog")
+        try:
+            cur = c.cursor()
+            cur.execute(f"/* {tag} */ {sql}")
+            cur.fetchall()
+            cur.execute(
+                "SELECT TOP 1 qs.last_logical_reads, qs.last_physical_reads, qs.last_rows FROM sys.dm_exec_query_stats qs "
+                "CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) t WHERE t.text LIKE ? ORDER BY qs.last_execution_time DESC",
+                (f"%{tag}%",),
+            )
+            r = cur.fetchone()
+        finally:
+            c.close()
+        if not r:
+            raise RuntimeError(f"no dm_exec_query_stats entry for {tag}")
+        logical, physical, rows = (int(v) for v in r)
+        return {"bytes": logical * 8192, "logical_reads": logical, "physical_reads": physical, "result_rows": rows,
+                "source": "sys.dm_exec_query_stats: last_logical_reads x 8 KiB"}
+
+    ACCURACY["sqlserver"] = (measure, accuracy_probes("stoplog_test.orders"))
+
     return Engine("sqlserver", make, scratch_count, {
         "big": "SELECT * FROM stoplog_test.orders",
         "small": "SELECT * FROM stoplog_test.customers",
@@ -526,6 +655,28 @@ def oracle_engine() -> Engine:
             return int(cur.fetchone()[0])
         finally:
             c.close()
+
+    def measure(sql: str) -> dict:
+        tag = probe_tag()
+        c = admin()
+        try:
+            cur = c.cursor()
+            cur.execute(f"/* {tag} */ {sql}")
+            cur.fetchall()
+            cur.execute("SELECT value FROM v$parameter WHERE name = 'db_block_size'")
+            block = int(cur.fetchone()[0])
+            cur.execute("SELECT buffer_gets, disk_reads, rows_processed, executions FROM v$sql "
+                        "WHERE sql_text LIKE :t ORDER BY last_active_time DESC", {"t": f"%{tag}%"})
+            r = cur.fetchone()
+        finally:
+            c.close()
+        if not r:
+            raise RuntimeError(f"no v$sql entry for {tag}")
+        gets, disk, rows, execs = (int(v or 0) for v in r)
+        return {"bytes": gets * block, "buffer_gets": gets, "disk_reads": disk, "result_rows": rows,
+                "executions": execs, "block_size": block, "source": "v$sql: buffer_gets x db_block_size"}
+
+    ACCURACY["oracle"] = (measure, accuracy_probes("stoplog_test.orders", lit=lambda d: f"DATE '{d}'"))
 
     return Engine("oracle", make, scratch_count, {
         "big": "SELECT * FROM stoplog_test.orders",
@@ -682,6 +833,43 @@ def starrocks_engine() -> Engine:
             c.close()
         return "\n".join(out)
 
+    def measure(sql: str) -> dict:
+        import re
+
+        c = admin()
+        try:
+            cur = c.cursor()
+            cur.execute("SET enable_profile = true")
+            cur.execute(sql)
+            cur.fetchall()
+            cur.execute("SELECT last_query_id()")
+            qid = cur.fetchone()[0]
+            profile = ""
+            for _ in range(20):
+                try:
+                    cur.execute(f"SELECT get_query_profile('{qid}')")
+                    profile = str(cur.fetchone()[0] or "")
+                except Exception:
+                    profile = ""
+                if "BytesRead" in profile or "RawRowsRead" in profile:
+                    break
+                time.sleep(0.5)
+        finally:
+            c.close()
+        units = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3}
+
+        def total(name: str) -> int:
+            out = 0
+            for m in re.finditer(rf"^\s*- {name}: ([\d.]+)\s*([KMG]?B)?(?: \((\d+)\))?", profile, re.M):
+                out += int(m.group(3)) if m.group(3) else int(float(m.group(1)) * units.get(m.group(2) or "B", 1))
+            return out
+
+        lines = [ln.strip() for ln in profile.splitlines() if re.search(r"BytesRead|RowsRead|CompressedBytes", ln)]
+        return {"bytes": total("BytesRead"), "rows": total("RawRowsRead"), "query_id": qid,
+                "profile_lines": lines[:40], "source": "query profile: BytesRead (rows: RawRowsRead)"}
+
+    ACCURACY["starrocks"] = (measure, accuracy_probes("stoplog_test.orders"))
+
     return Engine("starrocks", make, scratch_count, debug=debug, sql={
         "big": "SELECT * FROM stoplog_test.orders",
         "small": "SELECT * FROM stoplog_test.customers",
@@ -770,6 +958,25 @@ def dremio_engine() -> Engine:
 
     def scratch_count() -> int:
         return int(run_admin("SELECT count(*) AS n FROM $scratch.scratch")[1][0][0])
+
+    def measure(sql: str) -> dict:
+        tag = probe_tag()
+        run_admin(f"/* {tag} */ {sql}")
+        cols, rows = [], []
+        for _ in range(20):
+            cols, rows = run_admin(f"SELECT * FROM sys.jobs_recent WHERE query LIKE '%{tag}%' AND query NOT LIKE '%sys.jobs_recent%'")
+            if rows:
+                break
+            time.sleep(1)
+        if not rows:
+            raise RuntimeError(f"no sys.jobs_recent entry for {tag}")
+        job = {k: v for k, v in zip(cols, rows[0]) if k != "query" and "plan" not in k.lower()}
+        nbytes = next((job[k] for k in ("bytes_scanned", "input_bytes", "scanned_bytes") if job.get(k) is not None), None)
+        nrows = next((job[k] for k in ("rows_scanned", "input_records") if job.get(k) is not None), None)
+        return {"bytes": int(nbytes or 0), "rows": nrows, "job": job, "source": "sys.jobs_recent"}
+
+    ACCURACY["dremio"] = (measure, accuracy_probes("$scratch.orders", lit=lambda d: f"DATE '{d}'", day="2026-01-05",
+                                                    month=("2026-01-01", "2026-02-01")))
 
     return Engine("dremio", make, scratch_count, {
         "big": "SELECT * FROM $scratch.orders",
