@@ -45,7 +45,13 @@ class SnowflakeConnection(_Strict):
     routing_warehouse_size: str = "X-SMALL"
     credit_usd: float = 3.0  # set to your contract's $/credit
     #: Heuristic scan throughput, bytes per second per credit/hour. Tune from QUERY_HISTORY.
-    scan_bytes_per_second_per_credit: float = 200 * 1024**2
+    #: 512 MiB/s is below every X-Small scan measured live (0.55 to 2.2 GiB/s, 2026-12-14),
+    #: so the estimate stays on the high side.
+    scan_bytes_per_second_per_credit: float = 512 * 1024**2
+    #: When compile-time pruning skipped partitions, bytesAssigned is multiplied by this
+    #: (capped at the whole table's partitions). Live, range filters scanned up to 4.0x
+    #: bytesAssigned (2026-12-14); full scans and equality filters matched it.
+    pruned_scan_factor: float = Field(default=4.0, ge=1.0)
     allow_write_grants: bool = False
 
 

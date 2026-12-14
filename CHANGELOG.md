@@ -5,6 +5,7 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 ## [Unreleased]
 
 ### Added
+- Live Snowflake tests (`tests/live/test_snowflake.py`, the lexer probes, and an estimate-accuracy report) against a real account prepared by `tests/live/snowflake/setup.sql`, run by a new `Live Snowflake` workflow with credentials in the `snowflake-live` environment. Cloud engines run only when `STOPLOG_LIVE_ENGINES` names them.
 - Generated adversarial suites in `tests/adversarial/` (about 19,000 cases): writes hidden 14 ways, a blocked table reached from 30 positions and every spelling, blocked columns in every clause and through whole-row references, required-filter tautologies, executable and nested comments and control characters, token-level mutations of every corpus case, every portable corpus case in all 12 dialects, 1,500 seeded random queries with a planted answer, Hypothesis properties, and a differential run of everything the guard allows against a read-only DuckDB database. Each must-block family has must-pass twins.
 - `tests/live/test_lexer_agreement.py`: about 100 probes (comment forms, quote forms, odd characters) sent to every live engine; whenever a server runs a probe, the guard must block it or the server must return the columns sqlglot saw.
 - `tests/test_engine_edges.py`: the cost decision at and around every threshold and accuracy tier, byte caps, budgets at exactly the cap, malformed estimates, and faults injected at each step of the governed path.
@@ -18,7 +19,15 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 - 58 corpus cases for T-SQL, Oracle, StarRocks, Dremio and nested comments.
 - StarRocks: a scan of a table with no statistics fails the estimate instead of being priced as one row.
 
+### Changed
+- Snowflake estimates: `bytes_accuracy` is now `planner_estimate`, not `upper_bound`. Live, full scans and equality filters scanned within 0.1% of `bytesAssigned`, but date-range filters scanned 3.4x to 4.0x more. When pruning skipped partitions, the estimate is now `bytesAssigned` × `pruned_scan_factor` (new setting, default 4.0), capped at the whole table. The default `scan_bytes_per_second_per_credit` is now 512 MiB/s (measured X-Small throughput was 0.55 to 2.2 GiB/s), so USD estimates drop by about 60% for large scans.
+- Snowflake preflight warns when the warehouse is not `STANDARD` (newer accounts create adaptive warehouses by default, which the credit model does not cover), and reports Snowflake's default account feature privileges on `PUBLIC` as warnings.
+
 ### Security
+- Snowflake: on trial accounts, `PUBLIC` holds `SNOWFLAKE_LEARNING_ROLE` and with it `CREATE SCHEMA`, so every role can write; preflight refuses and says how to revoke it.
+- Snowflake: a read-only role could still write through secondary roles. Since Snowflake's 2024_08 behavior change a new user's `DEFAULT_SECONDARY_ROLES` is `('ALL')`, so every role granted to the user is active next to the configured role, and preflight only checked the configured role. Every Snowflake connection now runs `USE SECONDARY ROLES NONE` and checks `CURRENT_SECONDARY_ROLES()` and `CURRENT_ROLE()` before use; if either check fails, nothing runs.
+- Snowflake preflight also checks grants to `PUBLIC` (which every role inherits) and to granted database and application roles, treats `WRITE`, `APPLY ...`, `MANAGE ...`, `EXECUTE ...`, `IMPORT SHARE` and similar privileges as write grants, and refuses an admin role by name before signing in.
+- Snowflake: one connection per thread and warehouse, so a slow query no longer holds up estimates and schema calls, and one query's timeout and query tag cannot be applied to another.
 - Catalog statistics views are blocked by default (`catalog_statistics`; `tables.allow_catalog_statistics: true` lifts it): Postgres `pg_stats`, `pg_statistic` and the extended-statistics views, Oracle `ALL_/DBA_/USER_/CDB_` column statistics, histograms and `*_TAB_COLUMNS`, MySQL `information_schema.COLUMN_STATISTICS`, MariaDB `mysql.column_stats` and StarRocks `_statistics_` tables. They hold sampled values of every column the identity can read, blocked tables included; live tests show SSNs from `users_pii` in Postgres `pg_stats`, MariaDB `column_stats` and Oracle `ALL_TAB_COL_STATISTICS`.
 - A block pattern with a schema (`analytics.users_pii`) matched every unqualified table when the default schema was unknown, because matching stopped at the unknown part. It now checks the remaining parts too (this over-blocked; it never let anything through).
 - Found by the new suites on 2026-12-14, all fixed:
