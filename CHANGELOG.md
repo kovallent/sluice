@@ -4,6 +4,20 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Added
+- Adapters for Postgres, ClickHouse, Trino and MySQL/MariaDB (`stoplog[postgres]`, `[clickhouse]`, `[trino]`, `[mysql]`, all in `[all]`). Each estimates from the engine's planner, runs queries in a database-level read-only mode, sets server-side timeouts (and a row or scan cap on ClickHouse and Trino), and refuses admin or write-capable identities at startup.
+- Live tests against real Postgres 17, ClickHouse 25.8, Trino 479, MySQL 8.4 and MariaDB 11.8 in Docker (`tests/live/`, `STOPLOG_LIVE=1`), including an adapter conformance suite. CI starts the servers and runs them on every pull request.
+- 75 dialect cases in the dangerous-SQL corpus (Postgres, ClickHouse, Trino, MySQL): attacks that must block and valid queries that must pass for each dialect.
+
+### Security
+- MySQL and MariaDB run the text inside `/*! ... */` (and `/*M! ... */`) comments, which sqlglot treats as comments, so a `UNION` hidden there passed the guard. Such comments and `/*+ ... */` optimizer hints (which can lift `max_execution_time`) are now blocked for the MySQL family; `/*+` hints are blocked for Postgres too (pg_hint_plan's `Set`).
+- ClickHouse query-level `SETTINGS` (which could override Stoplog's limits) and `FORMAT` clauses are blocked.
+- MySQL `@var := ...` assignments are blocked as session-state changes.
+- New default blocked functions: Postgres `query_to_xml` and the other `*_to_xml` functions (they run a query given as a string, bypassing table rules), `pg_notify`, advisory locks, `nextval`/`setval` and admin functions; ClickHouse `sleepEachRow` and scalar `file()`; MySQL `GET_LOCK`/`RELEASE_LOCK` and `sys_exec`/`sys_eval`.
+
+### Changed
+- ClickHouse `FROM t FINAL` and `ARRAY JOIN` are now understood (they were blocked as unknown sources).
+
 ## [0.1.0a1] - unreleased
 
 First pre-release, published to reserve the `stoplog` name on PyPI. It is an alpha: the cloud adapters (Snowflake, BigQuery, Databricks) are tested with mocks only, and Stoplog has not launched.

@@ -1,0 +1,66 @@
+# Local warehouses for the live adapter tests (tests/live/). No accounts needed.
+#
+#   docker compose -f tests/live/compose.yaml up -d --wait
+#   STOPLOG_LIVE=1 python -m pytest tests/live
+#
+# CI starts the same file. Ports are offset from the defaults so they do not clash
+# with a database you already run locally. Passwords are throwaway test values.
+name: stoplog-live
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: stoplog-admin
+    ports: ["15432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    environment:
+      CLICKHOUSE_PASSWORD: stoplog-admin
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports: ["18123:8123"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8123/ping || exit 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  trino:
+    image: trinodb/trino:479
+    ports: ["18080:8080"]
+    volumes:
+      - ./trino/etc/access-control.properties:/etc/trino/access-control.properties:ro
+      - ./trino/etc/rules.json:/etc/trino/rules.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/v1/info | grep -q '\"starting\":false'"]
+      interval: 3s
+      timeout: 5s
+      retries: 100
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: stoplog-admin
+    ports: ["13306:3306"]
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -pstoplog-admin --silent"]
+      interval: 2s
+      timeout: 5s
+      retries: 90
+
+  mariadb:
+    image: mariadb:11.8
+    environment:
+      MARIADB_ROOT_PASSWORD: stoplog-admin
+    ports: ["13307:3306"]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 5s
+      retries: 90

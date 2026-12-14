@@ -15,7 +15,7 @@ Stoplog is an open-source (Apache 2.0) MCP gateway that governs SQL from AI agen
 - Run `pytest` after every change to `ast_guard.py`, `policy.py` or `engine.py`.
 - Every new AST rule needs a positive case (blocks/rewrites) and a negative case (a valid complex SELECT passes), preferably in `src/stoplog/data/dangerous_sql.yaml`.
 - Keep AST + policy overhead under 30 ms (`tests/test_ast_guard.py::test_latency_budget_under_30ms`).
-- Cloud adapters are tested with mocks; say so in PRs and docs until live tests exist.
+- Cloud adapters (Snowflake, BigQuery, Databricks) are tested with mocks; say so in PRs and docs until live tests exist. Self-hosted adapters are tested against real servers in `tests/live/`.
 - Never put paid-tier pricing or packaging in this repository.
 
 ## Layout
@@ -23,5 +23,6 @@ Stoplog is an open-source (Apache 2.0) MCP gateway that governs SQL from AI agen
 - `src/stoplog/policy.py`: pydantic policy schema and cost decisions
 - `src/stoplog/engine.py`: the governed path (inspect, estimate, decide, audit, execute)
 - `src/stoplog/budget.py`, `approvals.py`, `audit.py`, `cost.py`
-- `src/stoplog/adapters/`: duckdb, snowflake, bigquery, databricks
+- `src/stoplog/adapters/`: duckdb, snowflake, bigquery, databricks, postgres, clickhouse, trino, mysql (MySQL and MariaDB)
+- `tests/live/`: real local warehouses in Docker (`STOPLOG_LIVE=1`); CI runs them, so a new self-hosted adapter needs a service in `tests/live/compose.yaml`
 - `src/stoplog/mcp_server.py`, `cli.py`, `demo.py`, `bench.py`

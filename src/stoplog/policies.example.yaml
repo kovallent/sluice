@@ -25,6 +25,41 @@ connection:
   # http_path: /sql/1.0/warehouses/abc
   # access_token: env:DATABRICKS_TOKEN
   # routing_http_path: /sql/1.0/warehouses/capped
+  # --- Postgres (also RDS, Aurora, Supabase, Neon) ---------------------------
+  # type: postgres
+  # host: db.internal
+  # dbname: analytics
+  # user: stoplog_ro                # superusers and roles with write grants are refused
+  # password: env:PGPASSWORD
+  # schema: public
+  # sslmode: verify-full
+  # --- ClickHouse --------------------------------------------------------------
+  # type: clickhouse
+  # host: clickhouse.internal
+  # port: 8443
+  # secure: true
+  # username: stoplog_ro            # SELECT-only; write, SYSTEM and URL/S3 grants are refused
+  # password: env:CLICKHOUSE_PASSWORD
+  # database: analytics
+  # --- Trino / Starburst -----------------------------------------------------
+  # type: trino
+  # host: trino.internal
+  # port: 443
+  # http_scheme: https
+  # user: stoplog_ro                # needs access control that denies writes (probed at startup)
+  # password: env:TRINO_PASSWORD
+  # catalog: hive
+  # schema: sales
+  # --- MySQL / MariaDB -------------------------------------------------------
+  # type: mysql
+  # host: mysql.internal
+  # user: stoplog_ro                # SELECT / SHOW VIEW only
+  # password: env:MYSQL_PASSWORD
+  # database: shop
+  # Postgres, ClickHouse, Trino and MySQL do not bill per query: usd_per_tib turns the
+  # estimated scan into a USD proxy so the cost rules below apply unchanged. Or use
+  # cost.approval_bytes / cost.max_bytes instead.
+  # usd_per_tib: 6.25
 
 statements:
   allow: [select]                 # add e.g. insert to allow writes (they still need approval)

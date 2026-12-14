@@ -95,6 +95,26 @@ for _name, _kind in (("ExecuteSql", "execute"), ("ExecuteImmediate", "execute"),
         _OPAQUE_NODES.append((getattr(exp, _name), _kind))
 
 
+# Comments that some engines execute or obey, which sqlglot (rightly) treats as
+# comments. Checked on the raw text, so a match inside a string literal also blocks:
+# that over-blocks, never under-blocks.
+_MYSQL_FAMILY = {"mysql", "doris", "starrocks", "singlestore"}
+_EXECUTABLE_COMMENTS: dict[str, tuple[re.Pattern[str], str]] = {
+    **{
+        d: (
+            re.compile(r"/\*\s*(M?!|\+)"),
+            "MySQL runs the text inside /*! ... */ comments and obeys /*+ ... */ optimizer hints "
+            "(which can lift the time limit); they are not allowed.",
+        )
+        for d in _MYSQL_FAMILY
+    },
+    "postgres": (
+        re.compile(r"/\*\s*\+"),
+        "/*+ ... */ hints are read by pg_hint_plan, whose Set(...) hint changes settings; they are not allowed.",
+    ),
+}
+
+
 @dataclass(frozen=True)
 class TableRef:
     """A table read by the query, as written (catalog/db may be empty)."""
@@ -279,7 +299,7 @@ def _check_cartesian(select: exp.Select, analysis: Analysis) -> None:
         if join.args.get("on") or join.args.get("using"):
             continue
         kind = _norm(join.args.get("kind") or "")
-        if kind in ("semi", "anti"):
+        if kind in ("semi", "anti", "array"):
             continue
         target = join.this
         if isinstance(target, (exp.Unnest, exp.Lateral)) or isinstance(getattr(target, "this", None), exp.Func):
@@ -366,6 +386,9 @@ def analyze(sql: str, dialect: str, rules: GuardRules | None = None) -> Analysis
     if not sql or not sql.strip():
         a.block("parse_error", "Empty SQL.")
         return a
+    lexical = _EXECUTABLE_COMMENTS.get(_norm(dialect))
+    if lexical and lexical[0].search(sql):
+        a.block("executable_comment", lexical[1])
     try:
         statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
     except SqlglotError as e:
@@ -402,6 +425,17 @@ def _analyze_statement(root: exp.Expression, a: Analysis, rules: GuardRules) -> 
         for typ, kind in _OPAQUE_NODES:
             if isinstance(node, typ):
                 a.kinds.add(kind)
+        # ClickHouse `SELECT ... SETTINGS max_execution_time = 0` would override the
+        # limits Stoplog sets; `FORMAT` changes what the client receives.
+        if isinstance(node, exp.Query) and node.args.get("settings"):
+            a.block("query_settings", "Query-level SETTINGS would override Stoplog's limits; not allowed.")
+        if isinstance(node, exp.Query) and node.args.get("format") is not None:
+            a.block("output_format", "A FORMAT clause is not allowed; Stoplog chooses the result format.")
+        # MySQL `SELECT @x := ...` writes a session variable.
+        if isinstance(node, exp.PropertyEQ) and isinstance(node.this, (exp.Parameter, exp.SessionParameter)):
+            a.block("session_variable", "Assigning to a session or user variable changes session state; not allowed.")
+        if isinstance(node, exp.Hint) and _norm(a.dialect) in _MYSQL_FAMILY:
+            a.block("executable_comment", "Optimizer hints are not allowed (they can lift the time limit).")
 
     for kind in sorted(a.kinds):
         if kind == "unknown":
@@ -451,6 +485,10 @@ def _analyze_statement(root: exp.Expression, a: Analysis, rules: GuardRules) -> 
     # 2b. FROM/JOIN sources that are not plain tables: fail closed on anything unknown.
     for holder in list(root.find_all(exp.From)) + list(root.find_all(exp.Join)):
         src = holder.this
+        if isinstance(src, exp.Final) and isinstance(src.this, exp.Table):
+            continue  # ClickHouse `FROM t FINAL`: the table itself is checked above
+        if isinstance(holder, exp.Join) and _norm(holder.args.get("kind") or "") == "array":
+            continue  # ClickHouse ARRAY JOIN expands an array column of the left side
         if isinstance(src, (exp.Table, exp.Subquery, exp.Unnest, exp.Lateral, exp.Values)):
             continue
         if isinstance(src, exp.TableFromRows):

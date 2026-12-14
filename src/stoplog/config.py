@@ -73,7 +73,97 @@ class DatabricksConnection(_Strict):
     allow_admin: bool = False
 
 
-Connection = DuckDBConnection | SnowflakeConnection | BigQueryConnection | DatabricksConnection
+class PostgresConnection(_Strict):
+    type: Literal["postgres"]
+    host: str = "localhost"
+    port: int = 5432
+    dbname: str
+    user: str
+    password: str | None = None  # use env:PGPASSWORD
+    #: Schema used for unqualified names (and search_path), default "public".
+    schema_: str | None = Field(default=None, alias="schema")
+    sslmode: str | None = None  # disable | prefer | require | verify-ca | verify-full
+    connect_timeout: int = Field(default=10, ge=1)
+    lock_timeout_ms: int = Field(default=5000, ge=1)
+    metadata_timeout_seconds: int = Field(default=30, ge=1)
+    #: Run every query in a READ ONLY transaction. Turn off only if the policy allowlists writes.
+    read_only: bool = True
+    #: Postgres does not bill per query. This $/TiB turns planner page-equivalents into a
+    #: USD proxy so the same cost rules apply on every warehouse.
+    usd_per_tib: float = 6.25
+    allow_write_grants: bool = False
+
+
+class ClickHouseConnection(_Strict):
+    type: Literal["clickhouse"]
+    host: str = "localhost"
+    port: int = 8123
+    username: str
+    password: str | None = None  # use env:CLICKHOUSE_PASSWORD
+    database: str = "default"
+    secure: bool = False
+    #: Send readonly=1 with every query. Turn off only if the policy allowlists writes.
+    read_only: bool = True
+    #: Set max_rows_to_read from the estimate, so the server stops a query that reads
+    #: far more than EXPLAIN ESTIMATE predicted.
+    hard_row_cap: bool = True
+    usd_per_tib: float = 6.25  # scan-price proxy; set to your rate
+    allow_write_grants: bool = False
+
+
+class TrinoConnection(_Strict):
+    type: Literal["trino"]
+    host: str = "localhost"
+    port: int = 8080
+    user: str
+    catalog: str
+    schema_: str | None = Field(default=None, alias="schema")
+    http_scheme: Literal["http", "https"] = "http"
+    password: str | None = None  # basic auth (needs https); use env:TRINO_PASSWORD
+    verify: bool = True
+    #: Run every query in a READ ONLY transaction. Turn off only if the policy allowlists writes.
+    read_only: bool = True
+    #: Set query_max_scan_physical_bytes from the estimate as a server-side backstop.
+    hard_scan_cap: bool = True
+    usd_per_tib: float = 5.0  # scan-price proxy; set to your rate
+    allow_write_grants: bool = False
+    #: How many tables per catalog the startup write-access probe checks.
+    preflight_max_tables: int = Field(default=20, ge=1)
+
+
+class MySQLConnection(_Strict):
+    """MySQL 8.0+ and MariaDB 10.6+ (detected from the server version)."""
+
+    type: Literal["mysql"]
+    host: str = "localhost"
+    port: int = 3306
+    user: str
+    password: str | None = None  # use env:MYSQL_PASSWORD
+    database: str
+    ssl_ca: str | None = None
+    connect_timeout: int = Field(default=10, ge=1)
+    #: Run every query in a READ ONLY transaction. Turn off only if the policy allowlists writes.
+    read_only: bool = True
+    usd_per_tib: float = 6.25  # scan-price proxy; set to your rate
+    allow_write_grants: bool = False
+
+
+Connection = (
+    DuckDBConnection | SnowflakeConnection | BigQueryConnection | DatabricksConnection
+    | PostgresConnection | ClickHouseConnection | TrinoConnection | MySQLConnection
+)
+
+#: connection `type` -> config model
+CONNECTION_TYPES: dict[str, type[_Strict]] = {
+    "duckdb": DuckDBConnection,
+    "snowflake": SnowflakeConnection,
+    "bigquery": BigQueryConnection,
+    "databricks": DatabricksConnection,
+    "postgres": PostgresConnection,
+    "clickhouse": ClickHouseConnection,
+    "trino": TrinoConnection,
+    "mysql": MySQLConnection,
+}
 
 
 class ConfigError(ValueError):
@@ -102,7 +192,7 @@ def load_connection(path: str | Path | None, override: dict | None = None) -> Co
         raw = {"type": "duckdb"}
     raw = _resolve_env(raw)
     kind = raw.get("type")
-    model = {"duckdb": DuckDBConnection, "snowflake": SnowflakeConnection, "bigquery": BigQueryConnection, "databricks": DatabricksConnection}.get(kind)
+    model = CONNECTION_TYPES.get(kind)
     if model is None:
         raise ConfigError(f"unknown connection type {kind!r}")
     try:
@@ -128,4 +218,20 @@ def build_adapter(conn: Connection) -> Adapter:
         from .adapters.databricks import DatabricksAdapter
 
         return DatabricksAdapter.connect(conn)
+    if isinstance(conn, PostgresConnection):
+        from .adapters.postgres import PostgresAdapter
+
+        return PostgresAdapter.connect(conn)
+    if isinstance(conn, ClickHouseConnection):
+        from .adapters.clickhouse import ClickHouseAdapter
+
+        return ClickHouseAdapter.connect(conn)
+    if isinstance(conn, TrinoConnection):
+        from .adapters.trino import TrinoAdapter
+
+        return TrinoAdapter.connect(conn)
+    if isinstance(conn, MySQLConnection):
+        from .adapters.mysql import MySQLAdapter
+
+        return MySQLAdapter.connect(conn)
     raise ConfigError(f"unsupported connection {conn!r}")

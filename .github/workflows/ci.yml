@@ -17,7 +17,7 @@ jobs:
   test:
     name: pytest (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -33,12 +33,24 @@ jobs:
           cache-dependency-path: pyproject.toml
       # Every adapter extra is installed so no test can be skipped for a missing
       # library; scripts/ci_test_report.py fails the job on any skip.
+      # Real Postgres, ClickHouse, Trino, MySQL and MariaDB for tests/live/. No
+      # accounts or secrets: throwaway passwords in the compose file. Started before
+      # the install so the servers boot while pip runs.
+      - name: Start local warehouses
+        run: docker compose -f tests/live/compose.yaml up -d
       - name: Install with all extras
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[all,dev]"
+      - name: Wait for the local warehouses
+        run: docker compose -f tests/live/compose.yaml up -d --wait --wait-timeout 300
       - name: Run the full test suite
+        env:
+          STOPLOG_LIVE: "1"
         run: python -m pytest -rs --junitxml=junit.xml
+      - name: Warehouse logs on failure
+        if: failure()
+        run: docker compose -f tests/live/compose.yaml logs --tail 200
       - name: Report test count and check for skips
         if: always()
         run: python scripts/ci_test_report.py junit.xml --label "Python ${{ matrix.python-version }}"
