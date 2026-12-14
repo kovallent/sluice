@@ -102,6 +102,8 @@ GRANT ROLE STOPLOG_RO TO USER STOPLOG_CI;
 GRANT ROLE STOPLOG_RW TO USER STOPLOG_CI;
 GRANT ROLE STOPLOG_NESTED TO USER STOPLOG_CI;
 
--- 7. Check: the last result shows the account identifier to save as SNOWFLAKE_ACCOUNT.
-SHOW GRANTS TO USER STOPLOG_CI;
-SELECT CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME() AS snowflake_account;
+-- 7. Result: the account identifier to save as the SNOWFLAKE_ACCOUNT secret.
+-- "Run all" shows only this last result. If it is missing, the script stopped
+-- earlier: look for the statement with the red error above.
+SELECT CURRENT_ORGANIZATION_NAME() || '-' || CURRENT_ACCOUNT_NAME() AS snowflake_account,
+       (SELECT COUNT(*) FROM STOPLOG_TEST.INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'STOPLOG') AS test_tables_created;
