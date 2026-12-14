@@ -83,6 +83,7 @@ class Engine:
     make: Callable[..., Any]  # make(identity="ro"|"rw"|"admin", **conf_overrides) -> Adapter
     scratch_count: Callable[[], int]  # rows in the scratch table, read as admin
     sql: dict[str, str] = field(default_factory=dict)
+    debug: Callable[[], str] | None = None  # engine state printed when a shared test fails
 
 
 # ---------------------------------------------------------------- Postgres
@@ -626,7 +627,28 @@ def starrocks_engine() -> Engine:
         finally:
             c.close()
 
-    return Engine("starrocks", make, scratch_count, {
+    def debug() -> str:
+        c = admin()
+        out = []
+        try:
+            cur = c.cursor()
+            for q in (
+                "EXPLAIN COSTS SELECT customer_id, SUM(amount) AS total FROM stoplog_test.orders GROUP BY customer_id",
+                "SHOW DATA FROM stoplog_test.orders",
+                "SELECT TABLE_NAME, TABLE_ROWS, DATA_LENGTH FROM information_schema.tables WHERE TABLE_SCHEMA = 'stoplog_test'",
+                "SHOW ANALYZE STATUS",
+                "SHOW STATS META",
+            ):
+                try:
+                    cur.execute(q)
+                    out.append(f"-- {q}\n" + "\n".join(" | ".join(map(str, r)) for r in cur.fetchall()))
+                except Exception as e:
+                    out.append(f"-- {q}\n{e}")
+        finally:
+            c.close()
+        return "\n".join(out)
+
+    return Engine("starrocks", make, scratch_count, debug=debug, sql={
         "big": "SELECT * FROM stoplog_test.orders",
         "small": "SELECT * FROM stoplog_test.customers",
         "many": "SELECT id FROM stoplog_test.orders",
