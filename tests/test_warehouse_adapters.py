@@ -686,6 +686,9 @@ def test_parse_explain_cost_reads_scientific_sizes():
 @pytest.mark.parametrize("line, why", [
     ("+- BatchEvalPython [py_add_one(id#1L)#5L], [pythonUDF0#6L]", "EvalPython"),
     ("+- ArrowEvalPython [py_add_one(id#1L)#5L]", "EvalPython"),
+    # Live Photon plan for a Unity Catalog Python UDF: no "Python" anywhere
+    ("+- PhotonScalarUDF [workspace.s.py_add_one(customer_id#21072L)], [UDF_py_add_one_0#21077L]", "PhotonScalarUDF"),
+    ("+- PhotonProject [UDF_py_add_one_0#21077L AS x#21062L]", "UDF_py_add_one_0"),
     ("+- Project [ai_query(databricks-meta-llama, t#1) AS x#2]", "ai_query"),
     ("+- Project [AI_GEN(t#1) AS x#2]", "AI_GEN"),
     ("+- Project [http_request(conn, GET, /) AS x#2]", "http_request"),

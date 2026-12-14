@@ -104,8 +104,11 @@ _WRITE_OP = re.compile(
     r"MergeInto\w*|\w*CreateTable\w*|\w*ReplaceTable\w*|CreateView\w*|DropTable\w*|SetCommand|InsertInto\w*)$"
 )
 #: Code or calls outside the warehouse: Python UDFs and UDTFs, model and HTTP calls.
+#: Live, Photon runs a Unity Catalog Python UDF as `PhotonScalarUDF` with an output
+#: column `UDF_<name>_0`, with no "Python" anywhere in the plan; a SQL UDF is inlined
+#: and shows no UDF node. So any UDF node counts.
 _OUTSIDE = re.compile(
-    r"(\b\w*EvalPython\w*|\bPythonUDF\w*|\bPythonUDTF\w*|\bai_[a-z_]+\s*\(|\bhttp_request\s*\(|\bvector_search\s*\(|"
+    r"(\b\w*EvalPython\w*|\bPythonUDF\w*|\bPythonUDTF\w*|\b\w*Scalar(?:Python)?UDF\w*|\b\w*UDTF\w*|\b\w*AggregateUDF\w*|\bUDF_\w+#|\bai_[a-z_]+\s*\(|\bhttp_request\s*\(|\bvector_search\s*\(|"
     r"\bremote_query\s*\(|\bpython_udf\b)",
     re.I,
 )
@@ -337,7 +340,8 @@ class DatabricksAdapter(Adapter):
             rows = cur.fetchmany(max_rows + 1)
             qid = getattr(cur, "query_id", None)
         except Exception as e:
-            raise AdapterError(f"Databricks error: {str(e)[:300]}") from e
+            qid = getattr(cur, "query_id", None)
+            raise AdapterError(f"Databricks error{f' (statement {qid})' if qid else ''}: {str(e)[:300]}") from e
         finally:
             cur.close()
         return QueryResult(
