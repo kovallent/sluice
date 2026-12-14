@@ -11,10 +11,11 @@ connection:
   # account: myorg-myaccount
   # user: STOPLOG_AGENT
   # role: AGENT_READONLY          # required; ACCOUNTADMIN/SYSADMIN/... are refused
-  # warehouse: AGENT_WH
+  # warehouse: AGENT_WH          # must be WAREHOUSE_TYPE = STANDARD while cost rules are on
   # warehouse_size: X-SMALL
   # password: env:SNOWFLAKE_PASSWORD
   # credit_usd: 3.0               # your contract's $/credit
+  # gen2_credit_multiplier: 1.35  # generation 2 rate vs generation 1; ignored on generation 1
   # --- BigQuery --------------------------------------------------------------
   # type: bigquery
   # project: my-project
