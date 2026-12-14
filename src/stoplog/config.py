@@ -81,6 +81,9 @@ class DatabricksConnection(_Strict):
     access_token: str | None = None
     client_id: str | None = None
     client_secret: str | None = None
+    #: OAuth scopes to request. "sql" covers SQL warehouses and the SQL APIs; a secret
+    #: generated with only that scope refuses the SDK's default "all-apis".
+    oauth_scopes: list[str] = Field(default_factory=lambda: ["sql"])
     catalog: str | None = None
     schema_: str | None = Field(default=None, alias="schema")
     #: http_path of the capped warehouse used for routed queries.

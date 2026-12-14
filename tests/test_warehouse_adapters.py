@@ -832,6 +832,7 @@ def test_databricks_oauth_credentials_provider_uses_the_sdk():
     conf = DatabricksConnection.model_validate({"type": "databricks", "server_hostname": "dbc-1.cloud.databricks.com",
                                                 "http_path": "/p", "client_id": "id", "client_secret": "s"})
     assert callable(_credentials_provider(conf))
+    assert conf.oauth_scopes == ["sql"]  # least privilege, not the SDK's default all-apis
 
 
 # ------------------------------------------------------------------- config

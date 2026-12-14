@@ -125,7 +125,7 @@ def _credentials_provider(conf) -> Callable[[], Any]:
     host = conf.server_hostname if conf.server_hostname.startswith("https://") else "https://" + conf.server_hostname
 
     def provider():
-        return oauth_service_principal(Config(host=host, client_id=conf.client_id, client_secret=conf.client_secret))
+        return oauth_service_principal(Config(host=host, client_id=conf.client_id, client_secret=conf.client_secret, scopes=list(conf.oauth_scopes)))
 
     return provider
 

@@ -1029,7 +1029,8 @@ def databricks_engine() -> DatabricksEnv:
                              catalog=catalog, schema=schema, user_agent_entry="stoplog-tests")
 
     def workspace(identity: str = "ro"):
-        return WorkspaceClient(host="https://" + host, client_id=ids[identity], client_secret=secrets[identity], auth_type="oauth-m2m")
+        return WorkspaceClient(host="https://" + host, client_id=ids[identity], client_secret=secrets[identity], auth_type="oauth-m2m",
+                               scopes=["sql"])
 
     def table_exists(name: str) -> bool:
         with raw("ro") as c, c.cursor() as cur:
