@@ -86,6 +86,7 @@ Actions are pinned by commit SHA and the workflow has read-only `contents` permi
 | SQL Server, Oracle, StarRocks, Dremio: config, plan parsing, fail-closed paths | `tests/test_heavy_adapters.py` | pure functions and a fake Dremio API |
 | Same adapters: config, grant parsing, estimate arithmetic | `tests/test_self_hosted_adapters.py` | pure functions and a fake Trino client |
 | Snowflake, BigQuery, Databricks | `tests/test_warehouse_adapters.py` | **mocked** connections and clients |
+| Snowflake, BigQuery, Databricks live | `tests/live/test_snowflake.py`, `test_bigquery.py`, `test_databricks.py` | **real** accounts in the `Live Snowflake`, `Live BigQuery` and `Live Databricks` workflows (setup in `tests/live/<warehouse>/README.md`) |
 
 ## What the warehouse mocks do and don't prove
 
@@ -95,4 +96,4 @@ They do not prove the adapters work against live accounts. Before calling an ada
 
 - Snowflake: `stoplog doctor` with a read-only role and with `SYSADMIN` (must refuse); `EXPLAIN USING JSON` output shape on a clustered table; that `QUERY_TAG` and the timeout appear in `QUERY_HISTORY`; that a routed query runs on the capped warehouse; calibrate `scan_bytes_per_second_per_credit`.
 - BigQuery: dry-run bytes match `total_bytes_billed` on a few real queries; a query over `maximum_bytes_billed` fails before billing; labels appear in `INFORMATION_SCHEMA.JOBS`.
-- Databricks: `EXPLAIN COST` output on Unity Catalog tables with and without statistics; `is_member('admins')` on a service principal; the routing warehouse receives routed queries.
+- Databricks: done live in the `Live Databricks` workflow (138 of 138 on Free Edition). Not covered live: an admin service principal (refused by `is_member('admins')`, covered by mocks), a table without statistics, and a separate routing warehouse (Free Edition has one warehouse).

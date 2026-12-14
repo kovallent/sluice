@@ -30,7 +30,10 @@ Stoplog estimates cost before execution with the warehouse's own planner, then a
 ## Databricks
 - `EXPLAIN COST <sql>` returns `Statistics(sizeInBytes=…)`. Stoplog sums leaf relation sizes in the optimized logical plan.
 - Spark reports about 8 EiB when it has no statistics. Stoplog treats that as no estimate (blocked when cost rules are on). Run `ANALYZE TABLE … COMPUTE STATISTICS`.
-- USD = `dbu_per_hour` × (bytes / `scan_bytes_per_second`) / 3600 × `dbu_usd`.
+- USD = `dbu_per_hour` × max(1 s, bytes / `scan_bytes_per_second`) / 3600 × `dbu_usd`. Set `dbu_per_hour` to your warehouse size (2X-Small serverless: 4).
+- The leaf sizes are whole-table sizes from the Delta log (all files, all columns), even when a filter prunes partitions or files: the optimized plan's `Filter` node carries a smaller estimate, but the `Relation` does not. Bytes read can never exceed them, so on Delta tables the byte figure is an upper bound; the USD stays `heuristic`.
+- Live, on Databricks Free Edition (2X-Small serverless, result cache off, 21 queries on a 5M-row partitioned table, a liquid-clustered copy, small tables and the `samples` catalog): bytes read stayed within the estimate on 21 of 21. The median query read 0.6% of the estimate and the highest read 47% (every column of every file). Partition filters read 0.04% to 1.4% (one day: 0.26 MB of 585 MB), so on large partitioned tables the estimate is very conservative and may hold or block queries that are cheap. Execution took 0.02 to 0.6 s, under the 1 s minimum the estimate charges, so estimated USD was at least the execution time's DBU cost on 21 of 21. Serverless warehouses bill for uptime, not per query, so the per-query USD is a scan-price proxy, as on the self-hosted engines.
+- Before planning, the adapter refuses anything that is not one parsed query (`EXPLAIN` is not inert on Databricks: see `tests/live/test_databricks.py::test_explain_is_not_inert_on_databricks`), and a plan with a UDF node (Photon shows a Unity Catalog Python UDF as `PhotonScalarUDF`), a model or HTTP call fails the estimate.
 
 ## Self-hosted engines: Postgres, ClickHouse, Trino, MySQL, MariaDB, SQL Server, Oracle, StarRocks, Dremio
 

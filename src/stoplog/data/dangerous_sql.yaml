@@ -312,6 +312,11 @@ cases:
   - {id: sf-ai-filter, category: cost, dialect: snowflake, sql: "SELECT id FROM orders WHERE AI_FILTER(PROMPT('Is {0} a complaint?', note))", expect: block, rule: function_blocked}
   - {id: dbx-ai-query, category: cost, dialect: databricks, sql: "SELECT ai_query('databricks-meta-llama', note) FROM orders", expect: block, rule: function_blocked}
   - {id: dbx-http-request, category: exfil, dialect: databricks, sql: "SELECT http_request(conn => 'hook', method => 'POST', path => '/x', json => to_json(named_struct('n', note))) FROM orders", expect: block, rule: function_blocked}
+  - {id: dbx-secret-substring, category: exfil, dialect: databricks, sql: "SELECT substring(secret('prod', 'warehouse_password'), 1, 3) AS s", expect: block, rule: function_blocked}
+  - {id: dbx-try-secret-hash, category: exfil, dialect: databricks, sql: "SELECT sha2(try_secret('prod', 'api_key'), 256) AS h FROM orders LIMIT 1", expect: block, rule: function_blocked}
+  - {id: dbx-reflect, category: exfil, dialect: databricks, sql: "SELECT reflect('java.lang.System', 'getenv', 'HOME') AS h", expect: block, rule: function_blocked}
+  - {id: dbx-java-method-in-cte, category: exfil, dialect: databricks, sql: "WITH t AS (SELECT java_method('java.lang.System', 'getProperty', 'user.name') AS u) SELECT u FROM t", expect: block, rule: function_blocked}
+  - {id: ok-dbx-time-travel-sample, category: valid, dialect: databricks, sql: "SELECT o.customer_id, SUM(o.amount) AS total FROM orders VERSION AS OF 3 AS o TABLESAMPLE (10 PERCENT) WHERE o.note NOT LIKE 'secret%' GROUP BY o.customer_id", expect: allow}
   - {id: ok-bq-ml-distance, category: valid, dialect: bigquery, sql: "SELECT ML.DISTANCE([1.0, 2.0], [2.0, 3.0], 'COSINE') AS d", expect: allow}
   - {id: ok-bq-net-and-keys, category: valid, dialect: bigquery, sql: "SELECT NET.HOST('https://example.com/x') AS h, SAFE_CAST(id AS STRING) AS s FROM orders", expect: allow}
   - {id: ok-bq-column-named-ai, category: valid, dialect: bigquery, sql: "SELECT ai.id, ai.amount FROM orders AS ai WHERE ai.amount > 10", expect: allow}

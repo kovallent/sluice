@@ -1,12 +1,13 @@
 """Fixtures for the live adapter tests: real Postgres, ClickHouse, Trino, MySQL,
 MariaDB, SQL Server, Oracle Free, StarRocks and Dremio servers started from
-tests/live/compose.yaml, and, only when named, a real Snowflake account and a real
-BigQuery project.
+tests/live/compose.yaml, and, only when named, a real Snowflake account, a real
+BigQuery project and a real Databricks workspace.
 
-Cloud engines (Snowflake, BigQuery) need an account and credentials, so they run only
+Cloud engines (Snowflake, BigQuery, Databricks) need an account and credentials, so they run only
 when STOPLOG_LIVE_ENGINES names them; otherwise their tests are deselected, not
-skipped. See tests/live/snowflake/README.md, tests/live/bigquery/README.md and the
-live-snowflake and live-bigquery workflows.
+skipped. See the READMEs in tests/live/snowflake, tests/live/bigquery and
+tests/live/databricks, and the live-snowflake, live-bigquery and live-databricks
+workflows.
 
 Set STOPLOG_LIVE=1 to run them. Without it every test here is skipped, and CI, which
 fails on any skip, always sets it and starts the containers first.
@@ -42,7 +43,7 @@ RW_PASSWORD = "stoplog-rw-pass"
 
 ALL_ENGINES = ["postgres", "clickhouse", "trino", "mysql", "mariadb", "sqlserver", "oracle", "starrocks", "dremio"]
 #: Need an account: run only when STOPLOG_LIVE_ENGINES names them.
-CLOUD_ENGINES = ["snowflake", "bigquery"]
+CLOUD_ENGINES = ["snowflake", "bigquery", "databricks"]
 _selected = os.environ.get("STOPLOG_LIVE_ENGINES", "").strip()
 _names = {x.strip() for x in _selected.split(",") if x.strip()}
 #: Self-hosted engines selected (the conformance suite's `engine` fixture runs on these).
@@ -966,3 +967,74 @@ def bigquery_engine(tmp_path_factory) -> BigQueryEnv:
             return False
 
     return BigQueryEnv(make, client, table_exists, project, dataset, location, emails)
+
+
+# ---------------------------------------------------------------- Databricks (cloud)
+
+
+@dataclass
+class DatabricksEnv:
+    """A real Databricks workspace prepared by tests/live/databricks/setup.sql."""
+
+    make: Callable[..., Any]  # make(identity="ro"|"rw", **conf_overrides) -> DatabricksAdapter
+    raw: Callable[..., Any]  # raw(identity) -> a plain databricks.sql connection as that service principal
+    workspace: Callable[..., Any]  # workspace(identity) -> databricks.sdk.WorkspaceClient as that service principal
+    table_exists: Callable[[str], bool]
+    host: str
+    http_path: str
+    capped_http_path: str
+    catalog: str
+    schema: str
+    client_ids: dict
+
+
+@pytest.fixture(scope="session")
+def databricks_engine() -> DatabricksEnv:
+    """Needs DATABRICKS_HOST, DATABRICKS_HTTP_PATH and, for each service principal,
+    DATABRICKS_{RO,RW}_CLIENT_ID and DATABRICKS_{RO,RW}_CLIENT_SECRET. Missing
+    configuration is an error, not a skip: this fixture only runs when
+    STOPLOG_LIVE_ENGINES names databricks."""
+    _require_live()
+    from databricks import sql as dbsql
+    from databricks.sdk import WorkspaceClient
+
+    from stoplog.adapters.databricks import DatabricksAdapter, _credentials_provider
+    from stoplog.config import DatabricksConnection
+
+    host = os.environ.get("DATABRICKS_HOST", "").strip().removeprefix("https://").rstrip("/")
+    http_path = os.environ.get("DATABRICKS_HTTP_PATH", "").strip()
+    ids = {k: os.environ.get(f"DATABRICKS_{k.upper()}_CLIENT_ID", "").strip() for k in ("ro", "rw")}
+    secrets = {k: os.environ.get(f"DATABRICKS_{k.upper()}_CLIENT_SECRET", "").strip() for k in ("ro", "rw")}
+    missing = [n for n, v in [("DATABRICKS_HOST", host), ("DATABRICKS_HTTP_PATH", http_path)] if not v]
+    missing += [f"DATABRICKS_{k.upper()}_CLIENT_ID" for k, v in ids.items() if not v]
+    missing += [f"DATABRICKS_{k.upper()}_CLIENT_SECRET" for k, v in secrets.items() if not v]
+    if missing:
+        raise RuntimeError("Databricks live tests need " + ", ".join(missing))
+    capped = os.environ.get("DATABRICKS_CAPPED_HTTP_PATH", "").strip() or http_path
+    catalog = os.environ.get("DATABRICKS_CATALOG", "workspace").strip()
+    schema = "stoplog_test"
+
+    def conf(identity: str, **kw):
+        return DatabricksConnection.model_validate({
+            "type": "databricks", "server_hostname": host, "http_path": http_path, "routing_http_path": capped,
+            "client_id": ids[identity], "client_secret": secrets[identity], "catalog": catalog, "schema": schema,
+            # Free Edition's only warehouse is a 2X-Small serverless one: 4 DBU/h.
+            "dbu_per_hour": 4.0, **kw})
+
+    def make(identity: str = "ro", **kw):
+        return DatabricksAdapter.connect(conf(identity, **kw))
+
+    def raw(identity: str = "ro"):
+        return dbsql.connect(server_hostname=host, http_path=http_path, credentials_provider=_credentials_provider(conf(identity)),
+                             catalog=catalog, schema=schema, user_agent_entry="stoplog-tests")
+
+    def workspace(identity: str = "ro"):
+        return WorkspaceClient(host="https://" + host, client_id=ids[identity], client_secret=secrets[identity], auth_type="oauth-m2m",
+                               scopes=["sql"])
+
+    def table_exists(name: str) -> bool:
+        with raw("ro") as c, c.cursor() as cur:
+            cur.execute(f"SHOW TABLES IN `{catalog}`.`{schema}` LIKE '{name}'")
+            return bool(cur.fetchall())
+
+    return DatabricksEnv(make, raw, workspace, table_exists, host, http_path, capped, catalog, schema, ids)

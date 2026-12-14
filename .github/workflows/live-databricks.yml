@@ -1,0 +1,92 @@
+name: Live Databricks
+
+# Runs the Databricks adapter against a real workspace (Databricks Free Edition is
+# enough) prepared by tests/live/databricks/setup.sql. Two service principals sign in
+# with OAuth (machine-to-machine): client IDs are variables and client secrets are
+# secrets of the `databricks-live` environment, never in the repo. Free Edition has no
+# billing, so a run costs nothing.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - src/stoplog/adapters/databricks.py
+      - src/stoplog/adapters/base.py
+      - src/stoplog/config.py
+      - src/stoplog/cost.py
+      - src/stoplog/engine.py
+      - tests/live/conftest.py
+      - tests/live/test_databricks.py
+      - tests/live/test_lexer_agreement.py
+      - tests/live/databricks/**
+      - .github/workflows/live-databricks.yml
+
+permissions:
+  contents: read
+
+# One run at a time against the shared workspace.
+concurrency:
+  group: live-databricks
+  cancel-in-progress: false
+
+jobs:
+  databricks:
+    name: live tests (Databricks)
+    # Secrets are not available to pull requests from forks.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: databricks-live
+    timeout-minutes: 30
+    env:
+      DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
+      DATABRICKS_HTTP_PATH: ${{ vars.DATABRICKS_HTTP_PATH }}
+      DATABRICKS_RO_CLIENT_ID: ${{ vars.DATABRICKS_RO_CLIENT_ID }}
+      DATABRICKS_RW_CLIENT_ID: ${{ vars.DATABRICKS_RW_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install with all extras
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[all,dev]"
+      - name: Check the configuration
+        env:
+          DATABRICKS_RO_CLIENT_SECRET: ${{ secrets.DATABRICKS_RO_CLIENT_SECRET }}
+          DATABRICKS_RW_CLIENT_SECRET: ${{ secrets.DATABRICKS_RW_CLIENT_SECRET }}
+        run: |
+          missing=0
+          for v in DATABRICKS_HOST DATABRICKS_HTTP_PATH DATABRICKS_RO_CLIENT_ID DATABRICKS_RW_CLIENT_ID; do
+            test -n "${!v}" || { echo "::error::variable $v is not set in the databricks-live environment"; missing=1; }
+          done
+          for v in DATABRICKS_RO_CLIENT_SECRET DATABRICKS_RW_CLIENT_SECRET; do
+            test -n "${!v}" || { echo "::error::secret $v is not set in the databricks-live environment"; missing=1; }
+          done
+          exit $missing
+      - name: Run the Databricks live tests
+        env:
+          STOPLOG_LIVE: "1"
+          STOPLOG_LIVE_ENGINES: databricks
+          STOPLOG_LIVE_REPORT_DIR: live-report
+          DATABRICKS_RO_CLIENT_SECRET: ${{ secrets.DATABRICKS_RO_CLIENT_SECRET }}
+          DATABRICKS_RW_CLIENT_SECRET: ${{ secrets.DATABRICKS_RW_CLIENT_SECRET }}
+        run: python -m pytest tests/live -rs -v --junitxml=junit.xml
+      - name: Report test count and check for skips
+        if: always()
+        run: python scripts/ci_test_report.py junit.xml --label "live (Databricks)"
+      - name: Print the estimate-accuracy report
+        if: always()
+        run: cat live-report/databricks-accuracy.json live-report/databricks-findings.json || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: live-databricks
+          path: |
+            junit.xml
+            live-report/
+          retention-days: 30
