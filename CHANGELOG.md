@@ -20,7 +20,7 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 - StarRocks: a scan of a table with no statistics fails the estimate instead of being priced as one row.
 
 ### Changed
-- Snowflake estimates: `bytes_accuracy` is now `planner_estimate`, not `upper_bound`. Live, 17 of 18 queries scanned within 0.1% of `bytesAssigned` but a date-range filter scanned 3.9x more, so byte caps on Snowflake are approximate; USD estimates stayed above the compute used. The default `scan_bytes_per_second_per_credit` is now 512 MiB/s (measured X-Small throughput was 0.55 to 2.2 GiB/s), so USD estimates drop by about 60% for large scans.
+- Snowflake estimates: `bytes_accuracy` is now `planner_estimate`, not `upper_bound`. Live, full scans and equality filters scanned within 0.1% of `bytesAssigned`, but date-range filters scanned 3.4x to 4.0x more. When pruning skipped partitions, the estimate is now `bytesAssigned` × `pruned_scan_factor` (new setting, default 4.0), capped at the whole table. The default `scan_bytes_per_second_per_credit` is now 512 MiB/s (measured X-Small throughput was 0.55 to 2.2 GiB/s), so USD estimates drop by about 60% for large scans.
 - Snowflake preflight warns when the warehouse is not `STANDARD` (newer accounts create adaptive warehouses by default, which the credit model does not cover), and reports Snowflake's default account feature privileges on `PUBLIC` as warnings.
 
 ### Security

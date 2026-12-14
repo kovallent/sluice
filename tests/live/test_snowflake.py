@@ -344,6 +344,8 @@ def test_cost_estimate_accuracy(ro):
         rows.append({
             "name": name,
             "estimated_bytes": est.bytes,
+            "bytes_assigned": est.details.get("bytes_assigned"),
+            "pruned_scan_factor": est.details.get("pruned_scan_factor"),
             "scanned_bytes": scanned,
             "bytes_ratio": round(scanned / est.bytes, 4) if est.bytes else None,
             "partitions_assigned": est.details.get("partitions_assigned"),
@@ -363,6 +365,7 @@ def test_cost_estimate_accuracy(ro):
     timed = [x for x in rows if x["throughput_bytes_per_s"]]
     summary = {
         "queries": len(rows),
+        "raw_bytes_assigned_held": sum(1 for x in rows if x["scanned_bytes"] <= x["bytes_assigned"] * 1.05 + 1024**2),
         "upper_bound_held": sum(1 for x in rows if x["scanned_bytes"] <= x["estimated_bytes"] * 1.05 + 1024**2),
         "median_bytes_ratio": sorted(x["bytes_ratio"] for x in rows if x["bytes_ratio"] is not None)[len(rows) // 2],
         "median_throughput_bytes_per_s": sorted(x["throughput_bytes_per_s"] for x in timed)[len(timed) // 2] if timed else None,
@@ -388,8 +391,11 @@ def test_cost_estimate_accuracy(ro):
     print(json.dumps(summary, indent=2))
     for x in rows:
         print(json.dumps({k: v for k, v in x.items() if k != "plan_global_stats"}, default=str))
-    # First live run, 2026-12-14: 17 of 18 scanned within 0.1% of bytesAssigned, but a
-    # one-month range on ORDERS scanned 3.9x more, so bytes are not an upper bound.
+    # First live runs, 2026-12-14: full scans and equality filters scanned within 0.1% of
+    # bytesAssigned, but date ranges on ORDERS scanned 3.4x to 4.0x more. The adapter
+    # widens pruned scans by pruned_scan_factor; check that covers every query.
+    over = [x["name"] for x in rows if x["scanned_bytes"] > x["estimated_bytes"] * 1.05 + 1024**2]
+    assert not over, f"scanned more than the widened estimate: {over}"
     under = [x["name"] for x in rows if x["estimated_usd"] < x["actual_usd_marginal"]]
     assert not under, f"estimated USD below the marginal compute actually used: {under}"
     assert all(str(x["warehouse_size"]).upper().replace("-", "") == "XSMALL" for x in rows), [x["warehouse_size"] for x in rows]

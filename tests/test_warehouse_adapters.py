@@ -239,11 +239,32 @@ def test_snowflake_estimate_from_explain_json():
     ad, conns = sf_adapter({"EXPLAIN USING JSON": (["plan"], [(json.dumps(plan),)])})
     e = ad.estimate("SELECT id FROM orders")
     assert e.ok and e.source == "snowflake.explain" and e.accuracy == "heuristic"
-    assert e.bytes == 200 * 1024**3
+    # 40 of 1000 partitions assigned: pruning happened, so bytes are widened 4x.
+    assert e.bytes == 800 * 1024**3 and e.details["bytes_assigned"] == 200 * 1024**3 and e.details["pruned_scan_factor"] == 4.0
     assert e.details["partitions_assigned"] == 40 and e.details["bytes_accuracy"] == "planner_estimate"
-    # 200 GiB at 512 MiB/s per credit-hour on X-SMALL (1 credit/h): 400 s ≈ 0.111 credits ≈ $0.33
-    assert e.usd == pytest.approx(0.3333, rel=0.01)
+    # 800 GiB at 512 MiB/s per credit-hour on X-SMALL (1 credit/h): 1600 s ≈ 0.444 credits ≈ $1.33
+    assert e.usd == pytest.approx(1.3333, rel=0.01)
     assert sf_log(conns[None])[0][0] == "EXPLAIN USING JSON SELECT id FROM orders"
+
+
+@pytest.mark.parametrize("assigned, p_assigned, p_total, factor, expected", [
+    (100, 10, 10, 4.0, 100),     # no pruning: bytesAssigned as is
+    (100, 1, 24, 4.0, 400),      # pruned: widened 4x
+    (100, 20, 24, 4.0, 120),     # capped at the whole table (24/20 of assigned)
+    (100, 1, 24, 1.0, 100),      # factor 1 turns widening off
+    (0, 0, 24, 4.0, 0),          # everything pruned
+    (100, 0, 0, 4.0, 100),       # no partition stats
+])
+def test_snowflake_pruned_scan_bytes(assigned, p_assigned, p_total, factor, expected):
+    from stoplog.adapters.snowflake import _pruned_scan_bytes
+    assert _pruned_scan_bytes(assigned, p_assigned, p_total, factor)[0] == expected
+
+
+@pytest.mark.parametrize("gs", [{"bytesAssigned": -1}, {"bytesAssigned": 10, "partitionsTotal": -3, "partitionsAssigned": 1},
+                                {"bytesAssigned": "lots"}])
+def test_snowflake_malformed_explain_stats_fail_the_estimate(gs):
+    ad, _ = sf_adapter({"EXPLAIN USING JSON": (["plan"], [(json.dumps({"GlobalStats": gs}),)])})
+    assert not ad.estimate("SELECT 1").ok
 
 
 def test_snowflake_estimate_errors_are_failed_estimates():

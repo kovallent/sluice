@@ -57,6 +57,20 @@ def _quote_name(name: str) -> str:
     return ".".join(f'"{p}"' for p in parts if p)
 
 
+def _pruned_scan_bytes(assigned: int, p_assigned: int, p_total: int, factor: float) -> tuple[int, float]:
+    """bytesAssigned, widened when compile-time pruning skipped partitions. Never more
+    than the bytes of every partition (at the assigned partitions' average size)."""
+    if assigned < 0 or p_assigned < 0 or p_total < 0:
+        raise ValueError("negative EXPLAIN statistics")
+    if p_total <= 0 or p_assigned >= p_total or assigned == 0:
+        return assigned, 1.0
+    if p_assigned == 0:
+        return assigned, 1.0
+    full = assigned * p_total / p_assigned
+    widened = min(assigned * factor, full)
+    return int(widened), round(widened / assigned, 4)
+
+
 def _no_secondary_roles(value) -> bool:
     """CURRENT_SECONDARY_ROLES() returns JSON such as {"roles":"","value":""}."""
     try:
@@ -243,7 +257,10 @@ class SnowflakeAdapter(Adapter):
             return CostEstimate.failed("snowflake.explain", "EXPLAIN returned no GlobalStats")
         gs = plan["GlobalStats"]
         try:
-            nbytes = int(gs.get("bytesAssigned", 0))
+            assigned = int(gs.get("bytesAssigned", 0))
+            p_total = int(gs.get("partitionsTotal") or 0)
+            p_assigned = int(gs.get("partitionsAssigned") or 0)
+            nbytes, factor = _pruned_scan_bytes(assigned, p_assigned, p_total, self.conf.pruned_scan_factor)
             usd, details = snowflake_usd(
                 nbytes,
                 warehouse_size=self.conf.warehouse_size,
@@ -255,10 +272,12 @@ class SnowflakeAdapter(Adapter):
         details.update(
             partitions_total=gs.get("partitionsTotal"),
             partitions_assigned=gs.get("partitionsAssigned"),
+            bytes_assigned=assigned,
+            pruned_scan_factor=factor,
             bytes_accuracy="planner_estimate",
-            note=("bytesAssigned is the size of the micro-partitions left after compile-time pruning, all columns "
-                  "included; it is usually close to bytes scanned but was seen 3.9x lower on a date-range filter. "
-                  "Credits are a heuristic from warehouse size."),
+            note=("bytes = bytesAssigned (micro-partitions left after compile-time pruning, all columns) times "
+                  "pruned_scan_factor when pruning skipped partitions, capped at the whole table; live, range "
+                  "filters scanned up to 4x bytesAssigned. Credits are a heuristic from warehouse size."),
         )
         return CostEstimate(bytes=nbytes, usd=usd, accuracy="heuristic", source="snowflake.explain", details=details)
 
