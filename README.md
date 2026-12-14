@@ -177,7 +177,7 @@ pip install -e ".[dev]"
 pytest
 ```
 
-See [`CLAUDE.md`](https://github.com/kovallent/stoplog/blob/main/CLAUDE.md) for the security invariants every change must keep, and [`docs/ARCHITECTURE.md`](https://github.com/kovallent/stoplog/blob/main/docs/ARCHITECTURE.md) for how the pieces fit.
+See [`CLAUDE.md`](https://github.com/kovallent/stoplog/blob/main/CLAUDE.md) for the security invariants every change must keep, and [`docs/ARCHITECTURE.md`](https://github.com/kovallent/stoplog/blob/main/docs/ARCHITECTURE.md) for how the pieces fit. [`docs/THREAT_MODEL.md`](https://github.com/kovallent/stoplog/blob/main/docs/THREAT_MODEL.md) says what Stoplog defends against and what it assumes; report vulnerabilities privately as described in [`SECURITY.md`](https://github.com/kovallent/stoplog/blob/main/SECURITY.md).
 
 ## License
 

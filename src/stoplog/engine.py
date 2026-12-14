@@ -145,8 +145,48 @@ class Guard:
         tool: str = "query",
         purpose: str | None = None,
     ) -> Outcome:
-        """Govern one SQL request. With execute=False this is a dry check (explain)."""
-        o = Outcome(query_id=uuid.uuid4().hex, status="error", original_sql=sql, sql=sql)
+        """Govern one SQL request. With execute=False this is a dry check (explain).
+
+        Never raises: whatever fails, the caller gets an Outcome with no rows unless the
+        query ran and every record about it was written."""
+        o = Outcome(query_id=uuid.uuid4().hex, status="error", original_sql=sql if isinstance(sql, str) else repr(sql), sql=sql if isinstance(sql, str) else "")
+        try:
+            return self._govern(
+                o, sql, agent_id=agent_id, session_id=session_id, user=user,
+                approval_id=approval_id, execute=execute, tool=tool, purpose=purpose,
+            )
+        except Exception as e:  # a failure inside the failure handling itself
+            o.result = None
+            if o.status not in ("blocked", "error"):
+                o.status = "error" if o.executed else "blocked"
+            o.reasons.append({"rule": "error", "message": f"{type(e).__name__}: {e}", "severity": "block"})
+            try:
+                self.audit.write("error", query_id=o.query_id, tool=tool, agent_id=agent_id, session_id=session_id, decision=o.status, reasons=o.reasons)
+            except Exception as ae:
+                o.reasons.append({"rule": "audit", "message": str(ae), "severity": "block"})
+            return o
+
+    def _refund(self, reservation: Any, o: Outcome) -> None:
+        """Release a reservation for a query that never started. A failure here leaves
+        the estimate counted, which is the safe direction, and is noted."""
+        try:
+            self.budgets.settle(reservation, 0.0)
+        except Exception as e:
+            o.notes.append(f"Budget refund failed; the estimate stays counted: {type(e).__name__}: {e}")
+
+    def _govern(
+        self,
+        o: Outcome,
+        sql: str,
+        *,
+        agent_id: str,
+        session_id: str,
+        user: str | None,
+        approval_id: str | None,
+        execute: bool,
+        tool: str,
+        purpose: str | None,
+    ) -> Outcome:
         analysis: Analysis | None = None
         ctx = dict(agent_id=agent_id, session_id=session_id, user=user, tool=tool)
         reservation = None
@@ -273,7 +313,7 @@ class Guard:
 
             if not self._slots.acquire(blocking=False):
                 if reservation:
-                    self.budgets.settle(reservation, 0.0)
+                    self._refund(reservation, o)
                 self._finish(o, "blocked", [Finding("concurrency", f"More than {self.policy.limits.max_concurrent_queries} concurrent queries; retry later.")])
                 self._audit("query", o, analysis=analysis, purpose=purpose, **ctx)
                 return o
@@ -314,7 +354,7 @@ class Guard:
         except AuditError as e:
             # Never return data that was not audited.
             if reservation and not started:
-                self.budgets.settle(reservation, 0.0)
+                self._refund(reservation, o)
             o.result = None
             o.status = "error"
             o.reasons.append({"rule": "audit", "message": str(e), "severity": "block"})
@@ -323,7 +363,7 @@ class Guard:
             # A query that never started is refunded; one that started (even if it
             # timed out) keeps its estimated spend, because the warehouse bills it.
             if reservation and not started:
-                self.budgets.settle(reservation, 0.0)
+                self._refund(reservation, o)
             o.result = None
             o.status = "error" if started else "blocked"
             o.reasons.append({"rule": "error", "message": f"{type(e).__name__}: {e}", "severity": "block"})
@@ -334,7 +374,13 @@ class Guard:
             return o
 
     def _truncate(self, result: QueryResult) -> None:
-        """Keep results inside the agent's context budget."""
+        """Keep results inside the agent's context budget. The row cap is applied here
+        too, so an adapter that ignores max_rows cannot return more."""
+        if not isinstance(result, QueryResult) or not isinstance(result.rows, list) or not isinstance(result.columns, list):
+            raise TypeError(f"adapter returned a malformed result: {type(result).__name__}")
+        if len(result.rows) > self.policy.limits.max_rows:
+            result.rows = result.rows[: self.policy.limits.max_rows]
+            result.truncated = True
         limit = self.policy.limits.max_result_bytes
         size = 0
         for i, row in enumerate(result.rows):
@@ -350,7 +396,12 @@ class Guard:
         from .ast_guard import TableRef, _any_match
 
         out = []
-        for t in self.adapter.list_tables():
+        try:
+            tables = self.adapter.list_tables()
+        except Exception as e:
+            self.audit.write("list_tables", tool="list_tables", agent_id=agent_id, session_id=session_id, adapter=self.adapter.name, decision="error", error=f"{type(e).__name__}: {e}")
+            raise
+        for t in tables:
             ref = TableRef(name=t["name"], db=t.get("schema", ""), catalog=t.get("database", ""))
             if _any_match(ref, self.rules.table_block, self.rules, unknown_matches=True):
                 continue
@@ -383,6 +434,11 @@ class Guard:
             self.audit.write("describe_table", tool="describe_table", agent_id=agent_id, session_id=session_id, table=table, decision="blocked")
             return bad[0].message
         hidden = _blocked_columns_for(ref, self.rules)
-        cols = [c for c in self.adapter.describe_table(ref.qualified) if not any(fnmatch.fnmatchcase(c["name"].lower(), h.lower()) for h in hidden)]
+        try:
+            described = self.adapter.describe_table(ref.qualified)
+        except Exception as e:
+            self.audit.write("describe_table", tool="describe_table", agent_id=agent_id, session_id=session_id, table=table, decision="error", error=f"{type(e).__name__}: {e}")
+            raise
+        cols = [c for c in described if not any(fnmatch.fnmatchcase(c["name"].lower(), h.lower()) for h in hidden)]
         self.audit.write("describe_table", tool="describe_table", agent_id=agent_id, session_id=session_id, table=table, decision="allowed", hidden_columns=len(hidden) or None)
         return cols

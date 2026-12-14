@@ -77,6 +77,7 @@ Actions are pinned by commit SHA and the workflow has read-only `contents` permi
 | AST guard, rewrites, latency | `tests/test_ast_guard.py` | the corpus in `src/stoplog/data/dangerous_sql.yaml` plus focused cases |
 | Generated attacks, mutations, dialect matrix, fuzzing | `tests/adversarial/` | the guard in every dialect; a read-only DuckDB database |
 | Cost thresholds, malformed estimates, budget edges, fault injection | `tests/test_engine_edges.py` | a scripted fake adapter |
+| Faults at every step of the governed path, malformed results, corrupt stores | `tests/test_fault_injection.py` | a scripted fake adapter |
 | Lexer agreement | `tests/live/test_lexer_agreement.py` | **real** servers in Docker |
 | Policy schema and cost decisions | `tests/test_policy.py` | pure functions |
 | Governed path: holds, approvals, budgets, routing, fail-closed, audit | `tests/test_engine.py` | a scripted fake adapter |

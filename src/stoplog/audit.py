@@ -40,8 +40,8 @@ class AuditLog:
     def write(self, event: str, **fields: Any) -> dict:
         record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + f".{int(time.time() * 1000) % 1000:03d}Z", "event": event}
         record.update({k: v for k, v in fields.items() if v is not None})
-        line = json.dumps(record, default=str, sort_keys=False)
         try:
+            line = json.dumps(record, default=str, sort_keys=False)
             with self._lock:
                 if self.path:
                     with open(self.path, "a", encoding="utf-8") as f:
@@ -50,6 +50,8 @@ class AuditLog:
                         os.fsync(f.fileno())
                 if self.stderr:
                     print(line, file=sys.stderr, flush=True)
-        except OSError as e:
-            raise AuditError(f"audit write failed: {e}") from e
+        except Exception as e:
+            # Any failure (disk full, a closed stderr, an unserializable field) means the
+            # record may not exist, so the caller must treat it as an audit failure.
+            raise AuditError(f"audit write failed: {type(e).__name__}: {e}") from e
         return record

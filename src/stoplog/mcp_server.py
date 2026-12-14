@@ -68,28 +68,42 @@ def build_server(guard: Guard, *, agent_id: str | None = None, name: str = "stop
             d["budget"] = guard.budgets.snapshot(agent, sid)
         return dump(d)
 
+    def refused(e: Exception) -> str:
+        # Schema calls fail closed: no partial listing, and the agent gets the reason.
+        return dump({"error": f"{type(e).__name__}: {e}"})
+
     @server.tool(description="List the tables this agent may query.")
     async def list_tables(ctx: Context = None) -> str:  # type: ignore[assignment]
         sid = session_of(ctx)
-        return dump(await anyio.to_thread.run_sync(lambda: guard.list_tables(agent_id=agent, session_id=sid)))
+        try:
+            return dump(await anyio.to_thread.run_sync(lambda: guard.list_tables(agent_id=agent, session_id=sid)))
+        except Exception as e:
+            return refused(e)
 
     @server.tool(description="List the columns of a table (blocked columns are hidden).")
     async def describe_table(table: str, ctx: Context = None) -> str:  # type: ignore[assignment]
         sid = session_of(ctx)
-        return dump(await anyio.to_thread.run_sync(lambda: guard.describe_table(table, agent_id=agent, session_id=sid)))
+        try:
+            return dump(await anyio.to_thread.run_sync(lambda: guard.describe_table(table, agent_id=agent, session_id=sid)))
+        except Exception as e:
+            return refused(e)
 
     @server.tool(description="Check whether a held query has been approved or denied by a person.")
     async def check_approval(approval_id: str, ctx: Context = None) -> str:  # type: ignore[assignment]
-        from .approvals import ApprovalError
-
+        sid = session_of(ctx)
         try:
             r = guard.approvals.get(approval_id)
-        except ApprovalError as e:
-            return dump({"error": str(e)})
-        if r.agent_id != agent:
-            return dump({"error": "approval belongs to a different agent"})
-        guard.audit.write("check_approval", tool="check_approval", agent_id=agent, session_id=session_of(ctx), approval_id=approval_id, status=r.status)
-        return dump({"approval_id": r.id, "status": r.status, "estimate": r.estimate, "expires_at": r.expires_at})
+            if r.agent_id != agent:
+                raise PermissionError("approval belongs to a different agent")
+            status = r.status
+            answer = {"approval_id": r.id, "status": r.status, "estimate": r.estimate, "expires_at": r.expires_at}
+        except Exception as e:  # unknown, malformed or unreadable approvals all refuse
+            status, answer = "error", {"error": str(e) or type(e).__name__}
+        try:
+            guard.audit.write("check_approval", tool="check_approval", agent_id=agent, session_id=sid, approval_id=approval_id, status=status)
+        except Exception as e:
+            return refused(e)
+        return dump(answer)
 
     return server
 
@@ -169,8 +183,22 @@ class BearerAuth:
 def build_http_app(server, *, host: str, environ: dict | None = None):
     """The streamable HTTP ASGI app, wrapped in bearer auth where required."""
     token = http_token(host, environ)
-    app = server.streamable_http_app(host=host)
-    return BearerAuth(app, token) if token else app
+    if token:
+        return BearerAuth(server.streamable_http_app(host=host), token)
+    # No token is only allowed on loopback, where the guard against a web page in the
+    # user's browser is the Host and Origin check (DNS rebinding). The MCP SDK turns it
+    # on only for the exact strings 127.0.0.1, localhost and ::1, so any other loopback
+    # spelling (127.0.0.2, [::1], LOCALHOST) would serve unchecked: set it explicitly.
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    bound = host.strip().lower()
+    names = {"127.0.0.1", "localhost", "[::1]", bound if not (":" in bound and not bound.startswith("[")) else f"[{bound}]"}
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=sorted(f"{n}:*" for n in names),
+        allowed_origins=sorted(f"http://{n}:*" for n in names),
+    )
+    return server.streamable_http_app(host=host, transport_security=security)
 
 
 def serve(policy_path: str | None, *, transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765, agent_id: str | None = None) -> None:

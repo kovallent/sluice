@@ -5,6 +5,8 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 ## [Unreleased]
 
 ### Added
+- `tests/test_fault_injection.py`: every step of the governed path (parse, static decision, LIMIT rewrite, approval check and claim, estimate, cost decision, budget check, reserve, settle and snapshot, approval creation and webhook, execution, and the audit record for each event) made to raise, time out, return nothing or return garbage, in four scenarios, checking that `run()` never raises, nothing runs after a fault, refusals carry no rows, every request is audited, unrun queries cost nothing and every slot is released. Also malformed warehouse results, corrupt budget and approval stores, and failing schema tools.
+- `docs/THREAT_MODEL.md` and `SECURITY.md` (private reporting through GitHub security advisories).
 - Live BigQuery tests (`tests/live/test_bigquery.py`, the lexer probes, and an estimate-accuracy report) against a BigQuery sandbox project prepared by `tests/live/bigquery/setup.sh`, run by a new `Live BigQuery` workflow. Keyless: the job's GitHub OIDC token is exchanged through workload identity federation, which trusts only this repository in the `bigquery-live` environment.
 - BigQuery: `impersonate_service_account`, and `credentials_file` now accepts external-account (workload identity federation) configs as well as service-account keys. `allow_write_grants` as on Snowflake.
 - 15 corpus cases for generative AI and external calls in SQL (261 in all).
@@ -29,6 +31,11 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 - Snowflake preflight warns when the warehouse is not `STANDARD` (newer accounts create adaptive warehouses by default, which the credit model does not cover), and reports Snowflake's default account feature privileges on `PUBLIC` as warnings.
 
 ### Security
+- Budgets: an actual cost reported as NaN, infinite, negative or not a number no longer settles a reservation. Settling to NaN reset the session's spend to zero, and a negative figure lowered the agent's rolling spend, so a misbehaving adapter could let an agent past its budget. The estimate now stays counted.
+- Streamable HTTP without a token: Host and Origin are now checked on every loopback bind. The MCP SDK checked them only for `127.0.0.1`, `localhost` and `::1`, so a bind to `127.0.0.2`, `[::1]` or `LOCALHOST` could be reached by a web page through DNS rebinding.
+- `Guard.run()` never raises: a failure inside failure handling (a refund, an audit write) now returns a refusal instead of an exception. Any audit writer failure (a closed stderr, an unserializable field), not only an `OSError`, is an audit failure.
+- The engine caps rows at `max_rows` itself and refuses a malformed result, in case an adapter ignores the cap.
+- A failed budget save no longer leaves phantom spend; `list_tables` and `describe_table` audit adapter failures; `check_approval` refuses and audits unreadable approvals. Approval files are owner-only (`0700` directory, `0600` files).
 - BigQuery: preflight now tests the identity's IAM permissions on the project, the served datasets' tables and access lists, and refuses write and admin permissions (it only warned before). A check that cannot run refuses.
 - BigQuery runs `SELECT 1; DROP TABLE t` as a multi-statement script. The adapter now refuses to run any SQL whose dry-run statement type is not `SELECT`, even when the engine skipped the estimate, unless `allow_write_grants`.
 - BigQuery: a query that calls a remote function (Cloud Run or Cloud Functions behind a SQL name) or a Python UDF fails the estimate and is blocked; neither is priced by the dry run and both can reach any endpoint.
