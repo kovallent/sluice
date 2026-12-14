@@ -399,3 +399,74 @@ def test_cost_estimate_accuracy(ro):
     under = [x["name"] for x in rows if x["estimated_usd"] < x["actual_usd_marginal"]]
     assert not under, f"estimated USD below the marginal compute actually used: {under}"
     assert all(str(x["warehouse_size"]).upper().replace("-", "") == "XSMALL" for x in rows), [x["warehouse_size"] for x in rows]
+
+
+# ---------------------------------------------------------------- range-scan probe
+
+RANGE_PROBES = {
+    "day-equality": f"SELECT SUM(amount) FROM {T}.ORDERS WHERE order_date = '2026-03-01'",
+    "day-as-range": f"SELECT SUM(amount) FROM {T}.ORDERS WHERE order_date >= '2026-03-01' AND order_date < '2026-03-02'",
+    "week-string-literals": f"SELECT SUM(amount) FROM {T}.ORDERS WHERE order_date >= '2026-07-01' AND order_date < '2026-07-08'",
+    "week-date-literals": f"SELECT SUM(amount) FROM {T}.ORDERS WHERE order_date >= DATE '2026-07-01' AND order_date < DATE '2026-07-08'",
+    "week-between": f"SELECT SUM(amount) FROM {T}.ORDERS WHERE order_date BETWEEN '2026-07-01' AND '2026-07-07'",
+    "week-in-list": f"SELECT SUM(amount) FROM {T}.ORDERS WHERE order_date IN ('2026-07-01', '2026-07-02', '2026-07-03', "
+                    f"'2026-07-04', '2026-07-05', '2026-07-06', '2026-07-07')",
+    "week-count-star": f"SELECT COUNT(*) FROM {T}.ORDERS WHERE order_date >= '2026-07-01' AND order_date < '2026-07-08'",
+    "week-all-columns": f"SELECT COUNT(DISTINCT note), SUM(amount), MAX(customer_id), MAX(id) FROM {T}.ORDERS "
+                        f"WHERE order_date >= '2026-07-01' AND order_date < '2026-07-08'",
+    "month-between": f"SELECT SUM(amount) FROM {T}.ORDERS WHERE order_date BETWEEN '2026-05-01' AND '2026-05-31'",
+    "quarter-between": f"SELECT SUM(amount) FROM {T}.ORDERS WHERE order_date BETWEEN '2026-04-01' AND '2026-06-30'",
+}
+
+
+def _table_scans(ro, query_id: str) -> list[dict]:
+    """Per-TableScan operator statistics for a finished query (partitions scanned and
+    total, bytes scanned), from GET_QUERY_OPERATOR_STATS."""
+    cols, rows = ro._query("SELECT OPERATOR_TYPE, OPERATOR_STATISTICS, OPERATOR_ATTRIBUTES FROM TABLE(GET_QUERY_OPERATOR_STATS(%s))",
+                           (query_id,))
+    out = []
+    for op_type, stats, attrs in rows:
+        if str(op_type).lower() != "tablescan":
+            continue
+        s = json.loads(stats) if isinstance(stats, str) else (stats or {})
+        a = json.loads(attrs) if isinstance(attrs, str) else (attrs or {})
+        out.append({"table": a.get("table_name"), "columns": a.get("columns"),
+                    "partitions_scanned": (s.get("pruning") or {}).get("partitions_scanned"),
+                    "partitions_total": (s.get("pruning") or {}).get("partitions_total"),
+                    "bytes_scanned": (s.get("io") or {}).get("bytes_scanned"),
+                    "cache_percent": (s.get("io") or {}).get("percentage_scanned_from_cache")})
+    return out
+
+
+def test_range_scan_probe(ro):
+    """Diagnostic for the range-filter gap (live: a one-week range scanned 4x
+    bytesAssigned). For each probe, records EXPLAIN's GlobalStats, the TableScan
+    operator's own partitions and bytes, and QUERY_HISTORY's BYTES_SCANNED, to
+    $STOPLOG_LIVE_REPORT_DIR/snowflake-range-probe.json. Asserts only that the
+    estimate (with pruned_scan_factor) still covers every scan."""
+    ro._query("ALTER SESSION SET USE_CACHED_RESULT = FALSE")
+    rows = []
+    for name, sql in RANGE_PROBES.items():
+        est = ro.estimate(sql)
+        assert est.ok, (name, est.error)
+        gs = json.loads(ro._query("EXPLAIN USING JSON " + sql)[1][0][0]).get("GlobalStats")
+        r = ro.execute(sql, timeout_seconds=300, max_rows=10, tags={"probe": name})
+        h = history(ro, r.query_id)
+        time.sleep(1)
+        scans = _table_scans(ro, r.query_id)
+        rows.append({"name": name, "global_stats": gs, "estimated_bytes": est.bytes,
+                     "history_bytes_scanned": int(h.get("BYTES_SCANNED") or 0), "table_scans": scans})
+    out = Path(os.environ.get("STOPLOG_LIVE_REPORT_DIR", ".")) / "snowflake-range-probe.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(rows, indent=2, default=str))
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write("### Snowflake range-scan probe\n\n| probe | assigned parts | assigned MB | scan parts | scan MB (op) | history MB |\n|---|---|---|---|---|---|\n")
+            for x in rows:
+                sc = x["table_scans"][0] if x["table_scans"] else {}
+                f.write(f"| {x['name']} | {x['global_stats'].get('partitionsAssigned')}/{x['global_stats'].get('partitionsTotal')} | "
+                        f"{int(x['global_stats'].get('bytesAssigned', 0)) / 1e6:.1f} | {sc.get('partitions_scanned')}/{sc.get('partitions_total')} | "
+                        f"{(sc.get('bytes_scanned') or 0) / 1e6:.1f} | {x['history_bytes_scanned'] / 1e6:.1f} |\n")
+    print(json.dumps(rows, indent=2, default=str))
+    over = [x["name"] for x in rows if x["history_bytes_scanned"] > x["estimated_bytes"] * 1.05 + 1024**2]
+    assert not over, over
