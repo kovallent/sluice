@@ -286,3 +286,42 @@ def test_starrocks_scan_without_statistics_fails_closed():
     est = a.estimate("SELECT customer_id, amount FROM orders WHERE customer_id = 7")
     assert est.ok and est.bytes == math.ceil(200000 * (2 + 2) * 1.01), est
     assert "SELECT * FROM `shop`.`orders`" in seen
+
+
+def test_starrocks_bounds_pruned_scans_by_largest_tablets_or_partitions():
+    from types import SimpleNamespace
+
+    from stoplog.adapters.starrocks import StarRocksAdapter
+
+    a = StarRocksAdapter(SimpleNamespace(catalog=None, database="shop", usd_per_tib=6.25), lambda: None)
+    tablets = [("1", 60000), ("2", 50000), ("3", 50000), ("4", 40000)]
+    partitions = [("p1", 150000), ("p2", 50000)]
+
+    def run(sql):
+        if sql.startswith("SHOW TABLET"):
+            return ["TabletId", "ReplicaId", "RowCount"], [(t, 1, n) for t, n in tablets] + [(t, 2, n) for t, n in tablets]
+        return ["PartitionName", "RowCount"], partitions
+
+    a._run = lambda sql, *args, **kw: run(sql)
+    scan = {"tablets": (1, 4), "partitions": (1, 1)}
+    assert a._pruned_rows(["`shop`.`t`"], scan, 200000) == (60000, "largest 1 of 4 tablets")
+    # Partitions pruned: the tablet ratio counts only the surviving partitions' tablets.
+    scan = {"tablets": (4, 4), "partitions": (1, 2)}
+    assert a._pruned_rows(["`shop`.`t`"], scan, 200000) == (150000, "largest 1 of 2 partitions")
+    # Stale counts (backends not reported yet) fall back to the whole table.
+    tablets = [("1", 0), ("2", 0), ("3", 0), ("4", 0)]
+    rows, how = a._pruned_rows(["`shop`.`t`"], {"tablets": (1, 4), "partitions": (1, 1)}, 200000)
+    assert rows == 200000 and how.startswith("table (tablets: 4 listed for 4, 0 rows")
+
+    def denied(sql):
+        raise RuntimeError("Access denied")
+
+    a._run = lambda sql, *args, **kw: denied(sql)
+    rows, how = a._pruned_rows(["`shop`.`t`"], {"tablets": (1, 4), "partitions": (1, 2)}, 200000)
+    assert rows == 200000 and "Access denied" in how
+
+
+def test_starrocks_parses_pruning_ratios():
+    plan = parse_explain_costs(SR_PLAN.replace("table: orders, rollup: orders\n     actualRows",
+                                               "table: orders, rollup: orders\n     partitionsRatio=1/10, tabletsRatio=4/4\n     actualRows", 1))
+    assert plan["scans"][0]["partitions"] == (1, 10) and plan["scans"][0]["tablets"] == (4, 4)

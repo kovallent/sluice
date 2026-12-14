@@ -20,6 +20,19 @@ from pathlib import Path
 from tests.live.conftest import ACCURACY
 
 
+def _plan_text(name: str, adapter, sql: str) -> str | None:
+    """The raw plan, for engines whose scans are sized at the whole table: what it says
+    about pruning is what a tighter bound would have to come from."""
+    try:
+        if name == "starrocks":
+            return "\n".join(str(r[0]) for r in adapter._run("EXPLAIN COSTS " + sql)[1])
+        if name == "dremio":
+            return adapter._explain(sql)
+    except Exception as e:  # recorded, not fatal: the estimate itself is what is asserted
+        return f"{type(e).__name__}: {e}"
+    return None
+
+
 def test_estimate_accuracy_report(engine):
     measure, probes = ACCURACY[engine.name]
     adapter = engine.make("ro")
@@ -29,6 +42,9 @@ def test_estimate_accuracy_report(engine):
             est = adapter.estimate(sql)
             row = {"name": name, "sql": sql, "estimate_ok": est.ok, "estimated_bytes": est.bytes,
                    "estimate_error": est.error, "estimate_details": est.details}
+            plan = _plan_text(engine.name, adapter, sql)
+            if plan:
+                row["plan"] = plan[:6000]
             try:
                 actual = measure(sql)
                 row["actual"] = actual
