@@ -220,6 +220,7 @@ class StarRocksAdapter(Adapter):
         are stale (backends report them after a load), so the whole table is used then.
         """
         best, how = full, "table"
+        notes = []
         for what in ("tablets", "partitions"):
             ratio = scan.get(what)
             if not ratio or ratio[0] >= ratio[1]:
@@ -228,16 +229,18 @@ class StarRocksAdapter(Adapter):
                 counts: list[float] = []
                 for ref in refs:  # same bare name in two databases: take the larger listing
                     c = self._unit_rows(ref, what)
-                    if sum(c) > sum(counts):
+                    if not counts or sum(c) > sum(counts):
                         counts = c
-            except Exception:
+            except Exception as e:
+                notes.append(f"{what}: {type(e).__name__}: {str(e)[:120]}")
                 continue
             if len(counts) != ratio[1] or sum(counts) < full * 0.99:
+                notes.append(f"{what}: {len(counts)} listed for {ratio[1]}, {int(sum(counts))} rows for {int(full)}")
                 continue  # not the listing the plan counted, or stale counts
             bound = sum(sorted(counts, reverse=True)[: ratio[0]])
             if bound < best:
                 best, how = bound, f"largest {ratio[0]} of {ratio[1]} {what}"
-        return best, how
+        return best, how if how != "table" or not notes else "table (" + "; ".join(notes) + ")"
 
     # ------------------------------------------------------------------
     def preflight(self) -> list[str]:

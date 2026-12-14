@@ -310,13 +310,15 @@ def test_starrocks_bounds_pruned_scans_by_largest_tablets_or_partitions():
     assert a._pruned_rows(["`shop`.`t`"], scan, 200000) == (150000, "largest 1 of 2 partitions")
     # Stale counts (backends not reported yet) fall back to the whole table.
     tablets = [("1", 0), ("2", 0), ("3", 0), ("4", 0)]
-    assert a._pruned_rows(["`shop`.`t`"], {"tablets": (1, 4), "partitions": (1, 1)}, 200000) == (200000, "table")
+    rows, how = a._pruned_rows(["`shop`.`t`"], {"tablets": (1, 4), "partitions": (1, 1)}, 200000)
+    assert rows == 200000 and how.startswith("table (tablets: 4 listed for 4, 0 rows")
 
     def denied(sql):
         raise RuntimeError("Access denied")
 
     a._run = lambda sql, *args, **kw: denied(sql)
-    assert a._pruned_rows(["`shop`.`t`"], {"tablets": (1, 4), "partitions": (1, 2)}, 200000) == (200000, "table")
+    rows, how = a._pruned_rows(["`shop`.`t`"], {"tablets": (1, 4), "partitions": (1, 2)}, 200000)
+    assert rows == 200000 and "Access denied" in how
 
 
 def test_starrocks_parses_pruning_ratios():
