@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .adapters.base import Adapter
 
@@ -75,7 +75,12 @@ class DatabricksConnection(_Strict):
     type: Literal["databricks"]
     server_hostname: str
     http_path: str
-    access_token: str  # use env:DATABRICKS_TOKEN
+    #: Sign in with a personal access token (env:DATABRICKS_TOKEN), or as a service
+    #: principal with OAuth machine-to-machine: client_id and client_secret
+    #: (env:DATABRICKS_CLIENT_SECRET). Exactly one of the two.
+    access_token: str | None = None
+    client_id: str | None = None
+    client_secret: str | None = None
     catalog: str | None = None
     schema_: str | None = Field(default=None, alias="schema")
     #: http_path of the capped warehouse used for routed queries.
@@ -84,6 +89,18 @@ class DatabricksConnection(_Strict):
     dbu_usd: float = 0.70
     scan_bytes_per_second: float = 500 * 1024**2
     allow_admin: bool = False
+    #: Serve an identity that holds write privileges (MODIFY, CREATE ..., ownership).
+    #: Only for a policy that allowlists writes.
+    allow_write_grants: bool = False
+
+    @model_validator(mode="after")
+    def _one_sign_in(self):
+        oauth = self.client_id is not None or self.client_secret is not None
+        if oauth and not (self.client_id and self.client_secret):
+            raise ValueError("Databricks OAuth needs both client_id and client_secret")
+        if oauth == (self.access_token is not None):
+            raise ValueError("Databricks needs exactly one sign-in: access_token, or client_id and client_secret")
+        return self
 
 
 class PostgresConnection(_Strict):

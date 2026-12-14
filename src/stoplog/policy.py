@@ -97,6 +97,10 @@ DEFAULT_FUNCTION_BLOCK = [
     # ai_query and ai_* functions, and http_request, which calls external endpoints.
     "ai.*", "*.ai.*", "ai_*", "ml.generate_*", "*.ml.generate_*", "obj.*", "*.obj.*",
     "cortex.*", "*.cortex.*", "http_request",
+    # Databricks: secret()/try_secret() read secret-scope values (the output redaction
+    # matches the whole value, so substring() or hashing leaks it); reflect(),
+    # try_reflect() and java_method() call JVM methods.
+    "secret", "try_secret", "reflect", "try_reflect", "java_method",
     # Environment and secrets
     "getenv", "current_setting",
     # Generic

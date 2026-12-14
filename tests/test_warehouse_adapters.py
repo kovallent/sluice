@@ -14,7 +14,7 @@ import pytest
 
 from stoplog.adapters.base import AdapterError, PreflightError
 from stoplog.adapters.bigquery import BigQueryAdapter
-from stoplog.adapters.databricks import DatabricksAdapter, parse_explain_cost
+from stoplog.adapters.databricks import DatabricksAdapter, parse_explain_cost, plan_problem
 from stoplog.adapters.snowflake import SnowflakeAdapter
 from stoplog.config import BigQueryConnection, DatabricksConnection, SnowflakeConnection, load_connection
 from stoplog.engine import Guard
@@ -28,8 +28,10 @@ class FakeCursor:
         self.sfqid = "01abc"
         self.query_id = "dbq-1"
 
-    def execute(self, sql, params=None):
+    def execute(self, sql, params=None, **kw):
         self.conn.log.append((sql, params))
+        if kw:
+            self.conn.log.append(("kwargs", kw))
         for pattern, (cols, rows) in self.conn.responses.items():
             if sql.startswith(pattern):
                 if isinstance(rows, Exception):
@@ -623,19 +625,40 @@ def test_parse_explain_cost_sums_leaf_relations():
     assert parse_explain_cost(join)[0] == 14 * 1024**3
 
 
+PHYSICAL = """== Physical Plan ==
+AdaptiveSparkPlan isFinalPlan=false
++- == Initial Plan ==
+   ColumnarToRow
+   +- PhotonResultStage
+      +- PhotonGroupingAgg(keys=[status#1], functions=[count(1)])
+         +- PhotonShuffleExchangeSource
+            +- PhotonShuffleMapStage
+               +- PhotonShuffleExchangeSink hashpartitioning(status#1, 200)
+                  +- PhotonScan parquet main.sales.orders[status#1] DataFilters: [], ReadSchema: struct<status:string>
+"""
+SELECT_PLAN = EXPLAIN_COST.split("== Physical Plan ==")[0] + PHYSICAL
+PRIVS = "\nSELECT 'metastore'"
+MEMBER = "SELECT is_account_group_member"
+
+
 def db_adapter(responses, **kw):
     conns: dict = {}
+    merged = {"EXPLAIN COST": (["plan"], [(SELECT_PLAN,)]), "EXPLAIN ": (["plan"], [(PHYSICAL,)]),
+              "SELECT current_user()": (["u", "a"], [("sp-agent", False)]), PRIVS: (["l", "o", "g", "p"], []),
+              MEMBER: (["a", "w"], [(False, False)])}
+    merged = {**responses, **{k: v for k, v in merged.items() if k not in responses}}
 
     def connect(path):
-        conns[path] = FakeConn(responses, path)
+        conns[path] = FakeConn(merged, path)
         return conns[path]
 
-    conf = DatabricksConnection.model_validate({"type": "databricks", "server_hostname": "h", "http_path": "/main", "access_token": "t", "routing_http_path": "/capped", **kw})
+    base = {"type": "databricks", "server_hostname": "h", "http_path": "/main", "access_token": "t", "routing_http_path": "/capped"}
+    conf = DatabricksConnection.model_validate({**base, **kw})
     return DatabricksAdapter(conf, connect), conns
 
 
 def test_databricks_estimate():
-    ad, conns = db_adapter({"EXPLAIN COST": (["plan"], [(EXPLAIN_COST,)])})
+    ad, conns = db_adapter({})
     e = ad.estimate("SELECT status, count(*) FROM orders GROUP BY status")
     assert e.ok and e.accuracy == "heuristic" and e.bytes == 12 * 1024**3
     # 12 GiB / 500 MiB/s = 24.6 s at 12 DBU/h × $0.70 ≈ $0.057
@@ -644,7 +667,7 @@ def test_databricks_estimate():
 
 
 def test_databricks_missing_stats_fail_closed():
-    plan = EXPLAIN_COST.replace("12.0 GiB, rowCount=9.1E+8", "8.0 EiB")
+    plan = SELECT_PLAN.replace("12.0 GiB, rowCount=9.1E+8", "8.0 EiB")
     ad, _ = db_adapter({"EXPLAIN COST": (["plan"], [(plan,)])})
     e = ad.estimate("SELECT 1 FROM orders")
     assert not e.ok and "ANALYZE TABLE" in e.error
@@ -655,20 +678,160 @@ def test_databricks_planning_error_fails():
     assert not ad.estimate("SELECT 1 FROM x").ok
 
 
+def test_parse_explain_cost_reads_scientific_sizes():
+    plan = "== Optimized Logical Plan ==\nRelation t[a#1] parquet, Statistics(sizeInBytes=1.5E+3 B, rowCount=10)\n"
+    assert parse_explain_cost(plan)[0] == 1500
+
+
+@pytest.mark.parametrize("line, why", [
+    ("+- BatchEvalPython [py_add_one(id#1L)#5L], [pythonUDF0#6L]", "EvalPython"),
+    ("+- ArrowEvalPython [py_add_one(id#1L)#5L]", "EvalPython"),
+    ("+- Project [ai_query(databricks-meta-llama, t#1) AS x#2]", "ai_query"),
+    ("+- Project [AI_GEN(t#1) AS x#2]", "AI_GEN"),
+    ("+- Project [http_request(conn, GET, /) AS x#2]", "http_request"),
+])
+def test_databricks_plan_check_refuses_code_and_model_calls(line, why):
+    plan = PHYSICAL + "      " + line + "\n"
+    problem = plan_problem(plan)
+    assert problem and why.lower() in problem.lower(), problem
+    ad, _ = db_adapter({"EXPLAIN COST": (["plan"], [(SELECT_PLAN + line,)])})
+    e = ad.estimate("SELECT f(x) FROM t")
+    assert not e.ok and why.lower() in e.error.lower()
+
+
+@pytest.mark.parametrize("plan", [
+    "== Physical Plan ==\nExecute DropTableCommand\n   +- DropTableCommand `x`, false\n",
+    "== Physical Plan ==\nAppendData org.apache.spark.sql.delta.WriteIntoDelta\n+- PhotonScan parquet t[a#1]\n",
+    "== Physical Plan ==\nExecute AtomicCreateTableAsSelect\n+- PhotonScan parquet t[a#1]\n",
+    "== Physical Plan ==\n*(1) Execute SetCommand\n",
+    "== Analyzed Logical Plan ==\nProject [1 AS a]\n",  # no physical plan
+])
+def test_databricks_plan_check_refuses_commands_and_writes(plan):
+    assert plan_problem(plan), plan
+    ad, conns = db_adapter({"EXPLAIN ": (["plan"], [(plan,)])})
+    with pytest.raises(AdapterError, match="refusing"):
+        ad.execute("SELECT 1 AS a", timeout_seconds=30, max_rows=10)
+    assert [q for q, _ in conns["/main"].log] == ["EXPLAIN SELECT 1 AS a"]  # nothing else ran
+
+
+def test_databricks_plan_check_passes_plain_queries():
+    assert plan_problem(SELECT_PLAN) is None and plan_problem(PHYSICAL) is None
+    # a column that merely looks like an operator or a function name is not one
+    assert plan_problem(PHYSICAL.replace("status#1", "write_count#1").replace("orders[", "ai_scores[")) is None
+
+
+def test_databricks_execute_checks_the_plan_sets_timeout_and_routes():
+    ad, conns = db_adapter({"SELECT 1": (["n"], [(1,)])})
+    r = ad.execute("SELECT 1 AS n", timeout_seconds=30, max_rows=10)
+    assert r.rows == [[1]] and r.query_id == "dbq-1"
+    assert [q for q, _ in conns["/main"].log] == ["EXPLAIN SELECT 1 AS n", "SET STATEMENT_TIMEOUT = 30", "SELECT 1 AS n"]
+    ad.execute("SELECT 1 AS n", timeout_seconds=90, max_rows=10, warehouse="capped", tags={"agent_id": "a 1", "session_id": None})
+    assert [q for q, _ in conns["/capped"].log] == ["EXPLAIN SELECT 1 AS n", "SET STATEMENT_TIMEOUT = 90", "SELECT 1 AS n", "kwargs"]
+    assert conns["/capped"].log[-1][1] == {"query_tags": {"app": "stoplog", "agent_id": "a 1"}}
+
+
+def test_databricks_execute_refuses_when_explain_fails():
+    ad, conns = db_adapter({"EXPLAIN ": (["plan"], RuntimeError("[PARSE_SYNTAX_ERROR] at ';'"))})
+    with pytest.raises(AdapterError, match="fail-closed"):
+        ad.execute("SELECT 1; DROP TABLE t", timeout_seconds=30, max_rows=10)
+    assert len(conns["/main"].log) == 1
+
+
+def test_databricks_connections_are_per_thread():
+    import threading
+    made: list = []
+
+    def connect(path):
+        made.append(path)
+        return FakeConn({"EXPLAIN COST": (["plan"], [(SELECT_PLAN,)])}, path)
+
+    conf = DatabricksConnection.model_validate({"type": "databricks", "server_hostname": "h", "http_path": "/main", "access_token": "t"})
+    ad = DatabricksAdapter(conf, connect)
+    ad.estimate("SELECT 1")
+    t = threading.Thread(target=lambda: ad.estimate("SELECT 1"))
+    t.start(); t.join()
+    ad.estimate("SELECT 1")
+    assert made == ["/main", "/main"]
+
+
 def test_databricks_preflight_refuses_admins():
     ad, _ = db_adapter({"SELECT current_user()": (["u", "a"], [("me@corp.com", True)])})
     with pytest.raises(PreflightError, match="admin"):
         ad.preflight()
-    ad2, _ = db_adapter({"SELECT current_user()": (["u", "a"], [("sp-agent", False)])})
+    ad2, _ = db_adapter({})
     assert ad2.preflight() == []
 
 
-def test_databricks_execute_sets_timeout_and_routes():
-    ad, conns = db_adapter({"SELECT": (["n"], [(1,)])})
-    ad.execute("SELECT 1 AS n", timeout_seconds=30, max_rows=10)
-    assert conns["/main"].log[0] == ("SET STATEMENT_TIMEOUT = 30", None)
-    ad.execute("SELECT 1 AS n", timeout_seconds=90, max_rows=10, warehouse="capped")
-    assert conns["/capped"].log[0] == ("SET STATEMENT_TIMEOUT = 90", None)
+READ_ONLY_GRANTS = [("catalog", "workspace", "sp-agent", "USE CATALOG"), ("schema", "workspace.sales", "sp-agent", "USE SCHEMA"),
+                    ("schema", "workspace.sales", "sp-agent", "SELECT"), ("schema", "workspace.sales", "sp-agent", "EXECUTE"),
+                    ("table", "workspace.sales.orders", "etl-team", "MODIFY"), ("catalog", "workspace", "me@corp.com", "OWNER")]
+
+
+def test_databricks_preflight_accepts_read_only_grants_and_ignores_other_principals():
+    ad, conns = db_adapter({PRIVS: (["l", "o", "g", "p"], READ_ONLY_GRANTS)})
+    assert ad.preflight() == []
+    checked = sorted(p["g"] for q, p in conns["/main"].log if q.startswith(MEMBER))
+    assert checked == ["etl-team", "me@corp.com"]
+
+
+@pytest.mark.parametrize("row, expect", [
+    (("table", "workspace.sales.orders", "sp-agent", "MODIFY"), r"table workspace\.sales\.orders: MODIFY"),
+    (("schema", "workspace.sales", "sp-agent", "ALL PRIVILEGES"), "ALL PRIVILEGES"),
+    (("table", "workspace.sales.orders", "sp-agent", "OWNER"), "OWNER"),
+    (("metastore", None, "sp-agent", "CREATE CATALOG"), "metastore : CREATE CATALOG"),
+    (("volume", "workspace.sales.files", "sp-agent", "WRITE VOLUME"), "WRITE VOLUME"),
+    (("schema", "workspace.sales", "sp-agent", "SOME NEW PRIVILEGE"), "SOME NEW PRIVILEGE"),  # unknown counts as write
+])
+def test_databricks_preflight_refuses_direct_write_privileges(row, expect):
+    ad, _ = db_adapter({PRIVS: (["l", "o", "g", "p"], READ_ONLY_GRANTS + [row])})
+    with pytest.raises(PreflightError, match=expect):
+        ad.preflight()
+
+
+def test_databricks_preflight_refuses_default_schema_create_through_a_group_with_a_hint():
+    rows = READ_ONLY_GRANTS + [("schema", "workspace.default", "workspace users", "CREATE TABLE")]
+    ad, _ = db_adapter({PRIVS: (["l", "o", "g", "p"], rows), MEMBER: (["a", "w"], [(True, False)])})
+    with pytest.raises(PreflightError) as e:
+        ad.preflight()
+    msg = str(e.value)
+    assert "schema workspace.default: CREATE TABLE (via workspace users)" in msg and "REVOKE CREATE TABLE" in msg
+
+
+def test_databricks_preflight_fails_closed_when_privileges_cannot_be_read():
+    ad, _ = db_adapter({PRIVS: (["l"], RuntimeError("PERMISSION_DENIED"))})
+    with pytest.raises(PreflightError, match="fail-closed"):
+        ad.preflight()
+    ad2, _ = db_adapter({PRIVS: (["l", "o", "g", "p"], [("table", "t", "grp", "MODIFY")]), MEMBER: (["a"], RuntimeError("boom"))})
+    with pytest.raises(PreflightError, match="fail-closed"):
+        ad2.preflight()
+
+
+def test_databricks_allow_write_grants_warns():
+    ad, _ = db_adapter({PRIVS: (["l", "o", "g", "p"], [("table", "t", "sp-agent", "MODIFY")])}, allow_write_grants=True)
+    assert any("can write" in w for w in ad.preflight())
+
+
+@pytest.mark.parametrize("extra, ok", [
+    ({"access_token": "t"}, True),
+    ({"client_id": "id", "client_secret": "s"}, True),
+    ({}, False),
+    ({"client_id": "id"}, False),
+    ({"access_token": "t", "client_id": "id", "client_secret": "s"}, False),
+])
+def test_databricks_needs_exactly_one_sign_in(extra, ok):
+    base = {"type": "databricks", "server_hostname": "h", "http_path": "/p"}
+    if ok:
+        DatabricksConnection.model_validate({**base, **extra})
+    else:
+        with pytest.raises(Exception, match="(?i)sign-in|client_id"):
+            DatabricksConnection.model_validate({**base, **extra})
+
+
+def test_databricks_oauth_credentials_provider_uses_the_sdk():
+    from stoplog.adapters.databricks import _credentials_provider
+    conf = DatabricksConnection.model_validate({"type": "databricks", "server_hostname": "dbc-1.cloud.databricks.com",
+                                                "http_path": "/p", "client_id": "id", "client_secret": "s"})
+    assert callable(_credentials_provider(conf))
 
 
 # ------------------------------------------------------------------- config

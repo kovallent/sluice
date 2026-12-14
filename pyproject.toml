@@ -41,7 +41,7 @@ Changelog = "https://github.com/kovallent/stoplog/blob/main/CHANGELOG.md"
 [project.optional-dependencies]
 snowflake = ["snowflake-connector-python>=3.10"]
 bigquery = ["google-cloud-bigquery>=3.20"]
-databricks = ["databricks-sql-connector>=3.0"]
+databricks = ["databricks-sql-connector>=3.0", "databricks-sdk>=0.30"]
 postgres = ["psycopg[binary]>=3.2,<4"]
 clickhouse = ["clickhouse-connect>=0.8,<2"]
 # The Trino adapter uses trino.client's request and query classes directly (for

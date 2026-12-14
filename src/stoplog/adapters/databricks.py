@@ -1,28 +1,79 @@
 """Databricks SQL warehouse adapter.
 
+- Sign-in: a personal access token, or a service principal with OAuth
+  machine-to-machine (``client_id`` and ``client_secret``), which Databricks
+  recommends for unattended use. The OAuth flow needs ``databricks-sdk``.
 - Pre-flight estimate: ``EXPLAIN COST`` returns the optimized plan with
   ``Statistics(sizeInBytes=...)`` per node. Stoplog sums the leaf relation sizes and
   converts to DBUs with a throughput heuristic, so the tier is ``heuristic``. Spark
   reports ~8 EiB when it has no statistics; that is treated as "no estimate" and
   blocked when cost rules are on (fail-closed). Run ``ANALYZE TABLE ... COMPUTE
   STATISTICS`` on large tables to get usable estimates.
-- Execution: ``SET STATEMENT_TIMEOUT`` per query.
+- Plan check: Databricks has no read-only session, so before running a query the
+  adapter asks the warehouse for its plan (``EXPLAIN``) and refuses anything that is
+  not a plain query: a command or write node, a Python UDF (runs code), or a model or
+  HTTP call (billed per token or per call, outside any estimate), including those
+  inside a SQL function, which the plan shows inlined. The estimate applies the same
+  check, so a cost-ruled request is blocked before it is held or budgeted.
+- Execution: ``SET STATEMENT_TIMEOUT`` per query; the engine's tags (agent, session,
+  Stoplog query id) go to the query history as query tags.
 - Routing: heavy queries run on ``routing_http_path`` (a capped warehouse).
-- Preflight: refuses workspace admins (``is_member('admins')``) unless ``allow_admin``.
+- Connections: one per thread and warehouse, so a slow query does not hold up
+  estimates or schema calls from other requests.
+- Preflight: refuses workspace admins (``is_member('admins')``) unless ``allow_admin``,
+  and identities that hold a write privilege or own an object (directly or through a
+  group) in Unity Catalog, read from ``system.information_schema``, unless
+  ``allow_write_grants``. Every workspace user gets ``CREATE TABLE`` and other create
+  privileges on the workspace catalog's ``default`` schema by default; that is
+  refused too. A check that cannot run refuses (fail-closed).
 """
 
 from __future__ import annotations
 
+import inspect
 import re
 import threading
 from typing import Any, Callable
 
 from ..cost import CostEstimate, dbu_usd
-from .base import Adapter, AdapterError, PreflightError, QueryResult
+from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult, jsonable
 
 _UNITS = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3, "TiB": 1024**4, "PiB": 1024**5, "EiB": 1024**6}
-_SIZE = re.compile(r"sizeInBytes=([0-9.]+)\s*(B|KiB|MiB|GiB|TiB|PiB|EiB)?")
+_SIZE = re.compile(r"sizeInBytes=([0-9.]+(?:E[+-]?[0-9]+)?)\s*(B|KiB|MiB|GiB|TiB|PiB|EiB)?")
 UNKNOWN_STATS_BYTES = 1024**6  # Spark's "no stats" default is Long.MaxValue ≈ 8 EiB
+
+#: Unity Catalog privileges that only read. Anything else (MODIFY, CREATE ...,
+#: MANAGE, ALL PRIVILEGES, APPLY TAG, REFRESH, WRITE VOLUME, an unknown name) counts
+#: as a write privilege.
+READ_PRIVILEGES = frozenset({
+    "SELECT", "USE CATALOG", "USE SCHEMA", "EXECUTE", "READ VOLUME", "BROWSE", "READ FILES", "USE CONNECTION",
+})
+
+#: Every grant and ownership the identity can see in Unity Catalog.
+_PRIVILEGES_SQL = """
+SELECT 'metastore' AS level, CAST(NULL AS STRING) AS obj, grantee, privilege_type FROM system.information_schema.metastore_privileges
+UNION ALL SELECT 'catalog', catalog_name, grantee, privilege_type FROM system.information_schema.catalog_privileges
+UNION ALL SELECT 'schema', concat_ws('.', catalog_name, schema_name), grantee, privilege_type FROM system.information_schema.schema_privileges
+UNION ALL SELECT 'table', concat_ws('.', table_catalog, table_schema, table_name), grantee, privilege_type FROM system.information_schema.table_privileges
+UNION ALL SELECT 'volume', concat_ws('.', volume_catalog, volume_schema, volume_name), grantee, privilege_type FROM system.information_schema.volume_privileges
+UNION ALL SELECT 'catalog', catalog_name, catalog_owner, 'OWNER' FROM system.information_schema.catalogs
+UNION ALL SELECT 'schema', concat_ws('.', catalog_name, schema_name), schema_owner, 'OWNER' FROM system.information_schema.schemata
+UNION ALL SELECT 'table', concat_ws('.', table_catalog, table_schema, table_name), table_owner, 'OWNER' FROM system.information_schema.tables
+UNION ALL SELECT 'volume', concat_ws('.', volume_catalog, volume_schema, volume_name), volume_owner, 'OWNER' FROM system.information_schema.volumes
+"""
+
+# Plan checks. Operator names are the first word of each plan line.
+_OP = re.compile(r"^[\s:+\-|*()]*(?:\(\d+\)\s*)?([A-Za-z][A-Za-z0-9_]*)")
+_WRITE_OP = re.compile(
+    r"^(Execute|\w*Command|\w*Write\w*|AppendData\w*|Overwrite\w*|ReplaceData|WriteDelta|DeleteFrom\w*|UpdateTable\w*|"
+    r"MergeInto\w*|\w*CreateTable\w*|\w*ReplaceTable\w*|CreateView\w*|DropTable\w*|SetCommand|InsertInto\w*)$"
+)
+#: Code or calls outside the warehouse: Python UDFs and UDTFs, model and HTTP calls.
+_OUTSIDE = re.compile(
+    r"(\b\w*EvalPython\w*|\bPythonUDF\w*|\bPythonUDTF\w*|\bai_[a-z_]+\s*\(|\bhttp_request\s*\(|\bvector_search\s*\(|"
+    r"\bremote_query\s*\(|\bpython_udf\b)",
+    re.I,
+)
 
 
 def parse_explain_cost(plan: str) -> tuple[int | None, list[int]]:
@@ -46,6 +97,61 @@ def parse_explain_cost(plan: str) -> tuple[int | None, list[int]]:
     return sum(leaves), leaves
 
 
+def plan_problem(plan: str) -> str | None:
+    """Why a plan is not a plain query, or None. Works on EXPLAIN and EXPLAIN COST."""
+    if "Error occurred during query planning" in plan or "AnalysisException" in plan:
+        lines = plan.strip().splitlines()
+        return "planning failed: " + (lines[-1][:300] if lines else "")
+    m = _OUTSIDE.search(plan)
+    if m:
+        return f"the plan calls {m.group(1).strip().rstrip('(').strip()}, which runs code or a model outside the warehouse's estimate"
+    if "== Physical Plan ==" not in plan:
+        return "the warehouse returned no physical plan"
+    physical = plan.split("== Physical Plan ==", 1)[1]
+    for line in physical.splitlines():
+        if "==" in line:  # "+- == Initial Plan ==" and similar headers
+            continue
+        om = _OP.match(line)
+        if om and _WRITE_OP.match(om.group(1)):
+            return f"the plan has a {om.group(1)} node, not a plain query"
+    return None
+
+
+def _credentials_provider(conf) -> Callable[[], Any]:
+    try:
+        from databricks.sdk.core import Config, oauth_service_principal  # type: ignore
+    except ImportError as e:  # pragma: no cover
+        raise AdapterError("OAuth sign-in needs databricks-sdk: pip install 'stoplog[databricks]'") from e
+    host = conf.server_hostname if conf.server_hostname.startswith("https://") else "https://" + conf.server_hostname
+
+    def provider():
+        return oauth_service_principal(Config(host=host, client_id=conf.client_id, client_secret=conf.client_secret))
+
+    return provider
+
+
+def _query_tags(tags: dict | None) -> dict[str, str] | None:
+    """Query tags for the query history (``app: stoplog`` plus the engine's tags),
+    keys and values cut to a safe length. None when there are no tags."""
+    if not tags:
+        return None
+    out = {"app": "stoplog"}
+    for k, v in tags.items():
+        key = re.sub(r"[^A-Za-z0-9_\-]", "_", str(k))[:64]
+        if key and v is not None:
+            out[key] = str(v)[:128]
+    return out
+
+
+def _accepts_query_tags(cur) -> bool:
+    """Whether this connector's cursor takes per-query tags (databricks-sql-connector 4.1+)."""
+    try:
+        params = inspect.signature(cur.execute).parameters
+    except (TypeError, ValueError):
+        return False
+    return "query_tags" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 class DatabricksAdapter(Adapter):
     dialect = "databricks"
     name = "databricks"
@@ -54,8 +160,7 @@ class DatabricksAdapter(Adapter):
     def __init__(self, conf, connect_fn: Callable[[str], Any]):
         self.conf = conf
         self._connect_fn = connect_fn
-        self._conns: dict[str, Any] = {}
-        self._locks: dict[str, threading.Lock] = {}
+        self._pools: dict[str, PerThread] = {}
         self._guard = threading.Lock()
         self.default_catalog = conf.catalog or ""
         self.default_db = conf.schema_ or ""
@@ -66,55 +171,105 @@ class DatabricksAdapter(Adapter):
             from databricks import sql as dbsql  # type: ignore
         except ImportError as e:  # pragma: no cover
             raise AdapterError("install the Databricks extra: pip install 'stoplog[databricks]'") from e
+        provider = _credentials_provider(conf) if conf.client_id else None
+        hostname = conf.server_hostname.removeprefix("https://").rstrip("/")
 
         def connect_fn(http_path: str):
-            kw = dict(server_hostname=conf.server_hostname, http_path=http_path, access_token=conf.access_token,
-                      catalog=conf.catalog, schema=conf.schema_, user_agent_entry="stoplog")
+            kw = dict(server_hostname=hostname, http_path=http_path, access_token=conf.access_token,
+                      credentials_provider=provider, catalog=conf.catalog, schema=conf.schema_, user_agent_entry="stoplog")
             return dbsql.connect(**{k: v for k, v in kw.items() if v is not None})
 
         return cls(conf, connect_fn)
 
-    def _conn(self, warehouse: str | None):
-        path = self.conf.http_path
+    def _path(self, warehouse: str | None) -> str:
         if warehouse:
             if not self.conf.routing_http_path:
                 raise AdapterError("routing requested but routing_http_path is not configured")
-            path = self.conf.routing_http_path
+            return self.conf.routing_http_path
+        return self.conf.http_path
+
+    def _conn(self, warehouse: str | None = None):
+        """This thread's connection to the warehouse, opened on first use."""
+        path = self._path(warehouse)
         with self._guard:
-            if path not in self._conns:
-                self._conns[path] = self._connect_fn(path)
-                self._locks[path] = threading.Lock()
-            return self._conns[path], self._locks[path]
+            pool = self._pools.setdefault(path, PerThread())
+        conn = pool.get()
+        if conn is None:
+            conn = self._connect_fn(path)
+            pool.set(conn)
+        return conn
 
     def _query(self, sql: str, params: dict | None = None, warehouse: str | None = None):
-        conn, lock = self._conn(warehouse)
-        with lock:
-            cur = conn.cursor()
-            try:
-                cur.execute(sql, params) if params else cur.execute(sql)
-                cols = [d[0] for d in (cur.description or [])]
-                return cols, list(cur.fetchall())
-            finally:
-                cur.close()
+        cur = self._conn(warehouse).cursor()
+        try:
+            cur.execute(sql, params) if params else cur.execute(sql)
+            cols = [d[0] for d in (cur.description or [])]
+            return cols, list(cur.fetchall())
+        finally:
+            cur.close()
 
+    def _plan(self, sql: str, *, cost: bool, warehouse: str | None = None) -> str:
+        _, rows = self._query(("EXPLAIN COST " if cost else "EXPLAIN ") + sql, warehouse=warehouse)
+        return "\n".join(str(r[0]) for r in rows)
+
+    # ------------------------------------------------------------------
     def preflight(self) -> list[str]:
         try:
             _, rows = self._query("SELECT current_user(), is_member('admins')")
         except Exception as e:
             raise PreflightError(f"could not verify the Databricks identity (fail-closed): {e}") from e
         user, is_admin = (rows[0][0], bool(rows[0][1])) if rows else ("?", True)
-        if is_admin and not self.conf.allow_admin:
-            raise PreflightError(f"refusing to serve as workspace admin {user}; use a service principal with SELECT-only grants.")
-        return ["allow_admin is on: serving as a workspace admin."] if is_admin else []
+        warnings: list[str] = []
+        if is_admin:
+            if not self.conf.allow_admin:
+                raise PreflightError(f"refusing to serve as workspace admin {user}; use a service principal with SELECT-only grants.")
+            warnings.append("allow_admin is on: serving as a workspace admin.")
+        writes = self._write_privileges(str(user))
+        if writes:
+            listed = "; ".join(writes[:12]) + (f"; and {len(writes) - 12} more" if len(writes) > 12 else "")
+            if not self.conf.allow_write_grants:
+                hint = ""
+                if any(".default:" in w for w in writes):
+                    hint = (" Every workspace user gets CREATE privileges on the workspace catalog's default schema; revoke them, "
+                            "for example REVOKE CREATE TABLE, CREATE VOLUME, CREATE MODEL, CREATE FUNCTION, CREATE MATERIALIZED VIEW "
+                            "ON SCHEMA <catalog>.default FROM `<grantee>`.")
+                raise PreflightError(f"refusing to serve as {user}, which can write: {listed}. Use an identity with only "
+                                     f"USE CATALOG, USE SCHEMA, SELECT and EXECUTE.{hint}")
+            warnings.append(f"allow_write_grants is on: {user} can write ({listed}).")
+        return warnings
+
+    def _write_privileges(self, user: str) -> list[str]:
+        """Write privileges and ownerships that apply to `user`, directly or through a
+        group, as "level obj: PRIVILEGE (via grantee)"."""
+        try:
+            _, rows = self._query(_PRIVILEGES_SQL)
+        except Exception as e:
+            raise PreflightError(f"could not read Unity Catalog privileges from system.information_schema (fail-closed): {str(e)[:300]}") from e
+        candidates = [(lvl, obj, g, p) for lvl, obj, g, p in rows if g and str(p).upper() not in READ_PRIVILEGES]
+        mine: dict[str, bool] = {}
+        for g in {g for _, _, g, _ in candidates}:
+            if g == user:
+                mine[g] = True
+                continue
+            try:
+                _, r = self._query("SELECT is_account_group_member(:g), is_member(:g)", {"g": g})
+            except Exception as e:
+                raise PreflightError(f"could not check whether {user} is in {g} (fail-closed): {str(e)[:300]}") from e
+            mine[g] = bool(r and (r[0][0] or r[0][1]))
+        out = []
+        for lvl, obj, g, p in sorted(candidates, key=lambda x: (x[0], str(x[1]), str(x[3]))):
+            if mine.get(g):
+                out.append(f"{lvl} {obj or ''}: {p}" + ("" if g == user else f" (via {g})"))
+        return out
 
     def estimate(self, sql: str) -> CostEstimate:
         try:
-            _, rows = self._query("EXPLAIN COST " + sql)
-            plan = "\n".join(str(r[0]) for r in rows)
+            plan = self._plan(sql, cost=True)
         except Exception as e:
             return CostEstimate.failed("databricks.explain_cost", f"{type(e).__name__}: {str(e)[:300]}")
-        if "Error occurred during query planning" in plan or "AnalysisException" in plan:
-            return CostEstimate.failed("databricks.explain_cost", plan.strip().splitlines()[-1][:300])
+        problem = plan_problem(plan)
+        if problem:
+            return CostEstimate.failed("databricks.explain_cost", problem)
         total, leaves = parse_explain_cost(plan)
         if total is None:
             return CostEstimate.failed("databricks.explain_cost", "EXPLAIN COST returned no size statistics")
@@ -126,22 +281,28 @@ class DatabricksAdapter(Adapter):
         return CostEstimate(bytes=total, usd=usd, accuracy="heuristic", source="databricks.explain_cost", details=details)
 
     def execute(self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None) -> QueryResult:
-        conn, lock = self._conn(warehouse)
-        with lock:
-            cur = conn.cursor()
-            try:
-                cur.execute(f"SET STATEMENT_TIMEOUT = {int(timeout_seconds)}")
-                cur.execute(sql)
-                cols = [d[0] for d in (cur.description or [])]
-                rows = cur.fetchmany(max_rows + 1)
-                qid = getattr(cur, "query_id", None)
-            except Exception as e:
-                raise AdapterError(f"Databricks error: {str(e)[:300]}") from e
-            finally:
-                cur.close()
+        try:
+            plan = self._plan(sql, cost=False, warehouse=warehouse)
+        except Exception as e:
+            raise AdapterError(f"Databricks could not plan the query; refusing to run it (fail-closed): {str(e)[:300]}") from e
+        problem = plan_problem(plan)
+        if problem:
+            raise AdapterError(f"refusing to run on Databricks: {problem}")
+        cur = self._conn(warehouse).cursor()
+        try:
+            cur.execute(f"SET STATEMENT_TIMEOUT = {int(timeout_seconds)}")
+            qtags = _query_tags(tags) if _accepts_query_tags(cur) else None
+            cur.execute(sql, query_tags=qtags) if qtags else cur.execute(sql)
+            cols = [d[0] for d in (cur.description or [])]
+            rows = cur.fetchmany(max_rows + 1)
+            qid = getattr(cur, "query_id", None)
+        except Exception as e:
+            raise AdapterError(f"Databricks error: {str(e)[:300]}") from e
+        finally:
+            cur.close()
         return QueryResult(
             columns=cols,
-            rows=[[_jsonable(v) for v in r] for r in rows[:max_rows]],
+            rows=[[jsonable(v) for v in r] for r in rows[:max_rows]],
             truncated=len(rows) > max_rows,
             warehouse=warehouse or self.conf.http_path,
             query_id=qid,
@@ -159,7 +320,8 @@ class DatabricksAdapter(Adapter):
         parts = [p.strip("`") for p in table.split(".")]
         name = parts[-1]
         schema = parts[-2] if len(parts) >= 2 else self.default_db
-        prefix = f"`{self.conf.catalog}`." if self.conf.catalog else ""
+        catalog = parts[-3] if len(parts) >= 3 else self.conf.catalog
+        prefix = f"`{catalog.replace('`', '``')}`." if catalog else ""
         _, rows = self._query(
             f"SELECT column_name, data_type FROM {prefix}information_schema.columns "
             "WHERE table_schema = :schema AND table_name = :name ORDER BY ordinal_position",
@@ -168,14 +330,7 @@ class DatabricksAdapter(Adapter):
         return [{"name": c, "type": t} for c, t in rows]
 
     def close(self) -> None:
-        for c in self._conns.values():
-            try:
-                c.close()
-            except Exception:
-                pass
-
-
-def _jsonable(v):
-    if v is None or isinstance(v, (bool, int, float, str)):
-        return v
-    return str(v)
+        with self._guard:
+            pools = list(self._pools.values())
+        for p in pools:
+            p.close_all()
