@@ -564,15 +564,21 @@ def sqlserver_engine() -> Engine:
         counters = "SELECT logical_reads, reads FROM sys.dm_exec_sessions WHERE session_id = @@SPID"
         try:
             cur = c.cursor()
+            # Run once first, so compiling (which reads catalog pages) is not counted, and
+            # subtract what reading the counters itself costs.
+            cur.execute(sql)
+            cur.fetchall()
             cur.execute(counters)
             l0, p0 = (int(v) for v in cur.fetchone())
             cur.execute(sql)
             nrows = len(cur.fetchall())
             cur.execute(counters)
             l1, p1 = (int(v) for v in cur.fetchone())
+            cur.execute(counters)
+            l2, _ = (int(v) for v in cur.fetchone())
         finally:
             c.close()
-        logical = l1 - l0
+        logical = (l1 - l0) - (l2 - l1)
         return {"bytes": logical * 8192, "logical_reads": logical, "physical_reads": p1 - p0, "result_rows": nrows,
                 "source": "sys.dm_exec_sessions: logical_reads delta x 8 KiB"}
 

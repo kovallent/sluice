@@ -271,7 +271,7 @@ def test_starrocks_scan_without_statistics_fails_closed():
     a._explain = lambda sql: analyzed
     est = a.estimate("SELECT customer_id, sum(amount) FROM orders GROUP BY customer_id")
     # Rows x (width + one null-flag byte per column read).
-    assert est.ok and est.bytes == 200000 * (2 + 2)
+    assert est.ok and est.bytes == math.ceil(200000 * (2 + 2) * 1.01)
 
     # A filtered scan's cardinality is after its predicates; StarRocks reads the whole
     # table's predicate columns, so the scan is sized at the unfiltered row count.
@@ -284,5 +284,5 @@ def test_starrocks_scan_without_statistics_fails_closed():
 
     a._explain = explain
     est = a.estimate("SELECT customer_id, amount FROM orders WHERE customer_id = 7")
-    assert est.ok and est.bytes == 200000 * (2 + 2), est
+    assert est.ok and est.bytes == math.ceil(200000 * (2 + 2) * 1.01), est
     assert "SELECT * FROM `shop`.`orders`" in seen

@@ -3,7 +3,7 @@
 - Pre-flight estimate: ``EXPLAIN ESTIMATE`` returns, per MergeTree table, the parts,
   rows and marks left after primary-key and partition pruning (granule-level, so an
   upper bound on rows read). Bytes are rows x the table's average uncompressed bytes
-  per row over all columns (``system.columns``; ClickHouse's own ``read_bytes`` counts
+  per row over all columns (``system.parts``; ClickHouse's own ``read_bytes`` counts
   uncompressed), so the tier is ``heuristic``. ClickHouse does not bill per
   query (Cloud bills compute time); the USD figure is a scan-price proxy.
 - Fail closed: a referenced table that ``EXPLAIN ESTIMATE`` cannot see (Memory, Log,
@@ -151,8 +151,9 @@ class ClickHouseAdapter(Adapter):
         if not tables:
             return {}
         _, rows = self._query(
-            "SELECT database, table, toInt64(sum(data_uncompressed_bytes)) FROM system.columns "
-            "WHERE (database, table) IN {t:Array(Tuple(String, String))} GROUP BY database, table",
+            # system.parts, not system.columns: compact parts track no per-column sizes.
+            "SELECT database, table, toInt64(sum(data_uncompressed_bytes)) FROM system.parts "
+            "WHERE active AND (database, table) IN {t:Array(Tuple(String, String))} GROUP BY database, table",
             {"t": tables},
         )
         return {(d, n): int(b) for d, n, b in rows}
@@ -221,7 +222,7 @@ class ClickHouseAdapter(Adapter):
                 "rows": nrows,
                 "scans": scans,
                 "usd_per_tib": self.conf.usd_per_tib,
-                "note": "Rows after index pruning x average stored bytes per row. ClickHouse does not bill per query; USD is a scan-price proxy.",
+                "note": "Rows after index pruning x average uncompressed bytes per row. ClickHouse does not bill per query; USD is a scan-price proxy.",
             },
         )
 

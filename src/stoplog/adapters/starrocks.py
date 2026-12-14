@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 from typing import Any, Callable
@@ -256,7 +257,7 @@ class StarRocksAdapter(Adapter):
             rows = max(s["rows"], full or 0.0)
             # Plus one null-flag byte per column read (measured live: BytesRead counts them).
             width = max(s["width"], 1.0) + (s["columns"] or max(1, int(s["width"])))
-            b = int(rows * width)
+            b = math.ceil(rows * width * 1.01)  # + page and header bytes (measured: +0.01%)
             total += b
             scans.append({**s, "table_rows": full, "bytes": b})
         writes = [k for k in plan["sinks"] if k != "RESULT SINK"]

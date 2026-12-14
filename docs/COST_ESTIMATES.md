@@ -47,7 +47,7 @@ The live suite (`tests/live/test_estimate_accuracy.py`) runs seven query shapes 
 - Run-time: `statement_timeout`, `lock_timeout` and `idle_in_transaction_session_timeout` for the transaction. No byte cap exists in Postgres.
 
 ### ClickHouse
-- `EXPLAIN ESTIMATE <sql>` returns, per MergeTree table, the rows in the granules left after primary-key and partition pruning (an upper bound on rows read). Bytes = rows × the table's average uncompressed bytes per row over all columns (`system.columns.data_uncompressed_bytes`), the unit ClickHouse's own `read_bytes` and `max_bytes_to_read` use. (Stored, compressed bytes under-counted `read_bytes` by about 2x.)
+- `EXPLAIN ESTIMATE <sql>` returns, per MergeTree table, the rows in the granules left after primary-key and partition pruning (an upper bound on rows read). Bytes = rows × the table's average uncompressed bytes per row over all columns (`system.parts.data_uncompressed_bytes`), the unit ClickHouse's own `read_bytes` and `max_bytes_to_read` use. (Stored, compressed bytes under-counted `read_bytes` by about 4x.)
 - A referenced table whose engine is not MergeTree (or a view over one) has no estimate, and the estimate fails (blocked when cost rules are on).
 - Run-time: `max_execution_time`, and `max_rows_to_read` = estimated rows × 1.2 + 100,000 with `read_overflow_mode = 'throw'`, a real server-side cap (`hard_row_cap`).
 
@@ -70,7 +70,7 @@ The live suite (`tests/live/test_estimate_accuracy.py`) runs seven query shapes 
 - Run-time: `call_timeout`; the server stops the query when the driver breaks the call.
 
 ### StarRocks
-- `EXPLAIN COSTS` lists every scan node with `cardinality` (rows) and `avgRowSize` (bytes of the columns read). The cardinality is after predicates, but StarRocks reads the predicate columns of every row (a one-day filter read 75x its cardinality), so each scan is sized at the table's unfiltered rows (`EXPLAIN COSTS SELECT * FROM t`) × (width + one null-flag byte per column). A scan node without both fails the estimate.
+- `EXPLAIN COSTS` lists every scan node with `cardinality` (rows) and `avgRowSize` (bytes of the columns read). The cardinality is after predicates, but StarRocks reads the predicate columns of every row (a one-day filter read 75x its cardinality), so each scan is sized at the table's unfiltered rows (`EXPLAIN COSTS SELECT * FROM t`) × (width + one null-flag byte per column) + 1%. A scan node without both fails the estimate.
 - A native table with no statistics yet (just loaded, or its `ANALYZE` failed) is planned as one row with `UNKNOWN` column statistics, whatever it holds. Such a scan fails the estimate, so cost rules block until `ANALYZE TABLE` has run. Statistics go stale after loads too: the estimate is only as good as the last `ANALYZE`.
 - Run-time: `query_timeout` and `sql_select_limit` (row cap + 1), both enforced by the server.
 
