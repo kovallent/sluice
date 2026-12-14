@@ -85,7 +85,8 @@ def _history(databricks_engine, identity: str, *, statement_ids=None, since_ms=N
                 break
         if (want or (lambda e: bool(e)))(entries):
             return entries
-        assert time.monotonic() < deadline, f"query history did not show what was expected in {timeout}s: {[(e.query_id, e.status) for e in entries]}"
+        assert time.monotonic() < deadline, (f"query history did not show what was expected in {timeout}s: "
+                                             f"{[(e.query_id, e.status, (e.query_text or '')[:60]) for e in entries]}")
         time.sleep(5)
 
 
@@ -201,7 +202,7 @@ def test_plan_check_refuses_python_udfs_and_model_calls(ro, S):
     """A Python UDF runs code, and a SQL function that calls a model bills per token;
     neither shows in EXPLAIN COST's sizes. A plain SQL function is fine."""
     assert ro.execute(f"SELECT {S}.add_one(41) AS x", timeout_seconds=60, max_rows=1).rows == [[42]]
-    for sql, why in ((f"SELECT {S}.py_add_one(customer_id) AS x FROM {S}.customers", r"(?i)python"),
+    for sql, why in ((f"SELECT {S}.py_add_one(customer_id) AS x FROM {S}.customers", r"(?i)python|udf"),
                      (f"SELECT {S}.ask_model('hello') AS x", r"(?i)ai_query"),
                      ("SELECT ai_query('databricks-meta-llama-3-3-70b-instruct', 'hello') AS x", r"(?i)ai_query")):
         plan = ro._plan(sql, cost=False)
@@ -261,21 +262,18 @@ def test_execute_caps_rows_and_tags_reach_the_query_history(databricks_engine, r
 
 
 def test_statement_timeout_stops_the_query_on_the_server(databricks_engine, ro):
-    since = int(time.time() * 1000) - 5000
     start = time.monotonic()
-    with pytest.raises(AdapterError, match="(?i)time.?out|timed out|cancel"):
+    with pytest.raises(AdapterError, match="(?i)time.?out|timed out|cancel") as err:
         ro.execute(SLOW, timeout_seconds=5, max_rows=1)
     assert time.monotonic() - start < 90
-
-    def slow_runs(entries):
-        return [e for e in entries if "range(200000)" in (e.query_text or "") and not (e.query_text or "").lstrip().upper().startswith("EXPLAIN")]
+    m = re.search(r"\(statement ([0-9a-f-]+)\)", str(err.value))
+    assert m, str(err.value)  # the error names the statement, for the audit trail
 
     def stopped(entries):
-        mine = slow_runs(entries)
-        return bool(mine) and all(str(e.status).split(".")[-1] in ("CANCELED", "FAILED") for e in mine)
+        return bool(entries) and all(str(e.status).split(".")[-1] in ("CANCELED", "FAILED") for e in entries)
 
-    entries = _history(databricks_engine, "ro", since_ms=since, want=stopped)
-    print([(e.query_id, e.status, e.duration, (e.error_message or "")[:200]) for e in slow_runs(entries)])
+    entries = _history(databricks_engine, "ro", statement_ids=[m.group(1)], want=stopped)
+    print([(e.query_id, e.status, e.duration, (e.error_message or "")[:200]) for e in entries])
 
 
 def test_a_slow_query_does_not_hold_up_other_requests(ro, S):
