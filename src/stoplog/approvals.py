@@ -81,10 +81,14 @@ class ApprovalStore:
         return True
 
     def _write(self, req: ApprovalRequest) -> None:
-        self.dir.mkdir(parents=True, exist_ok=True)
+        # Owner-only: approval files hold the agent's SQL, and anyone who can write
+        # them can approve. (mkdir's mode does not change an existing directory.)
+        self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         p = self._path(req.id)
         tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(req.to_dict(), indent=2))
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(req.to_dict(), indent=2))
         os.replace(tmp, p)
 
     def get(self, approval_id: str) -> ApprovalRequest:

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .ast_guard import Finding
+from .cost import _sane
 from .policy import BudgetRules
 
 
@@ -108,18 +109,33 @@ class BudgetTracker:
                 return None, over
             now = self._clock()
             rid = secrets.token_hex(8)
-            self._session[session_id] = self._session.get(session_id, 0.0) + usd
-            self._agent.setdefault(agent_id, []).append([now, usd, rid])
-            self._save()
+            before = self._session.get(session_id)
+            entry = [now, usd, rid]
+            self._session[session_id] = (before or 0.0) + usd
+            self._agent.setdefault(agent_id, []).append(entry)
+            try:
+                self._save()
+            except BaseException:
+                # The caller gets no reservation and will not run the query, so undo it.
+                if before is None:
+                    self._session.pop(session_id, None)
+                else:
+                    self._session[session_id] = before
+                self._agent[agent_id].remove(entry)
+                raise
             return Reservation(agent_id, session_id, usd, now, rid), None
 
     def settle(self, res: Reservation, actual_usd: float | None) -> None:
-        """Replace the reserved amount with the actual one (None keeps the estimate)."""
+        """Replace the reserved amount with the actual one (None keeps the estimate).
+
+        An actual figure that is not a finite, non-negative number (NaN, infinity, a
+        negative amount or a string from a misbehaving adapter) also keeps the estimate:
+        settling to it would erase spend and let an agent past its budget."""
         with self._lock:
             if res.settled:
                 return
             res.settled = True
-            if actual_usd is None:
+            if actual_usd is None or not _sane(actual_usd):
                 return
             delta = actual_usd - res.usd
             self._session[res.session_id] = max(0.0, self._session.get(res.session_id, 0.0) + delta)
