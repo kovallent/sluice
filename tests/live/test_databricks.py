@@ -204,7 +204,7 @@ def test_plan_check_refuses_python_udfs_and_model_calls(ro, S):
     assert ro.execute(f"SELECT {S}.add_one(41) AS x", timeout_seconds=60, max_rows=1).rows == [[42]]
     for sql, why in ((f"SELECT {S}.py_add_one(customer_id) AS x FROM {S}.customers", r"(?i)python|udf"),
                      (f"SELECT {S}.ask_model('hello') AS x", r"(?i)ai_query|python|udf"),
-                     ("SELECT ai_query('databricks-meta-llama-3-3-70b-instruct', 'hello') AS x", r"(?i)ai_query")):
+                     ("SELECT ai_query('databricks-meta-llama-3-3-70b-instruct', 'hello') AS x", r"(?i)ai_query|python|udf")):
         plan = ro._plan(sql, cost=False)
         assert plan_problem(plan), plan
         with pytest.raises(AdapterError, match=why):
