@@ -1,0 +1,76 @@
+name: Live Snowflake
+
+# Runs the Snowflake adapter against a real account prepared by
+# tests/live/snowflake/setup.sql. Credentials live in the `snowflake-live`
+# environment (secrets SNOWFLAKE_ACCOUNT and SNOWFLAKE_PRIVATE_KEY), never in the repo.
+# The account's resource monitor caps spend; a run uses well under one credit.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - src/stoplog/adapters/snowflake.py
+      - src/stoplog/adapters/base.py
+      - src/stoplog/cost.py
+      - src/stoplog/engine.py
+      - tests/live/conftest.py
+      - tests/live/test_snowflake.py
+      - tests/live/test_lexer_agreement.py
+      - tests/live/snowflake/**
+      - .github/workflows/live-snowflake.yml
+
+permissions:
+  contents: read
+
+# One run at a time against the shared account.
+concurrency:
+  group: live-snowflake
+  cancel-in-progress: false
+
+jobs:
+  snowflake:
+    name: live tests (Snowflake)
+    # Secrets are not available to pull requests from forks.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: snowflake-live
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install with all extras
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[all,dev]"
+      - name: Check the credentials are configured
+        env:
+          SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+          SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+        run: |
+          test -n "$SNOWFLAKE_ACCOUNT" || { echo "::error::SNOWFLAKE_ACCOUNT is not set in the snowflake-live environment"; exit 1; }
+          test -n "$SNOWFLAKE_PRIVATE_KEY" || { echo "::error::SNOWFLAKE_PRIVATE_KEY is not set in the snowflake-live environment"; exit 1; }
+      - name: Run the Snowflake live tests
+        env:
+          STOPLOG_LIVE: "1"
+          STOPLOG_LIVE_ENGINES: snowflake
+          STOPLOG_LIVE_REPORT_DIR: live-report
+          SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+          SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+        run: python -m pytest tests/live -rs -v --junitxml=junit.xml
+      - name: Report test count and check for skips
+        if: always()
+        run: python scripts/ci_test_report.py junit.xml --label "live (Snowflake)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: live-snowflake
+          path: |
+            junit.xml
+            live-report/
+          retention-days: 30

@@ -23,7 +23,7 @@ from sqlglot import exp
 from stoplog.ast_guard import analyze
 from stoplog.policy import Policy
 
-from .conftest import ENGINES
+from .conftest import CLOUD, ENGINES
 
 RULES = Policy.model_validate({"tables": {"block": ["users_pii"]}}).guard_rules()
 TAIL = ", 2 AS b"
@@ -95,7 +95,7 @@ def adapter_for(request):
 
 
 @pytest.mark.parametrize("probe", list(PROBES), ids=list(PROBES))
-@pytest.mark.parametrize("engine_name", ENGINES)
+@pytest.mark.parametrize("engine_name", ENGINES + CLOUD)
 def test_server_reads_the_probe_as_sqlglot_does_or_the_guard_blocks(adapter_for, engine_name, probe):
     sql = PROBES[probe] + (ORACLE_SUFFIX if engine_name == "oracle" else "")
     dialect = DIALECT.get(engine_name, engine_name)

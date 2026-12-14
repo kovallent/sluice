@@ -1,6 +1,10 @@
 """Fixtures for the live adapter tests: real Postgres, ClickHouse, Trino, MySQL,
 MariaDB, SQL Server, Oracle Free, StarRocks and Dremio servers started from
-tests/live/compose.yaml. No cloud account is needed.
+tests/live/compose.yaml, and, only when named, a real Snowflake account.
+
+Cloud engines (Snowflake) need an account and credentials, so they run only when
+STOPLOG_LIVE_ENGINES names them; otherwise their tests are deselected, not skipped.
+See tests/live/snowflake/README.md and .github/workflows/live-snowflake.yml.
 
 Set STOPLOG_LIVE=1 to run them. Without it every test here is skipped, and CI, which
 fails on any skip, always sets it and starts the containers first.
@@ -33,23 +37,31 @@ RO_PASSWORD = "stoplog-ro-pass"
 RW_PASSWORD = "stoplog-rw-pass"
 
 ALL_ENGINES = ["postgres", "clickhouse", "trino", "mysql", "mariadb", "sqlserver", "oracle", "starrocks", "dremio"]
+#: Need an account: run only when STOPLOG_LIVE_ENGINES names them.
+CLOUD_ENGINES = ["snowflake"]
 _selected = os.environ.get("STOPLOG_LIVE_ENGINES", "").strip()
-ENGINES = [e for e in ALL_ENGINES if not _selected or e in {x.strip() for x in _selected.split(",")}]
-if _selected and not ENGINES:
-    raise RuntimeError(f"STOPLOG_LIVE_ENGINES={_selected!r} names no known engine ({', '.join(ALL_ENGINES)})")
+_names = {x.strip() for x in _selected.split(",") if x.strip()}
+#: Self-hosted engines selected (the conformance suite's `engine` fixture runs on these).
+ENGINES = [e for e in ALL_ENGINES if not _selected or e in _names]
+#: Cloud engines selected.
+CLOUD = [e for e in CLOUD_ENGINES if e in _names]
+if _selected and not (ENGINES or CLOUD):
+    raise RuntimeError(f"STOPLOG_LIVE_ENGINES={_selected!r} names no known engine ({', '.join(ALL_ENGINES + CLOUD_ENGINES)})")
 
 
 def pytest_collection_modifyitems(config, items):
-    """Deselect tests that need an engine outside STOPLOG_LIVE_ENGINES."""
-    if not _selected:
-        return
+    """Deselect tests that need an engine outside STOPLOG_LIVE_ENGINES. Cloud engines
+    are deselected unless named, and a test whose engine list is empty is deselected
+    rather than left as an empty-parameter-set skip."""
+    known = ALL_ENGINES + CLOUD_ENGINES
     keep, drop = [], []
     for item in items:
         names = set(getattr(item, "fixturenames", ()))
         callspec = getattr(item, "callspec", None)
         params = {v for v in (callspec.params.values() if callspec else ()) if isinstance(v, str)}
-        wanted = {e for e in ALL_ENGINES if f"{e}_engine" in names or e in params}
-        if any(e not in ENGINES for e in wanted):
+        wanted = {e for e in known if f"{e}_engine" in names or e in params}
+        empty = any(str(m.kwargs.get("reason", "")).startswith("got empty parameter set") for m in item.iter_markers("skip"))
+        if empty or any(e not in ENGINES + CLOUD for e in wanted):
             drop.append(item)
         else:
             keep.append(item)
@@ -770,3 +782,72 @@ def dremio_engine() -> Engine:
 @pytest.fixture(params=ENGINES)
 def engine(request) -> Engine:
     return request.getfixturevalue(f"{request.param}_engine")
+
+
+# ---------------------------------------------------------------- Snowflake (cloud)
+
+
+@dataclass
+class SnowflakeEnv:
+    """A real Snowflake account prepared by tests/live/snowflake/setup.sql."""
+
+    make: Callable[..., Any]  # make(identity="ro"|"rw"|"nested"|"admin", **conf_overrides) -> SnowflakeAdapter
+    raw: Callable[..., Any]  # raw(role) -> a plain connector connection (secondary roles as the user's default)
+    scratch_count: Callable[[], int]
+    warehouse: str
+    capped_warehouse: str
+    database: str
+    schema: str
+
+
+@pytest.fixture(scope="session")
+def snowflake_engine(tmp_path_factory) -> SnowflakeEnv:
+    """Needs SNOWFLAKE_ACCOUNT and SNOWFLAKE_PRIVATE_KEY (PEM text) or
+    SNOWFLAKE_PRIVATE_KEY_FILE. Missing credentials are an error, not a skip: this
+    fixture only runs when STOPLOG_LIVE_ENGINES names snowflake."""
+    _require_live()
+    import snowflake.connector
+
+    from stoplog.adapters.snowflake import SnowflakeAdapter
+    from stoplog.config import SnowflakeConnection
+
+    account = os.environ.get("SNOWFLAKE_ACCOUNT", "").strip()
+    key_file = os.environ.get("SNOWFLAKE_PRIVATE_KEY_FILE", "").strip()
+    key_text = os.environ.get("SNOWFLAKE_PRIVATE_KEY", "")
+    if not account or not (key_file or key_text.strip()):
+        raise RuntimeError("Snowflake live tests need SNOWFLAKE_ACCOUNT and SNOWFLAKE_PRIVATE_KEY (or SNOWFLAKE_PRIVATE_KEY_FILE)")
+    if not key_file:
+        path = tmp_path_factory.mktemp("snowflake") / "key.p8"
+        path.touch(mode=0o600)
+        path.write_text(key_text.strip() + "\n")
+        key_file = str(path)
+    user = os.environ.get("SNOWFLAKE_USER", "STOPLOG_CI")
+    warehouse = os.environ.get("SNOWFLAKE_WAREHOUSE", "STOPLOG_WH")
+    capped = os.environ.get("SNOWFLAKE_CAPPED_WAREHOUSE", "STOPLOG_CAPPED_WH")
+    database, schema = "STOPLOG_TEST", "STOPLOG"
+    roles = {"ro": "STOPLOG_RO", "rw": "STOPLOG_RW", "nested": "STOPLOG_NESTED", "admin": "ACCOUNTADMIN"}
+
+    def make(identity: str = "ro", **kw):
+        conf = SnowflakeConnection.model_validate({
+            "type": "snowflake", "account": account, "user": user, "role": roles.get(identity, identity),
+            "warehouse": warehouse, "database": database, "schema": schema, "private_key_file": key_file,
+            "warehouse_size": "X-SMALL", **kw,
+        })
+        return SnowflakeAdapter.connect(conf)
+
+    def raw(role: str):
+        return snowflake.connector.connect(account=account, user=user, role=role, warehouse=warehouse,
+                                           database=database, schema=schema, private_key_file=key_file,
+                                           application="stoplog-tests")
+
+    def scratch_count() -> int:
+        conn = raw("STOPLOG_RW")
+        try:
+            cur = conn.cursor()
+            cur.execute("USE SECONDARY ROLES NONE")
+            cur.execute("SELECT COUNT(*) FROM STOPLOG_TEST.STOPLOG.SCRATCH")
+            return int(cur.fetchone()[0])
+        finally:
+            conn.close()
+
+    return SnowflakeEnv(make, raw, scratch_count, warehouse, capped, database, schema)

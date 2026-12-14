@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from stoplog.adapters.base import PreflightError
+from stoplog.adapters.base import AdapterError, PreflightError
 from stoplog.adapters.bigquery import BigQueryAdapter
 from stoplog.adapters.databricks import DatabricksAdapter, parse_explain_cost
 from stoplog.adapters.snowflake import SnowflakeAdapter
@@ -72,14 +72,28 @@ def sf_conf(**kw):
     return SnowflakeConnection.model_validate(base)
 
 
-def sf_adapter(responses, **kw):
+SF_SESSION = "SELECT CURRENT_SECONDARY_ROLES()"
+NO_SECONDARY = '{"roles":"","value":""}'
+
+
+def sf_adapter(responses, session=(NO_SECONDARY, "AGENT_RO"), **kw):
+    """A Snowflake adapter on fake connections. Each connection first answers the
+    adapter's session check (secondary roles, current role) with `session`."""
     conns: dict = {}
+    merged = {SF_SESSION: (["S", "R"], [session]), **responses}
 
     def connect(wh):
-        conns[wh] = FakeConn(responses, wh)
+        conns[wh] = FakeConn(merged, wh)
         return conns[wh]
 
     return SnowflakeAdapter(sf_conf(**kw), connect), conns
+
+
+def sf_log(conn):
+    """The statements a fake connection received after its session check."""
+    log = conn.log
+    assert log[0] == ("USE SECONDARY ROLES NONE", None) and log[1][0].startswith(SF_SESSION), log[:2]
+    return log[2:]
 
 
 SF_OK = {
@@ -99,11 +113,102 @@ def test_snowflake_preflight_accepts_read_only_role():
     assert ad.preflight() == []
 
 
-@pytest.mark.parametrize("role", ["ACCOUNTADMIN", "SYSADMIN", "SECURITYADMIN"])
-def test_snowflake_preflight_refuses_admin_roles(role):
-    ad, _ = sf_adapter({"SELECT CURRENT_ROLE()": (["R", "W"], [(role, "W")])}, role=role)
+@pytest.mark.parametrize("role", ["ACCOUNTADMIN", "SYSADMIN", "SECURITYADMIN", "accountadmin", '"ORGADMIN"'])
+def test_snowflake_preflight_refuses_admin_roles_before_connecting(role):
+    ad, conns = sf_adapter({}, role=role)
     with pytest.raises(PreflightError, match="admin"):
         ad.preflight()
+    assert conns == {}  # refused by name: no sign-in with an admin role at all
+
+
+def test_snowflake_preflight_refuses_admin_session_role():
+    ad, _ = sf_adapter({"SELECT CURRENT_ROLE()": (["R", "W"], [("ACCOUNTADMIN", "W")])})
+    with pytest.raises(PreflightError, match="admin"):
+        ad.preflight()
+
+
+def test_snowflake_every_connection_turns_secondary_roles_off():
+    ad, conns = sf_adapter(SF_OK)
+    ad.preflight()
+    ad.execute("SELECT 1", timeout_seconds=5, max_rows=1, warehouse="CAPPED")
+    for conn in conns.values():
+        sf_log(conn)  # USE SECONDARY ROLES NONE, then the check, before anything else
+
+
+@pytest.mark.parametrize("secondary", ['{"roles":"STOPLOG_RW","value":"STOPLOG_RW"}', '{"roles":"ALL","value":""}', "not json", None, "{}"])
+def test_snowflake_active_secondary_roles_fail_closed(secondary):
+    ad, _ = sf_adapter(SF_OK, session=(secondary, "AGENT_RO"))
+    with pytest.raises(AdapterError, match="fail-closed"):
+        ad.execute("SELECT 1", timeout_seconds=5, max_rows=1)
+    e = ad.estimate("SELECT 1")
+    assert not e.ok and "fail-closed" in e.error
+    with pytest.raises(PreflightError, match="fail-closed"):
+        ad.preflight()
+
+
+def test_snowflake_session_on_another_role_fails_closed():
+    ad, _ = sf_adapter(SF_OK, session=(NO_SECONDARY, "STOPLOG_RW"))
+    with pytest.raises(AdapterError, match="not AGENT_RO"):
+        ad.execute("SELECT 1", timeout_seconds=5, max_rows=1)
+
+
+def test_snowflake_secondary_roles_command_error_fails_closed():
+    ad, _ = sf_adapter({"USE SECONDARY ROLES": ([], RuntimeError("unsupported"))})
+    with pytest.raises(AdapterError, match="secondary roles"):
+        ad.execute("SELECT 1", timeout_seconds=5, max_rows=1)
+
+
+def test_snowflake_refuses_write_grants_on_public():
+    resp = dict(SF_OK)
+    resp['SHOW GRANTS TO ROLE "PUBLIC"'] = (["created_on", "privilege", "granted_on", "name"], [("x", "INSERT", "TABLE", "DB.S.LOG")])
+    ad, _ = sf_adapter(resp)
+    with pytest.raises(PreflightError, match="INSERT on TABLE DB.S.LOG"):
+        ad.preflight()
+
+
+def test_snowflake_refuses_write_grants_through_database_roles():
+    resp = dict(SF_OK)
+    resp['SHOW GRANTS TO ROLE "READER"'] = (["created_on", "privilege", "granted_on", "name"], [("x", "USAGE", "DATABASE_ROLE", "DB.WRITER")])
+    resp['SHOW GRANTS TO DATABASE ROLE "DB"."WRITER"'] = (["created_on", "privilege", "granted_on", "name"], [("x", "UPDATE", "TABLE", "DB.S.ORDERS")])
+    ad, _ = sf_adapter(resp)
+    with pytest.raises(PreflightError, match="UPDATE"):
+        ad.preflight()
+
+
+@pytest.mark.parametrize("priv", ["CREATE TABLE", "APPLY TAG", "MANAGE WAREHOUSES", "EXECUTE ALERT", "WRITE", "IMPORT SHARE", "OWNERSHIP"])
+def test_snowflake_refuses_other_write_privileges(priv):
+    resp = dict(SF_OK)
+    resp['SHOW GRANTS TO ROLE "READER"'] = (["created_on", "privilege", "granted_on", "name"], [("x", priv, "SCHEMA", "DB.S")])
+    ad, _ = sf_adapter(resp)
+    with pytest.raises(PreflightError, match=priv):
+        ad.preflight()
+
+
+@pytest.mark.parametrize("priv", ["SELECT", "USAGE", "IMPORTED PRIVILEGES", "MONITOR", "READ", "REFERENCE_USAGE"])
+def test_snowflake_accepts_read_privileges(priv):
+    resp = dict(SF_OK)
+    resp['SHOW GRANTS TO ROLE "READER"'] = (["created_on", "privilege", "granted_on", "name"], [("x", priv, "DATABASE", "DB")])
+    ad, _ = sf_adapter(resp)
+    assert ad.preflight() == []
+
+
+def test_snowflake_connection_per_thread():
+    import threading
+
+    opened: list = []
+
+    def connect(wh):
+        c = FakeConn({SF_SESSION: (["S", "R"], [(NO_SECONDARY, "AGENT_RO")])}, wh)
+        opened.append(c)
+        return c
+
+    ad = SnowflakeAdapter(sf_conf(), connect)
+    ad.estimate("SELECT 1")
+    ad.estimate("SELECT 2")
+    t = threading.Thread(target=lambda: ad.estimate("SELECT 3"))
+    t.start()
+    t.join()
+    assert len(opened) == 2  # one for this thread (reused), one for the other thread
 
 
 def test_snowflake_preflight_refuses_inherited_write_grants():
@@ -138,7 +243,7 @@ def test_snowflake_estimate_from_explain_json():
     assert e.details["partitions_assigned"] == 40 and e.details["bytes_accuracy"] == "upper_bound"
     # 200 GiB at 200 MiB/s per credit-hour on X-SMALL (1 credit/h): 1024 s ≈ 0.284 credits ≈ $0.85
     assert e.usd == pytest.approx(0.8533, rel=0.01)
-    assert conns[None].log[0][0] == "EXPLAIN USING JSON SELECT id FROM orders"
+    assert sf_log(conns[None])[0][0] == "EXPLAIN USING JSON SELECT id FROM orders"
 
 
 def test_snowflake_estimate_errors_are_failed_estimates():
@@ -150,7 +255,7 @@ def test_snowflake_estimate_errors_are_failed_estimates():
 def test_snowflake_execute_sets_timeout_tag_and_routes():
     ad, conns = sf_adapter({"SELECT id": (["ID"], [(1,), (2,), (3,)])})
     r = ad.execute("SELECT id FROM t LIMIT 2", timeout_seconds=45, max_rows=2, tags={"agent_id": "a1"})
-    log = conns[None].log
+    log = sf_log(conns[None])
     assert log[0] == ("ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = %s", (45,))
     assert log[1][0] == "ALTER SESSION SET QUERY_TAG = %s" and json.loads(log[1][1][0])["agent_id"] == "a1"
     assert r.rows == [[1], [2]] and r.truncated and r.query_id == "01abc"

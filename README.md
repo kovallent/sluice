@@ -130,7 +130,7 @@ The agent then re-sends the same SQL with `approval_id`. An approval is single-u
 
 Stoplog refuses to start with an over-privileged identity:
 
-- **Snowflake:** `role` is required (no default role). `ACCOUNTADMIN`, `SYSADMIN`, `SECURITYADMIN`, `USERADMIN` and `ORGADMIN` are refused, and so is any role that holds write, ownership or `CREATE` grants directly or through granted roles, unless `allow_write_grants: true`.
+- **Snowflake:** `role` is required (no default role). `ACCOUNTADMIN`, `SYSADMIN`, `SECURITYADMIN`, `USERADMIN` and `ORGADMIN` are refused, and so is any role that holds write, ownership or `CREATE` grants directly, through granted account, database or application roles, or through `PUBLIC`, unless `allow_write_grants: true`. Every connection runs `USE SECONDARY ROLES NONE` and checks it, because new Snowflake users default to `DEFAULT_SECONDARY_ROLES = ('ALL')`, which would let every other role granted to the user act alongside the read-only one.
 - **Databricks:** workspace admins are refused unless `allow_admin: true`.
 - **BigQuery:** IAM is not verified at startup; `stoplog doctor` warns. Use a service account with `roles/bigquery.dataViewer` and `roles/bigquery.jobUser`. The dry-run statement type must be `SELECT`.
 - **Postgres:** superusers and roles with `CREATEROLE`, `CREATEDB`, `REPLICATION` or `BYPASSRLS` are refused, and so are members of `pg_write_all_data`, the server-file and program roles, and any role with INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER, REFERENCES or MAINTAIN on a table, UPDATE on a sequence, or CREATE on a schema or the database, unless `allow_write_grants: true`. Every query also runs in a `READ ONLY` transaction.
