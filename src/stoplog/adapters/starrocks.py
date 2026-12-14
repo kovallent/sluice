@@ -67,6 +67,10 @@ def parse_explain_costs(text: str) -> dict:
         w = re.search(r"avgRowSize=([0-9.]+)", line)
         if w:
             cur["width"] = float(w.group(1))
+        r = re.search(r"partitionsRatio=(\d+)/(\d+),\s*tabletsRatio=(\d+)/(\d+)", line)
+        if r:
+            cur["partitions"] = (int(r.group(1)), int(r.group(2)))
+            cur["tablets"] = (int(r.group(3)), int(r.group(4)))
         c = re.search(r"\bcardinality:\s*([0-9.]+)", line)
         if c and cur["rows"] is None:
             cur["rows"] = float(c.group(1))
@@ -165,7 +169,7 @@ class StarRocksAdapter(Adapter):
         _, rows = self._run("EXPLAIN COSTS " + sql)
         return parse_explain_costs("\n".join(str(r[0]) for r in rows))
 
-    def _table_rows(self, sql: str) -> dict[str, float]:
+    def _table_rows(self, sql: str) -> tuple[dict[str, float], dict[str, list[str]]]:
         """Unfiltered row count of every table the query names, keyed by bare table name
         (EXPLAIN COSTS names a scan's table without its database). A scan's cardinality
         is counted after its predicates, but StarRocks reads the predicate columns of
@@ -175,6 +179,7 @@ class StarRocksAdapter(Adapter):
         from ..ast_guard import analyze
 
         out: dict[str, float] = {}
+        refs: dict[str, list[str]] = {}
         for t in analyze(sql, self.dialect).tables:
             if t.is_function or t.is_path:
                 continue
@@ -186,7 +191,53 @@ class StarRocksAdapter(Adapter):
                 raise ValueError(f"no row estimate for {'.'.join(parts)} (fail-closed)")
             key = t.name.lower()
             out[key] = max(out.get(key, 0.0), max(rows))
-        return out
+            refs.setdefault(key, []).append(ref)
+        return out, refs
+
+    def _unit_rows(self, ref: str, what: str) -> list[float]:
+        """Row counts of a table's partitions (``SHOW PARTITIONS``) or tablets (``SHOW
+        TABLET``, one per tablet across replicas). Raises when the listing is not
+        readable or has no row counts."""
+        cols, rows = self._run(f"SHOW {'PARTITIONS' if what == 'partitions' else 'TABLET'} FROM {ref}")
+        names = [str(c).lower() for c in cols]
+        if "rowcount" not in names:
+            raise ValueError(f"SHOW {what} has no RowCount")
+        rc = names.index("rowcount")
+        if what == "partitions":
+            return [float(r[rc] or 0) for r in rows]
+        tid = names.index("tabletid")
+        per: dict[str, float] = {}
+        for r in rows:
+            per[str(r[tid])] = max(per.get(str(r[tid]), 0.0), float(r[rc] or 0))
+        return list(per.values())
+
+    def _pruned_rows(self, refs: list[str], scan: dict, full: float) -> tuple[float, str]:
+        """An upper bound on the rows a scan reads after partition and tablet pruning.
+
+        The plan says how many partitions and tablets survive (``partitionsRatio``,
+        ``tabletsRatio``) but not which, so the bound is the sum of the largest that many
+        partitions (or tablets). Counts that add up to less than the table's row count
+        are stale (backends report them after a load), so the whole table is used then.
+        """
+        best, how = full, "table"
+        for what in ("tablets", "partitions"):
+            ratio = scan.get(what)
+            if not ratio or ratio[0] >= ratio[1]:
+                continue
+            try:
+                counts: list[float] = []
+                for ref in refs:  # same bare name in two databases: take the larger listing
+                    c = self._unit_rows(ref, what)
+                    if sum(c) > sum(counts):
+                        counts = c
+            except Exception:
+                continue
+            if len(counts) != ratio[1] or sum(counts) < full * 0.99:
+                continue  # not the listing the plan counted, or stale counts
+            bound = sum(sorted(counts, reverse=True)[: ratio[0]])
+            if bound < best:
+                best, how = bound, f"largest {ratio[0]} of {ratio[1]} {what}"
+        return best, how
 
     # ------------------------------------------------------------------
     def preflight(self) -> list[str]:
@@ -236,7 +287,7 @@ class StarRocksAdapter(Adapter):
         except Exception as e:
             return CostEstimate.failed("starrocks.explain_costs", f"{type(e).__name__}: {str(e)[:300]}")
         try:
-            table_rows = self._table_rows(sql) if plan["scans"] else {}
+            table_rows, table_refs = self._table_rows(sql) if plan["scans"] else ({}, {})
         except Exception as e:
             return CostEstimate.failed("starrocks.explain_costs", f"could not size the scanned tables: {type(e).__name__}: {str(e)[:300]}")
         total = 0
@@ -254,12 +305,13 @@ class StarRocksAdapter(Adapter):
             full = table_rows.get(name)
             if full is None and s["node"].endswith("OlapScanNode"):
                 return CostEstimate.failed("starrocks.explain_costs", f"scan {s['node']} on {s['table']} is not a table the query names (fail-closed)")
-            rows = max(s["rows"], full or 0.0)
+            pruned, bound = (full, "table") if full is None else self._pruned_rows(table_refs.get(name, []), s, full)
+            rows = max(s["rows"], pruned or 0.0)
             # Plus one null-flag byte per column read (measured live: BytesRead counts them).
             width = max(s["width"], 1.0) + (s["columns"] or max(1, int(s["width"])))
             b = math.ceil(rows * width * 1.01)  # + page and header bytes (measured: +0.01%)
             total += b
-            scans.append({**s, "table_rows": full, "bytes": b})
+            scans.append({**s, "table_rows": full, "rows_bound": bound, "bytes": b})
         writes = [k for k in plan["sinks"] if k != "RESULT SINK"]
         return CostEstimate(
             bytes=total,
