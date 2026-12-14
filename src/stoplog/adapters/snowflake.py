@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 from typing import Any, Callable
@@ -261,6 +262,7 @@ class SnowflakeAdapter(Adapter):
             p_total = int(gs.get("partitionsTotal") or 0)
             p_assigned = int(gs.get("partitionsAssigned") or 0)
             nbytes, factor = _pruned_scan_bytes(assigned, p_assigned, p_total, self.conf.pruned_scan_factor)
+            nbytes = math.ceil(nbytes * self.conf.scan_overhead_factor)
             usd, details = snowflake_usd(
                 nbytes,
                 warehouse_size=self.conf.warehouse_size,
@@ -274,10 +276,12 @@ class SnowflakeAdapter(Adapter):
             partitions_assigned=gs.get("partitionsAssigned"),
             bytes_assigned=assigned,
             pruned_scan_factor=factor,
+            scan_overhead_factor=self.conf.scan_overhead_factor,
             bytes_accuracy="planner_estimate",
             note=("bytes = bytesAssigned (micro-partitions left after compile-time pruning, all columns) times "
-                  "pruned_scan_factor when pruning skipped partitions, capped at the whole table; live, range "
-                  "filters scanned up to 4x bytesAssigned. Credits are a heuristic from warehouse size."),
+                  "scan_overhead_factor (and pruned_scan_factor, default 1, when pruning skipped partitions); live, "
+                  "every TableScan read only assigned partitions and at most 0.22% over bytesAssigned. "
+                  "Credits are a heuristic from warehouse size."),
         )
         return CostEstimate(bytes=nbytes, usd=usd, accuracy="heuristic", source="snowflake.explain", details=details)
 

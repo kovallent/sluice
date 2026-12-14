@@ -372,8 +372,11 @@ def test_cost_estimate_accuracy(ro):
     timed = [x for x in rows if x["throughput_bytes_per_s"]]
     summary = {
         "queries": len(rows),
-        "raw_bytes_assigned_held": sum(1 for x in rows if x["scanned_bytes"] <= x["bytes_assigned"] * 1.05 + 1024**2),
-        "upper_bound_held": sum(1 for x in rows if x["scanned_bytes"] <= x["estimated_bytes"] * 1.05 + 1024**2),
+        "operator_bytes_within_estimate": sum(1 for x in rows if x["operator_bytes_scanned"] <= x["estimated_bytes"]),
+        "operator_partitions_within_assigned": sum(1 for x in rows if x["operator_partitions_scanned"] <= (x["partitions_assigned"] or 0)),
+        "history_bytes_within_estimate": sum(1 for x in rows if x["scanned_bytes"] <= x["estimated_bytes"]),
+        "max_history_over_estimate": max(round(x["scanned_bytes"] / x["estimated_bytes"], 3) for x in rows if x["estimated_bytes"]),
+        "median_operator_over_estimate": sorted(round(x["operator_bytes_scanned"] / x["estimated_bytes"], 4) for x in rows if x["estimated_bytes"])[len(rows) // 2],
         "median_bytes_ratio": sorted(x["bytes_ratio"] for x in rows if x["bytes_ratio"] is not None)[len(rows) // 2],
         "median_throughput_bytes_per_s": sorted(x["throughput_bytes_per_s"] for x in timed)[len(timed) // 2] if timed else None,
         "configured_throughput_bytes_per_s": ro.conf.scan_bytes_per_second_per_credit,
@@ -398,11 +401,15 @@ def test_cost_estimate_accuracy(ro):
     print(json.dumps(summary, indent=2))
     for x in rows:
         print(json.dumps({k: v for k, v in x.items() if k != "plan_global_stats"}, default=str))
-    # First live runs, 2026-12-14: full scans and equality filters scanned within 0.1% of
-    # bytesAssigned, but date ranges on ORDERS scanned 3.4x to 4.0x more. The adapter
-    # widens pruned scans by pruned_scan_factor; check that covers every query.
-    over = [x["name"] for x in rows if x["scanned_bytes"] > x["estimated_bytes"] * 1.05 + 1024**2]
-    assert not over, f"scanned more than the widened estimate: {over}"
+    # Live, 2026-12-14: every TableScan read exactly the partitions compile-time pruning
+    # assigned and at most 0.22% more bytes than bytesAssigned, while QUERY_HISTORY's
+    # BYTES_SCANNED reported up to 4.2x on range filters (more than the table holds).
+    # The estimate bounds what the scans read; QUERY_HISTORY's figure is reported.
+    over = [x["name"] for x in rows if x["operator_bytes_scanned"] > x["estimated_bytes"]]
+    assert not over, f"a table scan read more than the estimate: {over}"
+    extra = [x["name"] for x in rows if x["operator_partitions_scanned"] > (x["partitions_assigned"] or 0)]
+    assert not extra, f"a table scan read partitions that compile-time pruning did not assign: {extra}"
+    assert all(x["history_query_text_matches"] for x in rows)
     under = [x["name"] for x in rows if x["estimated_usd"] < x["actual_usd_marginal"]]
     assert not under, f"estimated USD below the marginal compute actually used: {under}"
     assert all(str(x["warehouse_size"]).upper().replace("-", "") == "XSMALL" for x in rows), [x["warehouse_size"] for x in rows]
@@ -449,8 +456,10 @@ def test_range_scan_probe(ro):
     """Diagnostic for the range-filter gap (live: a one-week range scanned 4x
     bytesAssigned). For each probe, records EXPLAIN's GlobalStats, the TableScan
     operator's own partitions and bytes, and QUERY_HISTORY's BYTES_SCANNED, to
-    $STOPLOG_LIVE_REPORT_DIR/snowflake-range-probe.json. Asserts only that the
-    estimate (with pruned_scan_factor) still covers every scan."""
+    $STOPLOG_LIVE_REPORT_DIR/snowflake-range-probe.json. Asserts that each TableScan
+    read no more partitions than EXPLAIN assigned and no more bytes than the
+    estimate; QUERY_HISTORY's figure is recorded but not asserted (it over-reports
+    range scans, up to above the whole table)."""
     ro._query("ALTER SESSION SET USE_CACHED_RESULT = FALSE")
     rows = []
     for name, sql in RANGE_PROBES.items():
@@ -475,5 +484,8 @@ def test_range_scan_probe(ro):
                         f"{int(x['global_stats'].get('bytesAssigned', 0)) / 1e6:.1f} | {sc.get('partitions_scanned')}/{sc.get('partitions_total')} | "
                         f"{(sc.get('bytes_scanned') or 0) / 1e6:.1f} | {x['history_bytes_scanned'] / 1e6:.1f} |\n")
     print(json.dumps(rows, indent=2, default=str))
-    over = [x["name"] for x in rows if x["history_bytes_scanned"] > x["estimated_bytes"] * 1.05 + 1024**2]
-    assert not over, over
+    over = [x["name"] for x in rows if sum(int(s.get("bytes_scanned") or 0) for s in x["table_scans"]) > x["estimated_bytes"]]
+    assert not over, f"a table scan read more than the estimate: {over}"
+    extra = [x["name"] for x in rows
+             if sum(int(s.get("partitions_scanned") or 0) for s in x["table_scans"]) > int(x["global_stats"].get("partitionsAssigned") or 0)]
+    assert not extra, f"a table scan read partitions that compile-time pruning did not assign: {extra}"

@@ -8,6 +8,7 @@ not prove behaviour against a live warehouse; see docs/TESTING.md.
 from __future__ import annotations
 
 import json
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -241,11 +242,15 @@ def test_snowflake_estimate_from_explain_json():
     ad, conns = sf_adapter({"EXPLAIN USING JSON": (["plan"], [(json.dumps(plan),)])})
     e = ad.estimate("SELECT id FROM orders")
     assert e.ok and e.source == "snowflake.explain" and e.accuracy == "heuristic"
-    # 40 of 1000 partitions assigned: pruning happened, so bytes are widened 4x.
-    assert e.bytes == 800 * 1024**3 and e.details["bytes_assigned"] == 200 * 1024**3 and e.details["pruned_scan_factor"] == 4.0
+    # 40 of 1000 partitions assigned: bytesAssigned plus the 1% scan overhead, no pruning margin by default.
+    assert e.bytes == math.ceil(200 * 1024**3 * 1.01) and e.details["bytes_assigned"] == 200 * 1024**3
+    assert e.details["pruned_scan_factor"] == 1.0 and e.details["scan_overhead_factor"] == 1.01
     assert e.details["partitions_assigned"] == 40 and e.details["bytes_accuracy"] == "planner_estimate"
-    # 800 GiB at 512 MiB/s per credit-hour on X-SMALL (1 credit/h): 1600 s ≈ 0.444 credits ≈ $1.33
-    assert e.usd == pytest.approx(1.3333, rel=0.01)
+    # 202 GiB at 512 MiB/s per credit-hour on X-SMALL (1 credit/h): 404 s ≈ 0.112 credits ≈ $0.34
+    assert e.usd == pytest.approx(0.3367, rel=0.01)
+    # The old 4x margin is still available as an option.
+    ad4, _ = sf_adapter({"EXPLAIN USING JSON": (["plan"], [(json.dumps(plan),)])}, pruned_scan_factor=4.0)
+    assert ad4.estimate("SELECT id FROM orders").bytes == math.ceil(800 * 1024**3 * 1.01)
     assert sf_log(conns[None])[0][0] == "EXPLAIN USING JSON SELECT id FROM orders"
 
 
