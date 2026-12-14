@@ -253,6 +253,11 @@ def test_estimate_reads_the_real_warehouse(snowflake_engine, ro):
     if report:
         Path(report).mkdir(parents=True, exist_ok=True)
         (Path(report) / "snowflake-warehouses.json").write_text(json.dumps({"default": d, "routed": routed.details["routed"]}, indent=2, default=str))
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write("\n### Snowflake warehouses as priced\n\n| warehouse | type | size | generation | credit multiplier |\n|---|---|---|---|---|\n")
+            for w in (d, routed.details["routed"]):
+                f.write(f"| {w['warehouse']} | {w['warehouse_type']} | {w['actual_size']} | {w['generation']} | {w['credit_multiplier']} |\n")
 
 
 ADAPTIVE_WH = os.environ.get("SNOWFLAKE_ADAPTIVE_WAREHOUSE", "STOPLOG_ADAPTIVE_WH")
