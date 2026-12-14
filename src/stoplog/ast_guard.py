@@ -115,6 +115,17 @@ _EXECUTABLE_COMMENTS: dict[str, tuple[re.Pattern[str], str]] = {
 }
 
 
+#: A block comment that opens another one before it closes. Postgres, SQL Server and
+#: ClickHouse nest comments and sqlglot does too, but Dremio (and others) end the comment
+#: at the first ``*/``, so the rest runs on the server while sqlglot still reads it as a
+#: comment. Agents never need nested comments; any ``/*`` inside a comment blocks.
+_NESTED_COMMENT = re.compile(r"/\*(?:(?!\*/).)*?/\*", re.S)
+
+#: SQL Server table hints that only relax locking. Every other table hint (UPDLOCK,
+#: XLOCK, HOLDLOCK, TABLOCKX, INDEX(...), ...) is blocked, like SELECT ... FOR UPDATE.
+_SAFE_TABLE_HINTS = {"nolock", "readuncommitted", "readcommitted", "noexpand"}
+
+
 @dataclass(frozen=True)
 class TableRef:
     """A table read by the query, as written (catalog/db may be empty)."""
@@ -248,6 +259,17 @@ def _function_name(f: exp.Func) -> str:
     if isinstance(f, exp.Anonymous):
         return _norm(str(f.this))
     return _norm(f.sql_name())
+
+
+def _qualified_function_name(f: exp.Func) -> str | None:
+    """`pkg.func` for a package- or schema-qualified call such as Oracle's
+    ``SYS.DBMS_XMLGEN.GETXML(...)`` (sqlglot parses it as Dot(SYS.DBMS_XMLGEN, GETXML)),
+    so block lists can name the package. None for an unqualified call."""
+    parent = f.parent
+    if isinstance(parent, exp.Dot) and parent.expression is f and not isinstance(parent.this, exp.Func):
+        prefix = parent.this.sql(dialect="").replace('"', "").replace("`", "").replace("[", "").replace("]", "")
+        return _norm(f"{prefix}.{_function_name(f)}")
+    return None
 
 
 def _statement_kind(root: exp.Expression) -> str:
@@ -389,6 +411,12 @@ def analyze(sql: str, dialect: str, rules: GuardRules | None = None) -> Analysis
     lexical = _EXECUTABLE_COMMENTS.get(_norm(dialect))
     if lexical and lexical[0].search(sql):
         a.block("executable_comment", lexical[1])
+    if _NESTED_COMMENT.search(sql):
+        a.block(
+            "nested_comment",
+            "A block comment opens another comment before it closes. Engines disagree on where such a comment "
+            "ends, so the server could run text the guard read as a comment; not allowed.",
+        )
     try:
         statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
     except SqlglotError as e:
@@ -436,6 +464,19 @@ def _analyze_statement(root: exp.Expression, a: Analysis, rules: GuardRules) -> 
             a.block("session_variable", "Assigning to a session or user variable changes session state; not allowed.")
         if isinstance(node, exp.Hint) and _norm(a.dialect) in _MYSQL_FAMILY:
             a.block("executable_comment", "Optimizer hints are not allowed (they can lift the time limit).")
+        # SQL Server OPTION (...) query hints (MAXDOP, QUERYTRACEON, USE HINT, ...) change how
+        # the server runs the query, beyond what the estimate planned.
+        if isinstance(node, exp.Query) and node.args.get("options"):
+            a.block("query_hint", "OPTION (...) query hints are not allowed; they change how the server runs the query.")
+        if isinstance(node, exp.WithTableHint):
+            names = {_norm(e.name if isinstance(e, (exp.Var, exp.Identifier, exp.Column)) else e.sql()) for e in node.expressions}
+            unsafe = sorted(n for n in names if n not in _SAFE_TABLE_HINTS)
+            if unsafe:
+                a.block("table_hint", f"Table hints {', '.join(unsafe)} take locks or force plans; not allowed.")
+        # Oracle and Snowflake `seq.NEXTVAL` advances a sequence: a write that no
+        # read-only transaction stops and no rollback undoes.
+        if isinstance(node, exp.Column) and node.table and _norm(node.name) == "nextval":
+            a.block("sequence_write", f"'{node.sql()}' advances a sequence (a write); not allowed.")
 
     for kind in sorted(a.kinds):
         if kind == "unknown":
@@ -470,6 +511,11 @@ def _analyze_statement(root: exp.Expression, a: Analysis, rules: GuardRules) -> 
     for t, _scope in table_nodes:
         ref = _table_ref(t)
         a.tables.append(ref)
+        if "@" in ref.name and not ref.is_function:
+            # Oracle `users_pii@remote_link`: a table on another database, which the
+            # table rules cannot see (the link may even point back at this one).
+            a.block("remote_table", f"'{ref.name}' reads through a database link; not allowed.")
+            continue
         if ref.is_path:
             a.block("file_access", f"Reading files directly ('{ref.name}') is not allowed.")
             continue
@@ -511,9 +557,12 @@ def _analyze_statement(root: exp.Expression, a: Analysis, rules: GuardRules) -> 
         if isinstance(f, exp.Table):
             continue
         name = _function_name(f)
-        a.functions.add(name)
-        if any(fnmatch.fnmatchcase(name, _norm(p)) for p in rules.function_block):
-            a.block("function_blocked", f"Function '{name}' is blocked by policy.")
+        qualified = _qualified_function_name(f)
+        a.functions.add(qualified or name)
+        for n in filter(None, (name, qualified)):
+            if any(fnmatch.fnmatchcase(n, _norm(p)) for p in rules.function_block):
+                a.block("function_blocked", f"Function '{qualified or name}' is blocked by policy.")
+                break
 
     # 4. Per-scope checks: columns, stars, cartesian joins, required filters.
     if scopes is not None:

@@ -1,8 +1,14 @@
-"""Fixtures for the live adapter tests: real Postgres, ClickHouse, Trino, MySQL and
-MariaDB servers started from tests/live/compose.yaml. No cloud account is needed.
+"""Fixtures for the live adapter tests: real Postgres, ClickHouse, Trino, MySQL,
+MariaDB, SQL Server, Oracle Free, StarRocks and Dremio servers started from
+tests/live/compose.yaml. No cloud account is needed.
 
 Set STOPLOG_LIVE=1 to run them. Without it every test here is skipped, and CI, which
 fails on any skip, always sets it and starts the containers first.
+
+STOPLOG_LIVE_ENGINES (comma-separated, default: all) picks the engines. Tests for the
+other engines are deselected, not skipped. CI runs the light engines on every Python
+version and the heavy ones (SQL Server, Oracle, StarRocks, Dremio: about 19 GB of
+images) in a job of their own.
 
 Each engine fixture seeds a `stoplog_test` schema with the same small model (orders,
 customers, users_pii, scratch) and creates three identities:
@@ -26,7 +32,30 @@ ADMIN_PASSWORD = "stoplog-admin"
 RO_PASSWORD = "stoplog-ro-pass"
 RW_PASSWORD = "stoplog-rw-pass"
 
-ENGINES = ["postgres", "clickhouse", "trino", "mysql", "mariadb"]
+ALL_ENGINES = ["postgres", "clickhouse", "trino", "mysql", "mariadb", "sqlserver", "oracle", "starrocks", "dremio"]
+_selected = os.environ.get("STOPLOG_LIVE_ENGINES", "").strip()
+ENGINES = [e for e in ALL_ENGINES if not _selected or e in {x.strip() for x in _selected.split(",")}]
+if _selected and not ENGINES:
+    raise RuntimeError(f"STOPLOG_LIVE_ENGINES={_selected!r} names no known engine ({', '.join(ALL_ENGINES)})")
+
+
+def pytest_collection_modifyitems(config, items):
+    """Deselect tests that need an engine outside STOPLOG_LIVE_ENGINES."""
+    if not _selected:
+        return
+    keep, drop = [], []
+    for item in items:
+        names = set(getattr(item, "fixturenames", ()))
+        callspec = getattr(item, "callspec", None)
+        params = {v for v in (callspec.params.values() if callspec else ()) if isinstance(v, str)}
+        wanted = {e for e in ALL_ENGINES if f"{e}_engine" in names or e in params}
+        if any(e not in ENGINES for e in wanted):
+            drop.append(item)
+        else:
+            keep.append(item)
+    if drop:
+        config.hook.pytest_deselected(items=drop)
+        items[:] = keep
 
 
 def _require_live() -> None:
@@ -54,6 +83,7 @@ class Engine:
     make: Callable[..., Any]  # make(identity="ro"|"rw"|"admin", **conf_overrides) -> Adapter
     scratch_count: Callable[[], int]  # rows in the scratch table, read as admin
     sql: dict[str, str] = field(default_factory=dict)
+    debug: Callable[[], str] | None = None  # engine state printed when a shared test fails
 
 
 # ---------------------------------------------------------------- Postgres
@@ -328,6 +358,413 @@ def mysql_engine() -> Engine:
 @pytest.fixture(scope="session")
 def mariadb_engine() -> Engine:
     return _mysql_engine("mariadb", "STOPLOG_LIVE_MARIADB_PORT", "13307")
+
+
+# ---------------------------------------------------------------- SQL Server
+
+
+MSSQL_ADMIN_PASSWORD = "Stoplog-admin1"  # SQL Server enforces a complex sa password
+
+
+@pytest.fixture(scope="session")
+def sqlserver_engine() -> Engine:
+    _require_live()
+    import mssql_python
+
+    from stoplog.adapters.sqlserver import SQLServerAdapter
+    from stoplog.config import SQLServerConnection
+
+    port = int(os.environ.get("STOPLOG_LIVE_MSSQL_PORT", "11433"))
+
+    def admin(db: str = "master"):
+        return mssql_python.connect(
+            f"Server={HOST},{port};UID=sa;PWD={MSSQL_ADMIN_PASSWORD};Database={db};Encrypt=yes;TrustServerCertificate=yes",
+            autocommit=True,
+        )
+
+    conn = _wait(admin, "sqlserver", timeout=180)
+    cur = conn.cursor()
+    cur.execute("IF DB_ID('stoplog') IS NOT NULL BEGIN ALTER DATABASE stoplog SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE stoplog END")
+    cur.execute("CREATE DATABASE stoplog")
+    for login in ("stoplog_ro", "stoplog_rw"):
+        cur.execute(f"IF SUSER_ID('{login}') IS NOT NULL DROP LOGIN {login}")
+    cur.execute(f"CREATE LOGIN stoplog_ro WITH PASSWORD = '{RO_PASSWORD}', CHECK_POLICY = OFF")
+    cur.execute(f"CREATE LOGIN stoplog_rw WITH PASSWORD = '{RW_PASSWORD}', CHECK_POLICY = OFF")
+    conn.close()
+    conn = admin("stoplog")
+    cur = conn.cursor()
+    for stmt in [
+        "CREATE SCHEMA stoplog_test",
+        "CREATE TABLE stoplog_test.orders (id INT PRIMARY KEY, customer_id INT, amount DECIMAL(10,2), order_date DATE)",
+        "WITH n AS (SELECT TOP 200000 ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS g FROM sys.all_objects a CROSS JOIN sys.all_objects b) "
+        "INSERT INTO stoplog_test.orders SELECT g, g % 100, g % 977, DATEADD(day, g % 300, '2026-01-01') FROM n",
+        "CREATE TABLE stoplog_test.customers (customer_id INT PRIMARY KEY, name NVARCHAR(50), email NVARCHAR(100))",
+        "INSERT INTO stoplog_test.customers SELECT id, CONCAT('name ', id), CONCAT('c', id, '@example.com') FROM stoplog_test.orders WHERE id <= 100",
+        "CREATE TABLE stoplog_test.users_pii (customer_id INT PRIMARY KEY, ssn CHAR(9))",
+        "INSERT INTO stoplog_test.users_pii SELECT id, RIGHT('000000000' + CAST(id AS VARCHAR(9)), 9) FROM stoplog_test.orders WHERE id <= 100",
+        "CREATE TABLE stoplog_test.scratch (x INT)",
+        "CREATE SEQUENCE stoplog_test.seq START WITH 1",
+        "UPDATE STATISTICS stoplog_test.orders", "UPDATE STATISTICS stoplog_test.customers",
+        "CREATE USER stoplog_ro FOR LOGIN stoplog_ro WITH DEFAULT_SCHEMA = stoplog_test",
+        "CREATE USER stoplog_rw FOR LOGIN stoplog_rw WITH DEFAULT_SCHEMA = stoplog_test",
+        "ALTER ROLE db_datareader ADD MEMBER stoplog_ro", "GRANT SHOWPLAN TO stoplog_ro",
+        "ALTER ROLE db_datareader ADD MEMBER stoplog_rw", "ALTER ROLE db_datawriter ADD MEMBER stoplog_rw", "GRANT SHOWPLAN TO stoplog_rw",
+        "GRANT UPDATE ON stoplog_test.seq TO stoplog_rw",
+    ]:
+        cur.execute(stmt)
+    conn.close()
+
+    users = {"admin": ("sa", MSSQL_ADMIN_PASSWORD), "ro": ("stoplog_ro", RO_PASSWORD), "rw": ("stoplog_rw", RW_PASSWORD)}
+
+    def make(identity: str = "ro", **kw):
+        user, pw = users[identity]
+        conf = SQLServerConnection.model_validate({
+            "type": "sqlserver", "host": HOST, "port": port, "database": "stoplog", "user": user, "password": pw,
+            "schema": "stoplog_test", "trust_server_certificate": True, **kw,
+        })
+        return SQLServerAdapter.connect(conf)
+
+    def scratch_count() -> int:
+        c = admin("stoplog")
+        try:
+            cur = c.cursor()
+            cur.execute("SELECT count(*) FROM stoplog_test.scratch")
+            return int(cur.fetchone()[0])
+        finally:
+            c.close()
+
+    return Engine("sqlserver", make, scratch_count, {
+        "big": "SELECT * FROM stoplog_test.orders",
+        "small": "SELECT * FROM stoplog_test.customers",
+        "many": "SELECT id FROM stoplog_test.orders",
+        "slow": "SELECT count(*) FROM stoplog_test.orders a, stoplog_test.orders b WHERE a.amount + b.amount > 3000",
+        "write": "INSERT INTO stoplog_test.scratch VALUES (1)",
+        "bad": "SELECT FROM WHERE nope",
+        "table": "stoplog_test.orders",
+        "governed_ok": "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
+        "governed_blocked": "SELECT ssn FROM users_pii",
+    })
+
+
+# ---------------------------------------------------------------- Oracle
+
+
+@pytest.fixture(scope="session")
+def oracle_engine() -> Engine:
+    _require_live()
+    import oracledb
+
+    from stoplog.adapters.oracle import OracleAdapter
+    from stoplog.config import OracleConnection
+
+    port = int(os.environ.get("STOPLOG_LIVE_ORACLE_PORT", "11521"))
+    dsn = f"{HOST}:{port}/FREEPDB1"
+
+    def admin():
+        return oracledb.connect(user="system", password=ADMIN_PASSWORD, dsn=dsn)
+
+    conn = _wait(admin, "oracle", timeout=300)
+    cur = conn.cursor()
+    for user in ("stoplog_test", "stoplog_ro", "stoplog_rw"):
+        cur.execute("SELECT count(*) FROM all_users WHERE username = :u", {"u": user.upper()})
+        if cur.fetchone()[0]:
+            cur.execute(f"DROP USER {user} CASCADE")
+    for stmt in [
+        "CREATE USER stoplog_test NO AUTHENTICATION QUOTA UNLIMITED ON users",
+        "CREATE TABLE stoplog_test.orders (id NUMBER PRIMARY KEY, customer_id NUMBER, amount NUMBER(10,2), order_date DATE)",
+        "INSERT INTO stoplog_test.orders SELECT level, MOD(level, 100), MOD(level, 977), DATE '2026-01-01' + MOD(level, 300) FROM dual CONNECT BY level <= 200000",
+        "CREATE TABLE stoplog_test.customers AS SELECT id AS customer_id, 'name ' || id AS name, 'c' || id || '@example.com' AS email FROM stoplog_test.orders WHERE id <= 100",
+        "CREATE TABLE stoplog_test.users_pii AS SELECT id AS customer_id, LPAD(id, 9, '0') AS ssn FROM stoplog_test.orders WHERE id <= 100",
+        "CREATE TABLE stoplog_test.scratch (x NUMBER)",
+        "CREATE SEQUENCE stoplog_test.seq",
+        "BEGIN DBMS_STATS.GATHER_SCHEMA_STATS('STOPLOG_TEST'); END;",
+        f'CREATE USER stoplog_ro IDENTIFIED BY "{RO_PASSWORD}"',
+        f'CREATE USER stoplog_rw IDENTIFIED BY "{RW_PASSWORD}" QUOTA 10M ON users',
+        "GRANT CREATE SESSION TO stoplog_ro",
+        "GRANT CREATE SESSION, CREATE TABLE TO stoplog_rw",
+        *[f"GRANT SELECT ON stoplog_test.{t} TO stoplog_ro" for t in ("orders", "customers", "users_pii", "scratch")],
+        *[f"GRANT SELECT ON stoplog_test.{t} TO stoplog_rw" for t in ("orders", "customers", "users_pii")],
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON stoplog_test.scratch TO stoplog_rw",
+        "GRANT SELECT ON stoplog_test.seq TO stoplog_rw",
+    ]:
+        cur.execute(stmt)
+    conn.commit()
+    conn.close()
+
+    users = {"admin": ("system", ADMIN_PASSWORD), "ro": ("stoplog_ro", RO_PASSWORD), "rw": ("stoplog_rw", RW_PASSWORD)}
+
+    def make(identity: str = "ro", **kw):
+        user, pw = users[identity]
+        conf = OracleConnection.model_validate({
+            "type": "oracle", "host": HOST, "port": port, "service_name": "FREEPDB1", "user": user, "password": pw,
+            "schema": "stoplog_test", **kw,
+        })
+        return OracleAdapter.connect(conf)
+
+    def scratch_count() -> int:
+        c = admin()
+        try:
+            cur = c.cursor()
+            cur.execute("SELECT count(*) FROM stoplog_test.scratch")
+            return int(cur.fetchone()[0])
+        finally:
+            c.close()
+
+    return Engine("oracle", make, scratch_count, {
+        "big": "SELECT * FROM stoplog_test.orders",
+        "small": "SELECT * FROM stoplog_test.customers",
+        "many": "SELECT id FROM stoplog_test.orders",
+        "slow": "SELECT count(*) FROM stoplog_test.orders a, stoplog_test.orders b WHERE a.amount + b.amount > 3000",
+        "write": "INSERT INTO stoplog_test.scratch VALUES (1)",
+        "bad": "SELECT FROM WHERE nope",
+        "table": "stoplog_test.orders",
+        "governed_ok": "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
+        "governed_blocked": "SELECT ssn FROM users_pii",
+    })
+
+
+# ---------------------------------------------------------------- StarRocks
+
+
+@pytest.fixture(scope="session")
+def starrocks_engine() -> Engine:
+    _require_live()
+    import pymysql
+
+    from stoplog.adapters.starrocks import StarRocksAdapter
+    from stoplog.config import StarRocksConnection
+
+    port = int(os.environ.get("STOPLOG_LIVE_STARROCKS_PORT", "19030"))
+
+    def admin():
+        return pymysql.connect(host=HOST, port=port, user="root", password="", autocommit=True)
+
+    def backend_alive():
+        c = admin()
+        try:
+            cur = c.cursor()
+            cur.execute("SHOW BACKENDS")
+            cols = [d[0] for d in cur.description]
+            rows = cur.fetchall()
+            if not rows or str(rows[0][cols.index("Alive")]).lower() != "true":
+                raise RuntimeError("no live backend yet")
+            return True
+        finally:
+            c.close()
+
+    _wait(backend_alive, "starrocks", timeout=300)
+    conn = admin()
+    cur = conn.cursor()
+    props = "PROPERTIES('replication_num' = '1')"
+    for stmt in [
+        "DROP DATABASE IF EXISTS stoplog_test FORCE",
+        "CREATE DATABASE stoplog_test",
+        f"CREATE TABLE stoplog_test.orders (id INT, customer_id INT, amount DECIMAL(10,2), order_date DATE) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 4 {props}",
+        "INSERT INTO stoplog_test.orders SELECT generate_series, generate_series % 100, generate_series % 977, date_add('2026-01-01', generate_series % 300) "
+        "FROM TABLE(generate_series(1, 200000))",
+        f"CREATE TABLE stoplog_test.customers (customer_id INT, name VARCHAR(50), email VARCHAR(100)) DUPLICATE KEY(customer_id) DISTRIBUTED BY HASH(customer_id) BUCKETS 1 {props}",
+        "INSERT INTO stoplog_test.customers SELECT id, concat('name ', id), concat('c', id, '@example.com') FROM stoplog_test.orders WHERE id <= 100",
+        f"CREATE TABLE stoplog_test.users_pii (customer_id INT, ssn VARCHAR(9)) DUPLICATE KEY(customer_id) DISTRIBUTED BY HASH(customer_id) BUCKETS 1 {props}",
+        "INSERT INTO stoplog_test.users_pii SELECT id, lpad(CAST(id AS VARCHAR), 9, '0') FROM stoplog_test.orders WHERE id <= 100",
+        f"CREATE TABLE stoplog_test.scratch (x INT) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 {props}",
+        "DROP USER IF EXISTS stoplog_ro", "DROP USER IF EXISTS stoplog_rw", "DROP ROLE IF EXISTS stoplog_writer",
+        f"CREATE USER stoplog_ro IDENTIFIED BY '{RO_PASSWORD}'",
+        f"CREATE USER stoplog_rw IDENTIFIED BY '{RW_PASSWORD}'",
+        "GRANT SELECT ON ALL TABLES IN DATABASE stoplog_test TO USER stoplog_ro",
+        # The writer gets its write privileges through a role, to exercise role expansion.
+        "CREATE ROLE stoplog_writer",
+        "GRANT SELECT, INSERT, DELETE, UPDATE ON ALL TABLES IN DATABASE stoplog_test TO ROLE stoplog_writer",
+        "GRANT stoplog_writer TO USER stoplog_rw",
+        "SET DEFAULT ROLE stoplog_writer TO stoplog_rw",
+    ]:
+        cur.execute(stmt)
+
+    def stats_ready():
+        # Backends report a new tablet's row count to the frontend a few seconds after
+        # a load; until then EXPLAIN plans orders as (nearly) empty.
+        cur.execute("EXPLAIN COSTS SELECT * FROM stoplog_test.orders")
+        if "cardinality: 200000" not in "\n".join(str(r[0]) for r in cur.fetchall()):
+            raise RuntimeError("row counts not reported yet")
+        return True
+
+    _wait(stats_ready, "starrocks row counts", timeout=180)
+    # Collect column statistics only now: an ANALYZE run before the row counts arrive
+    # records an empty table, and the optimizer then plans aggregates over orders as free.
+    # On a freshly started cluster the statistics service takes a while to come up, and
+    # ANALYZE fails until it does, so retry until every table has a successful job.
+    tables = ("orders", "customers", "users_pii")
+
+    def analyzed():
+        for t in tables:
+            cur.execute(f"ANALYZE FULL TABLE stoplog_test.{t} WITH SYNC MODE")
+            cur.fetchall()
+        cur.execute("SHOW ANALYZE STATUS")
+        latest: dict[str, tuple[int, str]] = {}
+        for r in cur.fetchall():
+            if str(r[1]).endswith("stoplog_test") and r[2] in tables and int(r[0]) > latest.get(r[2], (-1, ""))[0]:
+                latest[r[2]] = (int(r[0]), f"{r[6]}: {r[-1]}")
+        bad = {t: latest.get(t, (0, "no job"))[1] for t in tables if not latest.get(t, (0, ""))[1].startswith("SUCCESS")}
+        if bad:
+            time.sleep(4)
+            raise RuntimeError(f"ANALYZE not successful yet: {bad}")
+        return True
+
+    _wait(analyzed, "starrocks ANALYZE", timeout=300)
+
+    def plan_ready():
+        from stoplog.adapters.starrocks import parse_explain_costs
+
+        cur.execute(
+            "EXPLAIN COSTS SELECT customer_id, SUM(amount) AS total FROM stoplog_test.orders "
+            "GROUP BY customer_id ORDER BY customer_id"
+        )
+        scans = parse_explain_costs("\n".join(str(r[0]) for r in cur.fetchall()))["scans"]
+        if not scans or any((s["rows"] or 0) < 200000 or not s["width"] for s in scans):
+            raise RuntimeError(f"aggregate plan not costed yet: {scans}")
+        return True
+
+    _wait(plan_ready, "starrocks statistics", timeout=180)
+    conn.close()
+
+    users = {"admin": ("root", ""), "ro": ("stoplog_ro", RO_PASSWORD), "rw": ("stoplog_rw", RW_PASSWORD)}
+
+    def make(identity: str = "ro", **kw):
+        user, pw = users[identity]
+        conf = StarRocksConnection.model_validate(
+            {"type": "starrocks", "host": HOST, "port": port, "user": user, "password": pw, "database": "stoplog_test", **kw}
+        )
+        return StarRocksAdapter.connect(conf)
+
+    def scratch_count() -> int:
+        c = admin()
+        try:
+            cur = c.cursor()
+            cur.execute("SELECT count(*) FROM stoplog_test.scratch")
+            return int(cur.fetchone()[0])
+        finally:
+            c.close()
+
+    def debug() -> str:
+        c = admin()
+        out = []
+        try:
+            cur = c.cursor()
+            for q in (
+                "EXPLAIN COSTS SELECT customer_id, SUM(amount) AS total FROM stoplog_test.orders GROUP BY customer_id",
+                "SHOW DATA FROM stoplog_test.orders",
+                "SELECT TABLE_NAME, TABLE_ROWS, DATA_LENGTH FROM information_schema.tables WHERE TABLE_SCHEMA = 'stoplog_test'",
+                "SHOW ANALYZE STATUS",
+                "SHOW STATS META",
+            ):
+                try:
+                    cur.execute(q)
+                    out.append(f"-- {q}\n" + "\n".join(" | ".join(map(str, r)) for r in cur.fetchall()))
+                except Exception as e:
+                    out.append(f"-- {q}\n{e}")
+        finally:
+            c.close()
+        return "\n".join(out)
+
+    return Engine("starrocks", make, scratch_count, debug=debug, sql={
+        "big": "SELECT * FROM stoplog_test.orders",
+        "small": "SELECT * FROM stoplog_test.customers",
+        "many": "SELECT id FROM stoplog_test.orders",
+        "slow": "SELECT count(*) FROM stoplog_test.orders a, stoplog_test.orders b WHERE a.amount + b.amount > 3000",
+        "write": "INSERT INTO stoplog_test.scratch VALUES (1)",
+        "bad": "SELECT FROM WHERE nope",
+        "table": "stoplog_test.orders",
+        "governed_ok": "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
+        "governed_blocked": "SELECT ssn FROM users_pii",
+    })
+
+
+# ---------------------------------------------------------------- Dremio
+
+
+DREMIO_ADMIN_PASSWORD = "stoplog-admin1"  # Dremio wants a digit in every password
+DREMIO_USER_PASSWORD = "stoplog-user1"
+
+
+@pytest.fixture(scope="session")
+def dremio_engine() -> Engine:
+    """Dremio OSS has no access control and makes every user an administrator, so there
+    is no read-only identity to test with. "admin" is the first (bootstrap) user;
+    "rw" is a second user, refused like any administrator; "ro" is that same user with
+    allow_admin: true, which leaves the AST guard and the adapter's plan check as the
+    only defences, and is what these tests exercise."""
+    _require_live()
+    from stoplog.adapters.base import AdapterError
+    from stoplog.adapters.dremio import DremioAdapter
+    from stoplog.config import DremioConnection
+
+    port = int(os.environ.get("STOPLOG_LIVE_DREMIO_PORT", "19047"))
+
+    def conf(user: str, pw: str, **kw):
+        return DremioConnection.model_validate(
+            {"type": "dremio", "host": HOST, "port": port, "user": user, "password": pw, "context": ["$scratch"], **kw}
+        )
+
+    probe = DremioAdapter(conf("admin", DREMIO_ADMIN_PASSWORD))
+
+    def bootstrap():
+        try:
+            probe._http("PUT", "/apiv2/bootstrap/firstuser", {
+                "userName": "admin", "firstName": "Stoplog", "lastName": "Admin", "email": "admin@example.com",
+                "createdAt": int(time.time() * 1000), "password": DREMIO_ADMIN_PASSWORD,
+            }, auth="_dremionull")
+        except AdapterError:
+            pass  # already bootstrapped; the login below proves the admin works
+        probe._login()
+        return True
+
+    _wait(bootstrap, "dremio", timeout=300)
+    try:
+        probe._call("POST", "/api/v3/user", {"name": "stoplog_user", "firstName": "Stoplog", "lastName": "User",
+                                              "email": "user@example.com", "password": DREMIO_USER_PASSWORD})
+    except AdapterError as e:
+        if "exist" not in str(e).lower() and "HTTP 409" not in str(e):
+            raise
+
+    def run_admin(sql: str):
+        return probe._query(sql)
+
+    digits = "(VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)) AS t(d)"
+    for t in ("digits", "orders", "customers", "users_pii", "scratch"):
+        run_admin(f"DROP TABLE IF EXISTS $scratch.{t}")
+    for stmt in [
+        f"CREATE TABLE $scratch.digits AS SELECT d FROM {digits}",
+        "CREATE TABLE $scratch.orders AS SELECT a.d + 10*b.d + 100*c.d + 1000*e.d + 10000*f.d + 100000*g.d + 1 AS id, "
+        "MOD(a.d + 10*b.d, 100) AS customer_id, CAST(MOD(a.d + 10*b.d + 100*c.d, 977) AS DECIMAL(10,2)) AS amount, "
+        "DATE_ADD(DATE '2026-01-01', CAST(b.d * 30 + c.d AS INT)) AS order_date "
+        "FROM $scratch.digits a, $scratch.digits b, $scratch.digits c, $scratch.digits e, $scratch.digits f, $scratch.digits g WHERE g.d < 2",
+        "CREATE TABLE $scratch.customers AS SELECT id AS customer_id, CONCAT('name ', CAST(id AS VARCHAR)) AS name, "
+        "CONCAT('c', CAST(id AS VARCHAR), '@example.com') AS email FROM $scratch.orders WHERE id <= 100",
+        "CREATE TABLE $scratch.users_pii AS SELECT id AS customer_id, LPAD(CAST(id AS VARCHAR), 9, '0') AS ssn FROM $scratch.orders WHERE id <= 100",
+        "CREATE TABLE $scratch.scratch (x INT)",
+    ]:
+        run_admin(stmt)
+
+    def make(identity: str = "ro", **kw):
+        if identity == "admin":
+            return DremioAdapter.connect(conf("admin", DREMIO_ADMIN_PASSWORD, **kw))
+        if identity == "ro":
+            kw = {"allow_admin": True, **kw}
+        return DremioAdapter.connect(conf("stoplog_user", DREMIO_USER_PASSWORD, **kw))
+
+    def scratch_count() -> int:
+        return int(run_admin("SELECT count(*) AS n FROM $scratch.scratch")[1][0][0])
+
+    return Engine("dremio", make, scratch_count, {
+        "big": "SELECT * FROM $scratch.orders",
+        "small": "SELECT * FROM $scratch.customers",
+        "many": "SELECT id FROM $scratch.orders",
+        "slow": "SELECT count(*) FROM $scratch.orders a, $scratch.orders b WHERE a.amount + b.amount > 3000",
+        "write": "INSERT INTO $scratch.scratch VALUES (1)",
+        "bad": "SELECT FROM WHERE nope",
+        "table": "$scratch.orders",
+        "governed_ok": "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
+        "governed_blocked": "SELECT ssn FROM users_pii",
+    })
 
 
 @pytest.fixture(params=ENGINES)

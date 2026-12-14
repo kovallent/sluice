@@ -56,7 +56,34 @@ connection:
   # user: stoplog_ro                # SELECT / SHOW VIEW only
   # password: env:MYSQL_PASSWORD
   # database: shop
-  # Postgres, ClickHouse, Trino and MySQL do not bill per query: usd_per_tib turns the
+  # --- SQL Server (Azure SQL / Fabric: same T-SQL path, untested) ------------
+  # type: sqlserver
+  # host: sql.internal
+  # database: dw
+  # schema: sales                   # must be the user's DEFAULT_SCHEMA
+  # user: stoplog_ro                # db_datareader + SHOWPLAN only
+  # password: env:MSSQL_PASSWORD
+  # --- Oracle -----------------------------------------------------------------
+  # type: oracle
+  # host: oracle.internal
+  # service_name: ORCLPDB1
+  # user: stoplog_ro                # CREATE SESSION + SELECT on tables only
+  # password: env:ORACLE_PASSWORD
+  # schema: sales
+  # --- StarRocks --------------------------------------------------------------
+  # type: starrocks
+  # host: starrocks.internal
+  # user: stoplog_ro                # SELECT / USAGE only
+  # password: env:STARROCKS_PASSWORD
+  # database: shop
+  # --- Dremio -----------------------------------------------------------------
+  # type: dremio
+  # host: dremio.internal
+  # user: stoplog_agent
+  # password: env:DREMIO_PASSWORD
+  # context: [lake, sales]
+  # allow_admin: true               # Dremio OSS makes every user an admin; read the README first
+  # Self-hosted engines do not bill per query: usd_per_tib turns the
   # estimated scan into a USD proxy so the cost rules below apply unchanged. Or use
   # cost.approval_bytes / cost.max_bytes instead.
   # usd_per_tib: 6.25

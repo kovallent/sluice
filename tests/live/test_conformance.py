@@ -38,7 +38,9 @@ def test_preflight_refuses_identity_with_write_access(engine):
     try:
         with pytest.raises(PreflightError) as e:
             adapter.preflight()
-        assert "allow_write_grants" in str(e.value) and "fail-closed" not in str(e.value), str(e.value)
+        # Dremio OSS makes every user an administrator, so its refusal names allow_admin.
+        msg = str(e.value)
+        assert ("allow_write_grants" in msg or "allow_admin" in msg) and "fail-closed" not in msg, msg
     finally:
         adapter.close()
 
@@ -221,7 +223,10 @@ def test_governed_path_end_to_end(engine, tmp_path):
         # A tiny approval threshold turns the same query into a hold with the estimate attached.
         hold_policy = make_policy(tmp_path / "hold", cost={"approval_usd": 0.0, "max_usd": 10.0})
         held = Guard(hold_policy, adapter).run(engine.sql["governed_ok"], agent_id="a", session_id="s")
-        assert held.status == "held" and not held.executed and held.approval_id
+        if held.status != "held" and engine.debug:
+            print(held.estimate, "\n", engine.debug())
+        assert held.status == "held" and not held.executed and held.approval_id, (
+            held.status, held.sql, (held.estimate or {}).get("details"))
     finally:
         adapter.close()
     records = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
