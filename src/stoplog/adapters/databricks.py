@@ -63,9 +63,9 @@ def _privilege(p) -> str:
 def single_query_problem(sql: str) -> str | None:
     """Why `sql` is not exactly one plain query, or None. The adapter sends a query to
     the warehouse inside EXPLAIN, and on Databricks EXPLAIN is not inert for every
-    statement: live, one of `EXPLAIN BEGIN ... END`, `EXPLAIN EXECUTE IMMEDIATE '...'`
-    and `EXPLAIN SELECT 1; CREATE TABLE ...` created the table. So nothing reaches
-    EXPLAIN unless sqlglot reads it as a single query with no command or write inside."""
+    statement: live (DBSQL 2026.47), `EXPLAIN EXECUTE IMMEDIATE 'CREATE TABLE ...'` ran
+    the CREATE TABLE. So nothing reaches EXPLAIN unless sqlglot reads it as a single
+    query with no command or write inside."""
     import sqlglot
     from sqlglot import exp
 

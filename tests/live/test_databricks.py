@@ -183,10 +183,10 @@ def test_sql_scripting_runs_writes_in_one_statement_and_the_adapter_refuses(data
 
 
 def test_explain_is_not_inert_on_databricks(databricks_engine, S):
-    """The first live run found that EXPLAIN of one of these created its table, which is
-    why the adapter only ever sends EXPLAIN a single parsed query. Records which forms
-    write; at least one must (otherwise this hazard is gone and the note in the adapter
-    should change)."""
+    """Live (DBSQL 2026.47), `EXPLAIN EXECUTE IMMEDIATE 'CREATE TABLE ...'` creates the
+    table; stacked statements and scripts are syntax errors after EXPLAIN. That is why
+    the adapter only ever sends EXPLAIN a single parsed query. Records which forms write;
+    at least one must (otherwise the hazard is gone and the adapter's note should change)."""
     forms = {
         "explain-script": "EXPLAIN BEGIN CREATE TABLE {t} AS SELECT 2 AS b; SELECT 1 AS a; END",
         "explain-execute-immediate": "EXPLAIN EXECUTE IMMEDIATE 'CREATE TABLE {t} AS SELECT 2 AS b'",
