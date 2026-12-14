@@ -579,8 +579,25 @@ def sqlserver_engine() -> Engine:
         finally:
             c.close()
         logical = (l1 - l0) - (l2 - l1)
+        source = "sys.dm_exec_sessions: logical_reads delta x 8 KiB"
+        # The plan cache has the query's own count when it was not auto-parameterized; the
+        # session delta also counts fetching a large result (a 721-page scan showed 744).
+        tag = probe_tag()
+        c = admin("stoplog")
+        try:
+            cur = c.cursor()
+            cur.execute(f"/* {tag} */ {sql}")
+            cur.fetchall()
+            cur.execute(
+                "SELECT TOP 1 qs.last_logical_reads FROM sys.dm_exec_query_stats qs CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) t "
+                "WHERE t.text LIKE ? ORDER BY qs.last_execution_time DESC", (f"%{tag}%",))
+            r = cur.fetchone()
+        finally:
+            c.close()
+        if r:
+            logical, source = int(r[0]), "sys.dm_exec_query_stats: last_logical_reads x 8 KiB"
         return {"bytes": logical * 8192, "logical_reads": logical, "physical_reads": p1 - p0, "result_rows": nrows,
-                "source": "sys.dm_exec_sessions: logical_reads delta x 8 KiB"}
+                "session_delta_reads": (l1 - l0) - (l2 - l1), "source": source}
 
     ACCURACY["sqlserver"] = (measure, accuracy_probes("stoplog_test.orders"))
 

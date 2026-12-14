@@ -47,7 +47,7 @@ The live suite (`tests/live/test_estimate_accuracy.py`) runs seven query shapes 
 - Run-time: `statement_timeout`, `lock_timeout` and `idle_in_transaction_session_timeout` for the transaction. No byte cap exists in Postgres.
 
 ### ClickHouse
-- `EXPLAIN ESTIMATE <sql>` returns, per MergeTree table, the rows in the granules left after primary-key and partition pruning (an upper bound on rows read). Bytes = rows × the table's average uncompressed bytes per row over all columns (`system.parts.data_uncompressed_bytes`), the unit ClickHouse's own `read_bytes` and `max_bytes_to_read` use. (Stored, compressed bytes under-counted `read_bytes` by about 4x.)
+- `EXPLAIN ESTIMATE <sql>` returns, per MergeTree table, the rows in the granules left after primary-key and partition pruning (an upper bound on rows read). Bytes = rows × the table's average uncompressed bytes per row over all columns (`system.tables.total_bytes_uncompressed`; a server too old to have that column fails the estimate), the unit ClickHouse's own `read_bytes` and `max_bytes_to_read` use. (Stored, compressed bytes under-counted `read_bytes` by about 4x.)
 - A referenced table whose engine is not MergeTree (or a view over one) has no estimate, and the estimate fails (blocked when cost rules are on).
 - Run-time: `max_execution_time`, and `max_rows_to_read` = estimated rows × 1.2 + 100,000 with `read_overflow_mode = 'throw'`, a real server-side cap (`hard_row_cap`).
 
