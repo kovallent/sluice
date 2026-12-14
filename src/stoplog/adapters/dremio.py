@@ -30,6 +30,7 @@ Docker; Dremio Enterprise and Dremio Cloud are untested.
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 import time
@@ -44,8 +45,9 @@ from .base import Adapter, AdapterError, PreflightError, QueryResult, jsonable
 _NODE = re.compile(r"^(\d\d-\d\d)(\s+)(\w+)(\(.*?)?\s*:\s*rowType = RecordType\((.*)\): rowcount = ([0-9.Ee+-]+)")
 _WRITE_MARKERS = re.compile(r"iceberg_operation=|\bTableModify\b|\bIcebergManifestWriter\b|\bDeltaLakeWriter\b|\bCopyInto\w*\b")
 _TYPE_WIDTH = [
-    (re.compile(r"^(TINYINT|BOOLEAN)"), 1), (re.compile(r"^SMALLINT"), 2), (re.compile(r"^(INTEGER|INT|DATE|FLOAT|REAL|TIME\b)"), 4),
-    (re.compile(r"^(BIGINT|DOUBLE|TIMESTAMP)"), 8), (re.compile(r"^DECIMAL"), 16),
+    (re.compile(r"^(TINYINT|BOOLEAN)"), 1), (re.compile(r"^SMALLINT"), 2), (re.compile(r"^(INTEGER|INT|FLOAT|REAL|TIME\b)"), 4),
+    # Dremio holds DATE as Arrow DateMilli (8 bytes); measured live against sys.jobs_recent.
+    (re.compile(r"^(BIGINT|DOUBLE|TIMESTAMP|DATE)"), 8), (re.compile(r"^DECIMAL"), 16),
     (re.compile(r"^(VARCHAR|CHAR|VARBINARY|BINARY)"), 32),
 ]
 #: Leaves that read no table data.
@@ -77,7 +79,8 @@ def _row_width(row_type: str) -> int:
                 break
         else:
             width += 16
-    return max(width, 1)
+    # Plus Arrow's validity bitmap: one bit per column per row.
+    return max(width + math.ceil(len(fields) / 8), 1)
 
 
 def parse_plan(text: str) -> list[dict]:

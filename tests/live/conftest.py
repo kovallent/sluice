@@ -283,8 +283,8 @@ def clickhouse_engine() -> Engine:
         if not r:
             raise RuntimeError(f"no query_log entry for {tag}")
         d = dict(zip(cols, (int(v) for v in r[0])))
-        return {"bytes": d["compressed"] or d["read_bytes"], "rows": d["read_rows"], **d,
-                "source": "system.query_log: ReadCompressedBytes (rows: read_rows)"}
+        return {"bytes": d["read_bytes"], "rows": d["read_rows"], **d,
+                "source": "system.query_log: read_bytes (uncompressed, as max_bytes_to_read counts)"}
 
     ACCURACY["clickhouse"] = (measure, accuracy_probes("stoplog_test.orders"))
 
@@ -452,10 +452,11 @@ def _mysql_engine(name: str, port_env: str, default_port: str) -> Engine:
             pages = int(cur.fetchone()[1]) - before
         finally:
             c.close()
+        cur_page = 16384
         rows = sum(v for k, v in handler.items() if k != "Handler_read_first")
-        return {"bytes": rows * avg, "rows": rows, "avg_row_length": avg, "data_length": data_length,
+        return {"bytes": pages * cur_page, "rows": rows, "avg_row_length": avg, "data_length": data_length,
                 "table_rows": table_rows, "handler": handler, "buffer_pool_page_requests": pages,
-                "source": "Handler_read_* rows x AVG_ROW_LENGTH"}
+                "source": "Innodb_buffer_pool_read_requests (logical page reads) x 16 KiB"}
 
     ACCURACY[name] = (measure, accuracy_probes("stoplog_test.orders"))
 
@@ -557,25 +558,23 @@ def sqlserver_engine() -> Engine:
             c.close()
 
     def measure(sql: str) -> dict:
-        tag = probe_tag()
+        # Auto-parameterized queries lose their comments in the plan cache, so read the
+        # session's own counters before and after instead.
         c = admin("stoplog")
+        counters = "SELECT logical_reads, reads FROM sys.dm_exec_sessions WHERE session_id = @@SPID"
         try:
             cur = c.cursor()
-            cur.execute(f"/* {tag} */ {sql}")
-            cur.fetchall()
-            cur.execute(
-                "SELECT TOP 1 qs.last_logical_reads, qs.last_physical_reads, qs.last_rows FROM sys.dm_exec_query_stats qs "
-                "CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) t WHERE t.text LIKE ? ORDER BY qs.last_execution_time DESC",
-                (f"%{tag}%",),
-            )
-            r = cur.fetchone()
+            cur.execute(counters)
+            l0, p0 = (int(v) for v in cur.fetchone())
+            cur.execute(sql)
+            nrows = len(cur.fetchall())
+            cur.execute(counters)
+            l1, p1 = (int(v) for v in cur.fetchone())
         finally:
             c.close()
-        if not r:
-            raise RuntimeError(f"no dm_exec_query_stats entry for {tag}")
-        logical, physical, rows = (int(v) for v in r)
-        return {"bytes": logical * 8192, "logical_reads": logical, "physical_reads": physical, "result_rows": rows,
-                "source": "sys.dm_exec_query_stats: last_logical_reads x 8 KiB"}
+        logical = l1 - l0
+        return {"bytes": logical * 8192, "logical_reads": logical, "physical_reads": p1 - p0, "result_rows": nrows,
+                "source": "sys.dm_exec_sessions: logical_reads delta x 8 KiB"}
 
     ACCURACY["sqlserver"] = (measure, accuracy_probes("stoplog_test.orders"))
 
@@ -661,6 +660,8 @@ def oracle_engine() -> Engine:
         c = admin()
         try:
             cur = c.cursor()
+            # One fetch round trip: each extra fetch call re-gets the current block.
+            cur.arraysize = cur.prefetchrows = 500_000
             cur.execute(f"/* {tag} */ {sql}")
             cur.fetchall()
             cur.execute("SELECT value FROM v$parameter WHERE name = 'db_block_size'")
@@ -860,7 +861,7 @@ def starrocks_engine() -> Engine:
 
         def total(name: str) -> int:
             out = 0
-            for m in re.finditer(rf"^\s*- {name}: ([\d.]+)\s*([KMG]?B)?(?: \((\d+)\))?", profile, re.M):
+            for m in re.finditer(rf"^\s*- {name}: ([\d.]+)\s*([KMG]?B|[KMB])?(?: \((\d+)\))?", profile, re.M):
                 out += int(m.group(3)) if m.group(3) else int(float(m.group(1)) * units.get(m.group(2) or "B", 1))
             return out
 

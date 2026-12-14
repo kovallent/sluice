@@ -5,6 +5,7 @@ tests/live/ (STOPLOG_LIVE=1); these tests need no server.
 
 from __future__ import annotations
 
+import math
 import json
 
 import pytest
@@ -78,7 +79,7 @@ def test_showplan_turns_io_cost_back_into_pages():
     )
     [st] = parse_showplan([doc])
     assert st["type"] == "SELECT" and st["cost"] == 0.75 and st["sequence"] is False
-    assert st["bytes"] == 717 * 8192
+    assert st["bytes"] == (math.ceil(717 * 1.01) + 4) * 8192  # leaf pages + 1% + upper index levels
     assert st["scans"][0]["object"] == "s.orders"
 
 
@@ -91,7 +92,7 @@ def test_showplan_counts_rewinds_stacked_statements_and_sequences():
     )
     a, b = parse_showplan([doc])
     assert a["type"] == "SELECT WITHOUT QUERY" and a["bytes"] == 0
-    assert b["type"] == "INSERT" and b["bytes"] == 4 * 8192 and b["sequence"] is True
+    assert b["type"] == "INSERT" and b["bytes"] == (math.ceil(1.01) + 4) * 4 * 8192 and b["sequence"] is True
 
 
 # ---------------------------------------------------------------- Oracle
@@ -169,8 +170,9 @@ def test_dremio_plan_parsing_finds_scans_and_widths():
     nodes = parse_plan(DREMIO_PLAN)
     assert [n["op"] for n in nodes] == ["Screen", "WriterCommitter", "Writer", "TableFunction", "IcebergManifestList"]
     [scan] = scans_of(nodes)
-    assert scan["rows"] == 100000.0 and scan["width"] == 4 + 16 and "filters=" in scan["args"]
-    assert _row_width("INTEGER a, DECIMAL(10, 2) b, VARCHAR(65536) c, MAP x") == 4 + 16 + 32 + 16
+    assert scan["rows"] == 100000.0 and scan["width"] == 4 + 16 + 1 and "filters=" in scan["args"]  # + validity bits
+    assert _row_width("INTEGER a, DECIMAL(10, 2) b, VARCHAR(65536) c, MAP x") == 4 + 16 + 32 + 16 + 1  # + validity bits
+    assert _row_width("DATE d") == 8 + 1  # Arrow DateMilli
 
 
 def test_dremio_unknown_leaf_fails_closed():
@@ -235,7 +237,7 @@ def test_dremio_estimate_resizes_filtered_scans():
 
     e = _dremio(Replan(admin=True), allow_admin=True).estimate("SELECT id FROM orders WHERE amount > 5")
     assert e.ok, e.error
-    assert e.bytes == 200000 * 20 and e.statement_type == "SELECT"
+    assert e.bytes == 200000 * 21 and e.statement_type == "SELECT"
 
 
 _SR_NOSTATS = """PLAN FRAGMENT 0(F00)
@@ -268,4 +270,19 @@ def test_starrocks_scan_without_statistics_fails_closed():
     assert analyzed["scans"][0]["no_stats"] is False
     a._explain = lambda sql: analyzed
     est = a.estimate("SELECT customer_id, sum(amount) FROM orders GROUP BY customer_id")
-    assert est.ok and est.bytes == 400000
+    # Rows x (width + one null-flag byte per column read).
+    assert est.ok and est.bytes == 200000 * (2 + 2)
+
+    # A filtered scan's cardinality is after its predicates; StarRocks reads the whole
+    # table's predicate columns, so the scan is sized at the unfiltered row count.
+    filtered = parse_explain_costs(_SR_NOSTATS.replace("UNKNOWN", "ESTIMATE").replace("cardinality: 1\n", "cardinality: 37\n"))
+    seen = []
+
+    def explain(sql):
+        seen.append(sql)
+        return analyzed if sql.startswith("SELECT * FROM") else filtered
+
+    a._explain = explain
+    est = a.estimate("SELECT customer_id, amount FROM orders WHERE customer_id = 7")
+    assert est.ok and est.bytes == 200000 * (2 + 2), est
+    assert "SELECT * FROM `shop`.`orders`" in seen

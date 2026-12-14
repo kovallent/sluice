@@ -5,10 +5,10 @@ estimates it, then the admin runs it and reads the engine's own counters (buffer
 query log, query stats or profile). Both go to
 $STOPLOG_LIVE_REPORT_DIR/estimate-accuracy-<engine>.json (CI prints it).
 
-The goal is the same rule as on the cloud warehouses: an estimate as tight as the
-planner allows, but never below what the query reads. The counters differ per
-engine and are approximate (see each measure() in conftest.py), so this first version
-records the numbers and asserts only that every probe was estimated and measured.
+The rule is the same as on the cloud warehouses: an estimate as tight as the planner
+allows, but never below what the query reads, by the engine's own counter (see each
+measure() in conftest.py). Trino's tpch connector generates data and reports no input
+bytes, so Trino's rows are recorded only.
 """
 
 from __future__ import annotations
@@ -60,3 +60,5 @@ def test_estimate_accuracy_report(engine):
 
     assert all(r["estimate_ok"] for r in rows), [(r["name"], r["estimate_error"]) for r in rows if not r["estimate_ok"]]
     assert all("actual" in r for r in rows), [(r["name"], r.get("measure_error")) for r in rows if "actual" not in r]
+    under = [(r["name"], r["estimated_bytes"], r["actual"]["bytes"]) for r in rows if r.get("estimate_over_actual", 1) < 1]
+    assert not under, f"estimate below what {engine.name} read: {under}"

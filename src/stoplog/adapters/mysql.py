@@ -1,10 +1,11 @@
 """MySQL and MariaDB adapter (PyMySQL). The flavor is read from ``VERSION()``.
 
-- Pre-flight estimate: ``EXPLAIN FORMAT=JSON`` (plans only). On MySQL, every table
-  access reports ``data_read_per_join``, the bytes the optimizer expects to read for
-  that table across the join; Stoplog sums them. MariaDB has no byte figure, so it uses
-  rows x loops x the table's ``AVG_ROW_LENGTH``. Both are optimizer guesses, so the
-  tier is ``heuristic``. Neither engine bills per query; USD is a scan-price proxy.
+- Pre-flight estimate: ``EXPLAIN FORMAT=JSON`` (plans only), turned into InnoDB pages
+  per table access (``innodb_pages``): a full scan reads the table's ``DATA_LENGTH``, a
+  keyed access its B-tree descent and rows, times the runs the join prefix implies.
+  MySQL's own ``data_read_per_join`` counts row bytes, not pages, and read 7% to 70% of
+  the pages a query touched in the live suite, so it is not used. Row counts are
+  optimizer guesses, so the tier is ``heuristic``. Neither engine bills per query; USD is a scan-price proxy.
 - Read-only at two layers: every query runs in ``START TRANSACTION READ ONLY`` and is
   rolled back afterwards.
 - Run-time backstops: ``max_execution_time`` (MySQL, milliseconds, SELECT only) or
@@ -20,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 from typing import Any, Callable
@@ -28,6 +30,50 @@ from ..cost import CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult, jsonable
 
 SAFE_PRIVILEGES = {"SELECT", "SHOW VIEW", "SHOW DATABASES", "USAGE"}
+#: Access types that read a whole index or table each time they run.
+FULL_ACCESS = {"ALL", "index"}
+
+
+def _rows_after(t: dict, prefix: float, flavor: str) -> float:
+    """Rows the join has produced after this table access (the next access's runs)."""
+    if flavor == "mysql" and t.get("rows_produced_per_join") is not None:
+        return max(float(t["rows_produced_per_join"]), 1.0)
+    rows = float(t.get("rows") or t.get("rows_examined_per_scan") or 1)
+    filtered = float(t.get("filtered") or 100) / 100
+    return max(prefix * rows * filtered, 1.0)
+
+
+def innodb_pages(t: dict, executions: float, meta: tuple[int, int, int], page: int, flavor: str) -> tuple[int, float]:
+    """Pages one run of a table access reads, and how many times it runs.
+
+    A full scan reads the whole clustered index (DATA_LENGTH), or for a covering
+    secondary-index scan the secondary indexes (INDEX_LENGTH). Any other access descends
+    the B-tree, reads its rows' pages, and for a non-covering secondary key descends the
+    clustered index once per row. A scan behind a join buffer (hash join) runs once.
+    """
+    data, index, table_rows = meta
+    data_pages = max(1, math.ceil(data / page))
+    index_pages = max(1, math.ceil(index / page))
+    depth = 1 + max(1, math.ceil(math.log(max(data_pages, 2), 100)))
+    access = t.get("access_type")
+    covering = bool(t.get("using_index"))
+    primary = str(t.get("key") or "").upper() == "PRIMARY"
+    if flavor == "mariadb" and t.get("loops") is not None:
+        runs = max(float(t["loops"]), 1.0)
+    else:
+        runs = max(executions, 1.0)
+    if t.get("using_join_buffer") or t.get("block-nl-join") or "join_buffer" in str(t.get("join_type", "")).lower():
+        runs = 1.0
+    if access in FULL_ACCESS:
+        if access == "index" and covering and not primary:
+            return index_pages + 1, runs
+        return data_pages + (index_pages if access == "index" and not primary else 0) + 1, runs
+    rows = float(t.get("rows_examined_per_scan") or t.get("rows") or 1)
+    avg = data / table_rows if table_rows else 0
+    pages = depth + math.ceil(rows * avg / page) + 1
+    if not primary and not covering:
+        pages += math.ceil(rows) * depth
+    return min(pages, data_pages + index_pages + depth * max(1, math.ceil(rows))), runs
 #: Strict, predictable parsing: no ANSI_QUOTES ("..." stays a string) and backslash
 #: escapes on, matching sqlglot's mysql dialect.
 SQL_MODE = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"
@@ -230,48 +276,55 @@ class MySQLAdapter(Adapter):
             plan = json.loads(rows[0][0])
         except Exception as e:
             return CostEstimate.failed(f"{self.flavor}.explain", f"{type(e).__name__}: {str(e)[:300]}")
-        tables: list[dict] = []
+        accesses: list[tuple[dict, float]] = []
 
-        def walk(node: Any) -> None:
+        def walk(node: Any, executions: float = 1.0) -> None:
             if isinstance(node, dict):
                 t = node.get("table")
                 if isinstance(t, dict) and "table_name" in t:
-                    tables.append(t)
-                for v in node.values():
-                    walk(v)
+                    accesses.append((t, executions))
+                for k, v in node.items():
+                    if k == "nested_loop" and isinstance(v, list):
+                        prefix = executions
+                        for item in v:
+                            walk(item, prefix)
+                            t = item.get("table") if isinstance(item, dict) else None
+                            if isinstance(t, dict):
+                                prefix = _rows_after(t, prefix, self.flavor)
+                    else:
+                        walk(v, executions)
             elif isinstance(node, list):
                 for v in node:
-                    walk(v)
+                    walk(v, executions)
 
         walk(plan)
         scans = []
         total = 0
         try:
             if self.flavor == "mysql":
-                for t in tables:
-                    ci = t.get("cost_info") or {}
-                    if "data_read_per_join" not in ci:
-                        if t.get("message") or t.get("access_type") is None:
-                            continue  # e.g. "no matching row", impossible WHERE
-                        raise ValueError(f"no data_read_per_join for {t.get('table_name')}")
-                    b = parse_size(ci["data_read_per_join"])
-                    total += b
-                    scans.append({"table": t.get("table_name"), "rows": t.get("rows_examined_per_scan"), "bytes": b})
                 cost = float((plan.get("query_block", {}).get("cost_info") or {}).get("query_cost", 0) or 0)
             else:
-                widths = self._row_widths()
-                for t in tables:
-                    name = str(t.get("table_name"))
-                    rows_ = float(t.get("rows") or 0) * float(t.get("loops") or 1)
-                    width = widths.get(name.lower(), 0)
-                    if name.startswith("<") or "materialized" in name:  # derived tables: inner tables are counted
-                        continue
-                    b = int(rows_ * max(width, 1))
-                    total += b
-                    scans.append({"table": name, "rows": rows_, "bytes": b})
                 cost = float(plan.get("query_block", {}).get("cost") or 0)
-        except (TypeError, ValueError) as e:
+            meta, page = self._table_meta(sql, [t for t, _ in accesses])
+            for t, executions in accesses:
+                name = str(t.get("table_name"))
+                if name.startswith("<") or "materialized" in name:  # derived tables: inner tables are counted
+                    continue
+                if t.get("access_type") is None:
+                    if t.get("message"):
+                        continue  # e.g. "no matching row", impossible WHERE
+                    raise ValueError(f"no access type for {name}")
+                if name.lower() not in meta:
+                    raise ValueError(f"cannot size table {name} (fail-closed)")
+                pages, runs = innodb_pages(t, executions, meta[name.lower()], page, self.flavor)
+                b = int(pages * runs * page)
+                total += b
+                scans.append({"table": name, "access": t.get("access_type"), "key": t.get("key"),
+                              "pages_per_run": pages, "runs": runs, "bytes": b})
+        except (TypeError, ValueError, KeyError) as e:
             return CostEstimate.failed(f"{self.flavor}.explain", f"could not read EXPLAIN output: {e}")
+        except Exception as e:
+            return CostEstimate.failed(f"{self.flavor}.explain", f"could not size the scanned tables: {type(e).__name__}: {str(e)[:300]}")
         return CostEstimate(
             bytes=total,
             usd=bytes_to_usd(total, self.conf.usd_per_tib),
@@ -281,15 +334,44 @@ class MySQLAdapter(Adapter):
                 "query_cost": cost,
                 "scans": scans[:50],
                 "usd_per_tib": self.conf.usd_per_tib,
-                "note": f"Optimizer estimate of bytes read. {'MySQL' if self.flavor == 'mysql' else 'MariaDB'} does not bill per query; USD is a scan-price proxy.",
+                "note": f"InnoDB pages each table access reads, from the plan and table sizes. {'MySQL' if self.flavor == 'mysql' else 'MariaDB'} does not bill per query; USD is a scan-price proxy.",
             },
         )
 
-    def _row_widths(self) -> dict[str, int]:
+    def _table_meta(self, sql: str, accesses: list[dict]) -> tuple[dict[str, tuple[int, int, int]], int]:
+        """(data_length, index_length, table_rows) per table name or alias in the plan,
+        and the InnoDB page size."""
+        import sqlglot
+        from sqlglot import exp
+
+        aliases: dict[str, set[tuple[str, str]]] = {}
+        for tbl in sqlglot.parse_one(sql, read="mysql").find_all(exp.Table):
+            if tbl.name:
+                aliases.setdefault(tbl.alias_or_name.lower(), set()).add((tbl.db.lower(), tbl.name.lower()))
+        names = {str(t.get("table_name")).lower() for t in accesses}
+        wanted = {n for a in names for _, n in aliases.get(a, {("", a)})}
+        _, prow = self._run("SELECT @@innodb_page_size, DATABASE()")
+        page, current = int(prow[0][0] or 16384), str(prow[0][1] or "").lower()
+        if not wanted:
+            return {}, page
+        marks = ", ".join(["%s"] * len(wanted))
         _, rows = self._run(
-            "SELECT table_name, COALESCE(avg_row_length, 0) FROM information_schema.tables WHERE table_schema = DATABASE()"
+            "SELECT LOWER(table_schema), LOWER(table_name), COALESCE(data_length, 0), COALESCE(index_length, 0), "
+            f"COALESCE(table_rows, 0) FROM information_schema.tables WHERE LOWER(table_name) IN ({marks})",
+            tuple(sorted(wanted)),
         )
-        return {str(n).lower(): int(w or 0) for n, w in rows}
+        sizes: dict[tuple[str, str], tuple[int, int, int]] = {(d, n): (int(a), int(b), int(c)) for d, n, a, b, c in rows}
+        meta: dict[str, tuple[int, int, int]] = {}
+        for a in names:
+            cands = []
+            for db, n in aliases.get(a, {("", a)}):
+                hits = [v for (d, nn), v in sizes.items() if nn == n and d == (db or current)]
+                if not hits and not db:  # a table inside a view: any schema, the largest
+                    hits = [v for (d, nn), v in sizes.items() if nn == n]
+                cands += hits
+            if cands:
+                meta[a] = max(cands, key=lambda v: v[0] + v[1])
+        return meta, page
 
     def execute(self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None) -> QueryResult:
         if warehouse:

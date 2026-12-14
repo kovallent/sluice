@@ -39,13 +39,15 @@ Stoplog estimates cost before execution with the warehouse's own planner, then a
 
 None of these bills per query. Each estimate is a byte figure from the engine's planner; USD = bytes / TiB × `usd_per_tib`, a scan-price proxy so the same `cost.*` and budget rules apply on every warehouse. Set `usd_per_tib` to what a scan is worth to you, or use `cost.approval_bytes` and `cost.max_bytes`. All are `heuristic`.
 
+The live suite (`tests/live/test_estimate_accuracy.py`) runs seven query shapes on each engine (full scan, one column, primary-key lookup, one day, one month, group-by, self-join), runs them, and fails if an estimate is below what the engine's own counter says it read: Postgres buffers, ClickHouse `read_bytes`, MySQL/MariaDB buffer-pool page requests, SQL Server and Oracle logical reads, StarRocks `BytesRead`, Dremio's job bytes. Trino's `tpch` connector reports no input bytes, so Trino is recorded only.
+
 ### Postgres
-- `EXPLAIN (FORMAT JSON) <sql>` plans without running. Postgres cost units are defined relative to one sequential page read (`seq_page_cost = 1`), so bytes = total cost × `block_size` ("page-equivalents"). This includes CPU cost and reflects `LIMIT`, index scans and joins as the planner sees them.
+- `EXPLAIN (FORMAT JSON) <sql>` plans without running. Postgres cost units are defined relative to one sequential page read (`seq_page_cost = 1`), so bytes = total cost × `block_size` ("page-equivalents"). This includes CPU cost and reflects `LIMIT`, index scans and joins as the planner sees them. The planner assumes repeated index probes mostly hit cache, so an index scan on the inner side of a nested loop also adds (4 pages for the descent + its rows) per outer row; without that, a 2,000-probe self-join read 1.3x its estimate in buffers.
 - `statement_type` is the operation of any `ModifyTable` node, so a data-modifying CTE reports `DELETE`, `UPDATE` or `INSERT`. `EXPLAIN` also checks privileges, so a read-only role gets a failed estimate for a write.
 - Run-time: `statement_timeout`, `lock_timeout` and `idle_in_transaction_session_timeout` for the transaction. No byte cap exists in Postgres.
 
 ### ClickHouse
-- `EXPLAIN ESTIMATE <sql>` returns, per MergeTree table, the rows in the granules left after primary-key and partition pruning (an upper bound on rows read). Bytes = rows × the table's average stored bytes per row (`system.tables.total_bytes / total_rows`), so all columns are counted.
+- `EXPLAIN ESTIMATE <sql>` returns, per MergeTree table, the rows in the granules left after primary-key and partition pruning (an upper bound on rows read). Bytes = rows × the table's average uncompressed bytes per row over all columns (`system.columns.data_uncompressed_bytes`), the unit ClickHouse's own `read_bytes` and `max_bytes_to_read` use. (Stored, compressed bytes under-counted `read_bytes` by about 2x.)
 - A referenced table whose engine is not MergeTree (or a view over one) has no estimate, and the estimate fails (blocked when cost rules are on).
 - Run-time: `max_execution_time`, and `max_rows_to_read` = estimated rows × 1.2 + 100,000 with `read_overflow_mode = 'throw'`, a real server-side cap (`hard_row_cap`).
 
@@ -55,11 +57,11 @@ None of these bills per query. Each estimate is a byte figure from the engine's 
 - Run-time: `query_max_execution_time`, `query_max_run_time`, and `query_max_scan_physical_bytes` = estimate × 1.2 + 16 MiB (`hard_scan_cap`). Trino checks the scan limit periodically, so a query shorter than about a second can overshoot it, and connectors that report no physical input bytes (such as the `tpch` generator) are never capped by it.
 
 ### MySQL and MariaDB
-- `EXPLAIN FORMAT=JSON <sql>`. MySQL reports `data_read_per_join` for each table access (bytes over the whole join); Stoplog sums them. MariaDB has no byte figure, so bytes = rows × loops × the table's `AVG_ROW_LENGTH`.
+- `EXPLAIN FORMAT=JSON <sql>`, turned into InnoDB pages per table access: a full scan reads the table's `DATA_LENGTH`; a keyed access reads its B-tree descent and its rows' pages, plus a clustered-index descent per row for a non-covering secondary key; each runs once per row of the join prefix (once behind a hash-join buffer). MySQL's own `data_read_per_join` counts row bytes, not pages, and covered 3% to 30% of the pages queries touched (`Innodb_buffer_pool_read_requests`), so it is no longer used.
 - Run-time: `max_execution_time` (MySQL, SELECT only) or `max_statement_time` (MariaDB). Note that MariaDB stops `BENCHMARK()` at the limit but reports success; the AST guard blocks `BENCHMARK` anyway.
 
 ### SQL Server
-- `SET SHOWPLAN_XML ON` returns the estimated plan instead of running the batch. Each operator's `EstimateIO` uses the optimizer's I/O units, where a scan of N pages costs 0.003125 + 0.000740741 × (N − 1); bytes = pages × 8 KiB × (1 + rebinds + rewinds), summed over operators.
+- `SET SHOWPLAN_XML ON` returns the estimated plan instead of running the batch. Each operator's `EstimateIO` uses the optimizer's I/O units, where a scan of N pages costs 0.003125 + 0.000740741 × (N − 1); bytes = (pages × 1.01 + 4) × 8 KiB × (1 + rebinds + rewinds), summed over operators. The 4 pages cover the index levels above the leaves and the IAM page, which `EstimateIO` leaves out (a 717-page scan read 721).
 - A batch that plans as more than one statement fails the estimate.
 - Run-time: the driver's query timeout (the server cancels the query on the TDS attention), `LOCK_TIMEOUT`, and `QUERY_GOVERNOR_COST_LIMIT` at twice the plan cost checked just before (`hard_cost_cap`), so the server refuses a plan that got much costlier.
 
@@ -68,12 +70,12 @@ None of these bills per query. Each estimate is a byte figure from the engine's 
 - Run-time: `call_timeout`; the server stops the query when the driver breaks the call.
 
 ### StarRocks
-- `EXPLAIN COSTS` lists every scan node with `cardinality` (rows) and `avgRowSize` (bytes of the columns read); bytes = Σ rows × width. A scan node without both fails the estimate.
+- `EXPLAIN COSTS` lists every scan node with `cardinality` (rows) and `avgRowSize` (bytes of the columns read). The cardinality is after predicates, but StarRocks reads the predicate columns of every row (a one-day filter read 75x its cardinality), so each scan is sized at the table's unfiltered rows (`EXPLAIN COSTS SELECT * FROM t`) × (width + one null-flag byte per column). A scan node without both fails the estimate.
 - A native table with no statistics yet (just loaded, or its `ANALYZE` failed) is planned as one row with `UNKNOWN` column statistics, whatever it holds. Such a scan fails the estimate, so cost rules block until `ANALYZE TABLE` has run. Statistics go stale after loads too: the estimate is only as good as the last `ANALYZE`.
 - Run-time: `query_timeout` and `sql_select_limit` (row cap + 1), both enforced by the server.
 
 ### Dremio
-- `EXPLAIN PLAN FOR` gives each scan's rows and row type; bytes = rows × a width per column type (4 for INTEGER/DATE, 8 for BIGINT/DOUBLE/TIMESTAMP, 16 for DECIMAL, 32 for strings and binaries). Dremio's `io` cost is 0 for Iceberg tables, so it is not used.
+- `EXPLAIN PLAN FOR` gives each scan's rows and row type; bytes = rows × a width per column type, as Dremio holds it in Arrow (4 for INTEGER, 8 for BIGINT/DOUBLE/TIMESTAMP/DATE, 16 for DECIMAL, 32 for strings and binaries) plus the validity bits. Dremio's `io` cost is 0 for Iceberg tables, so it is not used.
 - A scan's rows are reported after pushed-down filters, which would under-count what it reads, so a filtered scan is planned again without the filter and counted at full size. An unknown leaf node fails the estimate.
 - Run-time: the job is cancelled on the server when the timeout passes. Dremio OSS has no per-query time limit of its own.
 
