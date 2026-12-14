@@ -89,6 +89,18 @@ GRANT INSERT ON TABLE STOPLOG_TEST.STOPLOG.SCRATCH TO ROLE STOPLOG_RW;
 
 GRANT ROLE STOPLOG_RW TO ROLE STOPLOG_NESTED;
 
+-- Trial accounts grant SNOWFLAKE_LEARNING_ROLE to PUBLIC, and with it CREATE SCHEMA on
+-- SNOWFLAKE_LEARNING_DB. Every role inherits PUBLIC, so Stoplog refuses every role
+-- until this grant is gone (found by the live tests, 2026-12-14).
+EXECUTE IMMEDIATE $$
+BEGIN
+  REVOKE ROLE SNOWFLAKE_LEARNING_ROLE FROM ROLE PUBLIC;
+  RETURN 'revoked SNOWFLAKE_LEARNING_ROLE from PUBLIC';
+EXCEPTION
+  WHEN OTHER THEN RETURN 'no SNOWFLAKE_LEARNING_ROLE grant on PUBLIC';
+END;
+$$;
+
 -- 6. The CI service user (key pair only; a SERVICE user cannot have a password) ----
 CREATE USER IF NOT EXISTS STOPLOG_CI TYPE = SERVICE COMMENT = 'Stoplog live tests (GitHub Actions)';
 ALTER USER STOPLOG_CI SET

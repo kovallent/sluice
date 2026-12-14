@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from typing import Any, Callable
 
@@ -37,6 +38,10 @@ WRITE_PRIVILEGES = {
     "WRITE", "REBUILD", "EVOLVE SCHEMA", "ADD SEARCH OPTIMIZATION",
 }
 WRITE_PREFIXES = ("CREATE ", "APPLY ", "MANAGE ", "EXECUTE ", "IMPORT ", "ATTACH ", "OVERRIDE ")
+#: Account features Snowflake grants to PUBLIC in every account (Snowsight artifact
+#: sharing, agent tasks, data metric functions). They do not let a role change data,
+#: so preflight reports them as warnings. Anything else unknown-but-write-like refuses.
+FEATURE_PRIVILEGES = re.compile(r"^(EXECUTE AGENT TASK|EXECUTE DATA METRIC FUNCTION|MANAGE ACCESS ON [A-Z ]+ ARTIFACTS)$")
 #: Grants of these kinds pass on every privilege of the named role.
 ROLE_KINDS = {"ROLE": "ROLE", "DATABASE_ROLE": "DATABASE ROLE", "APPLICATION_ROLE": "APPLICATION ROLE"}
 
@@ -164,16 +169,24 @@ class SnowflakeAdapter(Adapter):
             warnings.append("allow_write_grants is on: the role's write grants were not checked.")
             return warnings
         seen: set[str] = set()
-        problems = self._write_grants("ROLE", current or role, seen)
+        features: list[str] = []
+        problems = self._write_grants("ROLE", current or role, seen, features=features)
         # Every role inherits PUBLIC, and SHOW GRANTS TO ROLE does not list it.
-        problems += self._write_grants("ROLE", "PUBLIC", seen)
+        problems += self._write_grants("ROLE", "PUBLIC", seen, features=features)
         if problems:
+            hint = ""
+            if any("PUBLIC" in p or "LEARNING" in p for p in problems):
+                hint = (" Every role inherits PUBLIC: revoke the grant from PUBLIC (on trial accounts, "
+                        "REVOKE ROLE SNOWFLAKE_LEARNING_ROLE FROM ROLE PUBLIC).")
             raise PreflightError(
-                "role has write or admin grants (set allow_write_grants: true only if intended): " + "; ".join(problems[:10])
+                "role has write or admin grants (set allow_write_grants: true only if intended): "
+                + "; ".join(problems[:10]) + (f" (and {len(problems) - 10} more)" if len(problems) > 10 else "") + "." + hint
             )
+        if features:
+            warnings.append("account feature privileges (not data writes): " + "; ".join(sorted(set(features))[:10]))
         return warnings
 
-    def _write_grants(self, kind: str, role: str, seen: set[str], depth: int = 0) -> list[str]:
+    def _write_grants(self, kind: str, role: str, seen: set[str], depth: int = 0, features: list[str] | None = None) -> list[str]:
         key = f"{kind}:{role.upper()}"
         if key in seen or depth > 10:
             return []
@@ -192,7 +205,10 @@ class SnowflakeAdapter(Adapter):
                 child = name.strip().upper() if granted_on != "ROLE" else name.split(".")[-1].strip('"').upper()
                 if granted_on == "ROLE" and child in ADMIN_ROLES:
                     problems.append(f"inherits admin role {child}")
-                problems.extend(self._write_grants(ROLE_KINDS[granted_on], child, seen, depth + 1))
+                problems.extend(self._write_grants(ROLE_KINDS[granted_on], child, seen, depth + 1, features))
+            elif FEATURE_PRIVILEGES.match(priv.upper().strip()):
+                if features is not None:
+                    features.append(f"{priv} (via {role})")
             elif _is_write_privilege(priv):
                 problems.append(f"{priv} on {granted_on} {name} (via {role})")
         return problems

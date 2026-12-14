@@ -449,3 +449,25 @@ def test_env_secrets_and_strict_connection_config(tmp_path, monkeypatch):
     f.write_text("connection:\n  type: duckdb\n  pth: x\n")
     with pytest.raises(Exception):
         load_connection(f)
+
+
+def test_snowflake_public_feature_privileges_are_warnings_not_refusals():
+    resp = dict(SF_OK)
+    resp['SHOW GRANTS TO ROLE "PUBLIC"'] = (["created_on", "privilege", "granted_on", "name"], [
+        ("x", "EXECUTE AGENT TASK", "ACCOUNT", "AC1"), ("x", "MANAGE ACCESS ON CHART ARTIFACTS", "ACCOUNT", "AC1"),
+        ("x", "USAGE", "DATABASE_ROLE", "SNOWFLAKE.PUBLIC")])
+    resp['SHOW GRANTS TO DATABASE ROLE "SNOWFLAKE"."PUBLIC"'] = (["created_on", "privilege", "granted_on", "name"], [
+        ("x", "EXECUTE DATA METRIC FUNCTION", "ACCOUNT", "AC1")])
+    ad, _ = sf_adapter(resp)
+    warnings = ad.preflight()
+    assert len(warnings) == 1 and "EXECUTE AGENT TASK" in warnings[0] and "EXECUTE DATA METRIC FUNCTION" in warnings[0]
+
+
+def test_snowflake_trial_learning_role_on_public_is_refused_with_a_hint():
+    resp = dict(SF_OK)
+    resp['SHOW GRANTS TO ROLE "PUBLIC"'] = (["created_on", "privilege", "granted_on", "name"], [("x", "USAGE", "ROLE", "SNOWFLAKE_LEARNING_ROLE")])
+    resp['SHOW GRANTS TO ROLE "SNOWFLAKE_LEARNING_ROLE"'] = (["created_on", "privilege", "granted_on", "name"], [
+        ("x", "CREATE SCHEMA", "DATABASE", "SNOWFLAKE_LEARNING_DB")])
+    ad, _ = sf_adapter(resp)
+    with pytest.raises(PreflightError, match="REVOKE ROLE SNOWFLAKE_LEARNING_ROLE FROM ROLE PUBLIC"):
+        ad.preflight()

@@ -83,7 +83,9 @@ def test_preflight_refuses_write_capable_roles(snowflake_engine, identity, via):
 
 
 def test_preflight_accepts_read_only_role(ro):
-    assert ro.preflight() == []
+    warnings = ro.preflight()
+    # Snowflake grants Snowsight and agent features to PUBLIC; reported, not refused.
+    assert all(w.startswith("account feature privileges") for w in warnings), warnings
 
 
 # ---------------------------------------------------------------- secondary roles
@@ -141,7 +143,10 @@ def test_estimate_counts_columns(ro):
     one = ro.estimate(f"SELECT SUM(id) FROM {T}.ORDERS")
     wide = ro.estimate(f"SELECT * FROM {T}.ORDERS")
     assert one.ok and wide.ok
-    assert wide.bytes > one.bytes  # columnar: more columns, more bytes assigned
+    # Found live 2026-12-14: bytesAssigned is the size of the assigned micro-partitions,
+    # all columns included, so it does not shrink when fewer columns are read. It stays
+    # an upper bound; it is not column-aware.
+    assert wide.bytes >= one.bytes
 
 
 def test_estimate_counts_repeated_scans(ro):
@@ -376,6 +381,8 @@ def test_cost_estimate_accuracy(ro):
                         f"{x['partitions_assigned']}/{x['partitions_total']} | {x['execution_seconds']:.2f} | {x['estimated_usd']:.4f} | {x['actual_usd_marginal']:.5f} |\n")
             f.write(f"\n```json\n{json.dumps(summary, indent=2)}\n```\n")
     print(json.dumps(summary, indent=2))
+    for x in rows:
+        print(json.dumps({k: v for k, v in x.items() if k != "plan_global_stats"}, default=str))
     over = [x["name"] for x in rows if x["scanned_bytes"] > x["estimated_bytes"] * 1.05 + 1024**2]
     assert not over, f"scanned more than EXPLAIN's bytesAssigned (the estimate is labelled an upper bound): {over}"
 
