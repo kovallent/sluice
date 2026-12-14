@@ -292,7 +292,8 @@ def _table_ref(t: exp.Table) -> TableRef:
 
 def _function_name(f: exp.Func) -> str:
     if isinstance(f, exp.Anonymous):
-        return _norm(str(f.this))
+        # A quoted name such as BigQuery's `ai.generate`(...) matches like the bare one.
+        return _norm(str(f.this).replace('"', "").replace("`", "").replace("[", "").replace("]", ""))
     return _norm(f.sql_name())
 
 

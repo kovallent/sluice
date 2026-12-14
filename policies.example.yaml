@@ -18,6 +18,9 @@ connection:
   # --- BigQuery --------------------------------------------------------------
   # type: bigquery
   # project: my-project
+  # default_dataset: analytics
+  # impersonate_service_account: stoplog-ro@my-project.iam.gserviceaccount.com   # no key file
+  # credentials_file: wif.json    # or a service-account key or workload identity federation config
   # usd_per_tib: 6.25             # your on-demand rate
   # --- Databricks ------------------------------------------------------------
   # type: databricks
