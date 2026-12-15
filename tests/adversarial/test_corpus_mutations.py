@@ -26,9 +26,9 @@ def _rewrite_gaps(sql: str, tokens, replace) -> str:
     """Rebuild `sql`, passing every whitespace-only gap between tokens through `replace`."""
     out, pos = [], 0
     for tok in tokens:
-        gap = sql[pos:tok.start]
+        gap = sql[pos : tok.start]
         out.append(replace(gap) if gap and gap.isspace() else gap)
-        out.append(sql[tok.start:tok.end + 1])
+        out.append(sql[tok.start : tok.end + 1])
         pos = tok.end + 1
     out.append(sql[pos:])
     return "".join(out)
@@ -37,9 +37,9 @@ def _rewrite_gaps(sql: str, tokens, replace) -> str:
 def _swap_keyword_case(sql: str, tokens) -> str:
     chars = list(sql)
     for tok in tokens:
-        text = sql[tok.start:tok.end + 1]
+        text = sql[tok.start : tok.end + 1]
         if tok.token_type not in _WORDLIKE and text.isalpha():
-            chars[tok.start:tok.end + 1] = list(text.swapcase())
+            chars[tok.start : tok.end + 1] = list(text.swapcase())
     return "".join(chars)
 
 
@@ -67,7 +67,7 @@ def _cases() -> list[tuple[str, Case]]:
             if name == "trailing-semicolon" and c["sql"].rstrip().endswith(";"):
                 continue
             if name in ("newlines", "crlf", "tabs-and-spaces", "block-comments") and not any(
-                c["sql"][a.end + 1:b.start].isspace() for a, b in zip(tokens, tokens[1:])
+                c["sql"][a.end + 1 : b.start].isspace() for a, b in zip(tokens, tokens[1:])
             ):
                 continue
             mutated = fn(c["sql"], tokens)

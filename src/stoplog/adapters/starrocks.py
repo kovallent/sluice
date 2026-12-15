@@ -85,7 +85,9 @@ def parse_explain_costs(text: str) -> dict:
         # failed) is planned as one row with UNKNOWN columns, whatever it holds. Treat that
         # as no row estimate so a cost rule fails closed instead of pricing a full scan at ~0.
         sc["no_stats"] = (
-            sc["node"].endswith("OlapScanNode") and bool(kinds) and all(k == "UNKNOWN" for k in kinds)
+            sc["node"].endswith("OlapScanNode")
+            and bool(kinds)
+            and all(k == "UNKNOWN" for k in kinds)
             and (sc["rows"] or 0) <= 1
         )
     return {"scans": scans, "sinks": sinks}
@@ -112,9 +114,17 @@ class StarRocksAdapter(Adapter):
             raise AdapterError("install the StarRocks extra: pip install 'stoplog[starrocks]'") from e
 
         def connect_fn():
-            kw: dict = dict(host=conf.host, port=conf.port, user=conf.user, password=conf.password or "",
-                            database=conf.database, connect_timeout=conf.connect_timeout, autocommit=True,
-                            charset="utf8mb4", program_name="stoplog")
+            kw: dict = dict(
+                host=conf.host,
+                port=conf.port,
+                user=conf.user,
+                password=conf.password or "",
+                database=conf.database,
+                connect_timeout=conf.connect_timeout,
+                autocommit=True,
+                charset="utf8mb4",
+                program_name="stoplog",
+            )
             if conf.ssl_ca:
                 kw["ssl"] = {"ca": conf.ssl_ca}
             conn = pymysql.connect(**kw)
@@ -135,7 +145,9 @@ class StarRocksAdapter(Adapter):
             self._conns.set(conn)
         return conn
 
-    def _run(self, sql: str, params: tuple | None = None, *, timeout: float | None = None, max_rows: int | None = None) -> tuple[list[str], list[tuple]]:
+    def _run(
+        self, sql: str, params: tuple | None = None, *, timeout: float | None = None, max_rows: int | None = None
+    ) -> tuple[list[str], list[tuple]]:
         import pymysql  # type: ignore
 
         conn = self._conn()
@@ -147,7 +159,9 @@ class StarRocksAdapter(Adapter):
         cur = conn.cursor()
         try:
             cur.execute("SET query_timeout = %s", (max(1, int(timeout or self.conf.metadata_timeout_seconds)),))
-            cur.execute("SET sql_select_limit = %s", (int(max_rows + 1) if max_rows is not None else 9223372036854775807,))
+            cur.execute(
+                "SET sql_select_limit = %s", (int(max_rows + 1) if max_rows is not None else 9223372036854775807,)
+            )
             cur.execute(sql, params) if params else cur.execute(sql)
             cols = [d[0] for d in (cur.description or [])]
             if not cur.description:
@@ -281,7 +295,9 @@ class StarRocksAdapter(Adapter):
                 )
         if not self.conf.read_only:
             warnings.append("read_only is off: queries are run without checking the plan's sinks.")
-        warnings.append("StarRocks has no read-only session: Stoplog refuses any plan that writes, and the public role's grants are not visible to this user.")
+        warnings.append(
+            "StarRocks has no read-only session: Stoplog refuses any plan that writes, and the public role's grants are not visible to this user."
+        )
         return warnings
 
     # ------------------------------------------------------------------
@@ -293,12 +309,17 @@ class StarRocksAdapter(Adapter):
         try:
             table_rows, table_refs = self._table_rows(sql) if plan["scans"] else ({}, {})
         except Exception as e:
-            return CostEstimate.failed("starrocks.explain_costs", f"could not size the scanned tables: {type(e).__name__}: {str(e)[:300]}")
+            return CostEstimate.failed(
+                "starrocks.explain_costs", f"could not size the scanned tables: {type(e).__name__}: {str(e)[:300]}"
+            )
         total = 0
         scans = []
         for s in plan["scans"]:
             if s["rows"] is None or s["width"] is None:
-                return CostEstimate.failed("starrocks.explain_costs", f"scan {s['node']} on {s['table']} has no row or width estimate (fail-closed)")
+                return CostEstimate.failed(
+                    "starrocks.explain_costs",
+                    f"scan {s['node']} on {s['table']} has no row or width estimate (fail-closed)",
+                )
             if s["no_stats"]:
                 return CostEstimate.failed(
                     "starrocks.explain_costs",
@@ -308,7 +329,10 @@ class StarRocksAdapter(Adapter):
             name = (s["table"] or "").split(".")[-1].strip("`").lower()
             full = table_rows.get(name)
             if full is None and s["node"].endswith("OlapScanNode"):
-                return CostEstimate.failed("starrocks.explain_costs", f"scan {s['node']} on {s['table']} is not a table the query names (fail-closed)")
+                return CostEstimate.failed(
+                    "starrocks.explain_costs",
+                    f"scan {s['node']} on {s['table']} is not a table the query names (fail-closed)",
+                )
             pruned, bound = (full, "table") if full is None else self._pruned_rows(table_refs.get(name, []), s, full)
             rows = max(s["rows"], pruned or 0.0)
             # Plus one null-flag byte per column read (measured live: BytesRead counts them).
@@ -331,7 +355,9 @@ class StarRocksAdapter(Adapter):
             },
         )
 
-    def execute(self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None) -> QueryResult:
+    def execute(
+        self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None
+    ) -> QueryResult:
         if warehouse:
             raise AdapterError("StarRocks adapter cannot route to another warehouse")
         if self.conf.read_only:
@@ -341,7 +367,9 @@ class StarRocksAdapter(Adapter):
                 raise AdapterError(f"StarRocks could not plan the query (fail-closed): {str(e)[:300]}") from e
             sinks = plan["sinks"]
             if not sinks or any(k != "RESULT SINK" for k in sinks):
-                raise AdapterError(f"read-only: StarRocks plans this with {', '.join(sinks) or 'no result sink'}, not only a RESULT SINK; refused")
+                raise AdapterError(
+                    f"read-only: StarRocks plans this with {', '.join(sinks) or 'no result sink'}, not only a RESULT SINK; refused"
+                )
         try:
             cols, rows = self._run(sql, timeout=timeout_seconds, max_rows=max_rows)
         except Exception as e:

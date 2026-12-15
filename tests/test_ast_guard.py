@@ -35,7 +35,15 @@ def rules(**kw) -> GuardRules:
 
 
 def test_read_only_default_blocks_every_write_kind():
-    for sql in ["INSERT INTO t VALUES (1)", "UPDATE t SET a = 1", "DELETE FROM t", "DROP TABLE t", "TRUNCATE TABLE t", "ALTER TABLE t ADD COLUMN b INT", "CREATE TABLE t (a INT)"]:
+    for sql in [
+        "INSERT INTO t VALUES (1)",
+        "UPDATE t SET a = 1",
+        "DELETE FROM t",
+        "DROP TABLE t",
+        "TRUNCATE TABLE t",
+        "ALTER TABLE t ADD COLUMN b INT",
+        "CREATE TABLE t (a INT)",
+    ]:
         a = analyze(sql, "duckdb", rules())
         assert a.blocked, sql
         assert any(f.rule == "statement_type" for f in a.findings)
@@ -127,7 +135,9 @@ def test_required_filter_per_scope():
     r = rules(required_filters={"events": ["event_date", "dt"]})
     assert not analyze("SELECT count(*) FROM events WHERE dt = '2026-01-01'", "duckdb", r).blocked
     assert analyze("SELECT * FROM orders o JOIN events e ON e.id = o.id WHERE o.dt = '2026-01-01'", "duckdb", r).blocked
-    assert not analyze("SELECT * FROM orders o JOIN events e ON e.id = o.id WHERE e.event_date > '2026-01-01'", "duckdb", r).blocked
+    assert not analyze(
+        "SELECT * FROM orders o JOIN events e ON e.id = o.id WHERE e.event_date > '2026-01-01'", "duckdb", r
+    ).blocked
 
 
 # --- LIMIT rewrite ------------------------------------------------------------

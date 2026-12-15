@@ -63,12 +63,8 @@ def main(argv: list[str] | None = None) -> int:
         with open(summary, "a", encoding="utf-8") as fh:
             fh.write(f"### Tests{label}\n\n")
             fh.write("| Collected | Passed | Failed | Errors | Skipped |\n|---|---|---|---|---|\n")
-            fh.write(
-                f"| {t['tests']} | {t['passed']} | {t['failures']} | {t['errors']} | {t['skipped']} |\n\n"
-            )
-            fh.write(
-                f"Launch gate: **{t['passed']:,} of {LAUNCH_GATE:,}** passing cases ({pct:.1f}%).\n\n"
-            )
+            fh.write(f"| {t['tests']} | {t['passed']} | {t['failures']} | {t['errors']} | {t['skipped']} |\n\n")
+            fh.write(f"Launch gate: **{t['passed']:,} of {LAUNCH_GATE:,}** passing cases ({pct:.1f}%).\n\n")
             if skipped:
                 fh.write("Skipped tests (not allowed in CI):\n\n")
                 fh.writelines(f"- `{n}`\n" for n in skipped)

@@ -110,12 +110,10 @@ class Adapter(ABC):
         warehouses that support one (BigQuery)."""
 
     @abstractmethod
-    def list_tables(self) -> list[dict]:
-        ...
+    def list_tables(self) -> list[dict]: ...
 
     @abstractmethod
-    def describe_table(self, table: str) -> list[dict]:
-        ...
+    def describe_table(self, table: str) -> list[dict]: ...
 
     def close(self) -> None:  # noqa: B027  # pragma: no cover - optional, not abstract
         pass

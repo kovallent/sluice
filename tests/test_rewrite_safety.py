@@ -53,6 +53,7 @@ def _assert_safe_rewrite(sql: str, dialect: str, max_rows: int = MAX) -> str:
 
 # --- Every allowed corpus query, in every dialect, survives its own rewrite ----------
 
+
 def _corpus_cases():
     out = []
     for c in CORPUS:
@@ -100,8 +101,12 @@ def test_limit_that_does_not_cap_rows_gets_an_outer_limit(dialect, sql):
 
 @pytest.mark.parametrize(
     "dialect,sql",
-    [("tsql", "SELECT TOP 5 id FROM orders"), ("oracle", "SELECT id FROM orders FETCH FIRST 5 ROWS ONLY"),
-     ("clickhouse", "SELECT id FROM orders LIMIT 5"), ("postgres", "SELECT id FROM orders LIMIT 5 OFFSET 2")],
+    [
+        ("tsql", "SELECT TOP 5 id FROM orders"),
+        ("oracle", "SELECT id FROM orders FETCH FIRST 5 ROWS ONLY"),
+        ("clickhouse", "SELECT id FROM orders LIMIT 5"),
+        ("postgres", "SELECT id FROM orders LIMIT 5 OFFSET 2"),
+    ],
 )
 def test_plain_cap_below_max_still_runs_verbatim(dialect, sql):
     a, rw = _rewrite(sql, dialect)
@@ -171,6 +176,7 @@ def test_comment_hiding_a_union_never_becomes_code():
 
 
 # --- Fail closed when the generator misbehaves ---------------------------------------
+
 
 def _patch_generation(monkeypatch, fn):
     original = exp.Expression.sql
@@ -256,9 +262,18 @@ def test_engine_runs_unchanged_sql_verbatim_with_its_comments(policy_factory):
 
 #: Adapter module -> the sqlglot dialect its engine speaks.
 EXPECTED_DIALECT = {
-    "duckdb": "duckdb", "snowflake": "snowflake", "bigquery": "bigquery", "databricks": "databricks",
-    "postgres": "postgres", "clickhouse": "clickhouse", "trino": "trino", "mysql": "mysql",
-    "sqlserver": "tsql", "oracle": "oracle", "starrocks": "starrocks", "dremio": "dremio",
+    "duckdb": "duckdb",
+    "snowflake": "snowflake",
+    "bigquery": "bigquery",
+    "databricks": "databricks",
+    "postgres": "postgres",
+    "clickhouse": "clickhouse",
+    "trino": "trino",
+    "mysql": "mysql",
+    "sqlserver": "tsql",
+    "oracle": "oracle",
+    "starrocks": "starrocks",
+    "dremio": "dremio",
 }
 
 
@@ -296,8 +311,11 @@ def test_suite_dialect_list_matches_the_adapters():
 
 @pytest.mark.parametrize(
     "dialect,expected",
-    [("tsql", "SELECT TOP 1000 id FROM orders"), ("oracle", "SELECT id FROM orders FETCH FIRST 1000 ROWS ONLY"),
-     ("postgres", "SELECT id FROM orders LIMIT 1000")],
+    [
+        ("tsql", "SELECT TOP 1000 id FROM orders"),
+        ("oracle", "SELECT id FROM orders FETCH FIRST 1000 ROWS ONLY"),
+        ("postgres", "SELECT id FROM orders LIMIT 1000"),
+    ],
 )
 def test_engine_parses_and_generates_with_the_adapter_dialect(policy_factory, dialect, expected):
     class Fake(FakeAdapter):

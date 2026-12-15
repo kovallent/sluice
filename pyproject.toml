@@ -87,4 +87,3 @@ ignore = ["B905"]  # zip() without strict=: the zips here pair lists built toget
 python_version = "3.11"
 files = ["src/stoplog"]
 ignore_missing_imports = true
-warn_unused_ignores = true

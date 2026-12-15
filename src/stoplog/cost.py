@@ -26,9 +26,23 @@ GIB = 1024**3
 
 #: Snowflake standard warehouse credits per hour by size (public documentation).
 SNOWFLAKE_CREDITS_PER_HOUR = {
-    "X-SMALL": 1, "XSMALL": 1, "SMALL": 2, "MEDIUM": 4, "LARGE": 8, "X-LARGE": 16, "XLARGE": 16,
-    "2X-LARGE": 32, "XXLARGE": 32, "3X-LARGE": 64, "XXXLARGE": 64, "4X-LARGE": 128, "X4LARGE": 128,
-    "5X-LARGE": 256, "X5LARGE": 256, "6X-LARGE": 512, "X6LARGE": 512,
+    "X-SMALL": 1,
+    "XSMALL": 1,
+    "SMALL": 2,
+    "MEDIUM": 4,
+    "LARGE": 8,
+    "X-LARGE": 16,
+    "XLARGE": 16,
+    "2X-LARGE": 32,
+    "XXLARGE": 32,
+    "3X-LARGE": 64,
+    "XXXLARGE": 64,
+    "4X-LARGE": 128,
+    "X4LARGE": 128,
+    "5X-LARGE": 256,
+    "X5LARGE": 256,
+    "6X-LARGE": 512,
+    "X6LARGE": 512,
 }
 
 

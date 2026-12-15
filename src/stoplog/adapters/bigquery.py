@@ -44,24 +44,48 @@ CRM_TEST = "https://cloudresourcemanager.googleapis.com/v1/projects/{project}:te
 
 #: Project-level permissions that let the identity change data or metadata.
 PROJECT_WRITE_PERMISSIONS = [
-    "bigquery.datasets.create", "bigquery.datasets.update", "bigquery.datasets.delete",
-    "bigquery.tables.create", "bigquery.tables.update", "bigquery.tables.updateData", "bigquery.tables.delete",
-    "bigquery.routines.create", "bigquery.routines.update", "bigquery.routines.delete",
-    "bigquery.models.create", "bigquery.models.updateData", "bigquery.models.delete",
-    "bigquery.transfers.update", "bigquery.jobs.update",
+    "bigquery.datasets.create",
+    "bigquery.datasets.update",
+    "bigquery.datasets.delete",
+    "bigquery.tables.create",
+    "bigquery.tables.update",
+    "bigquery.tables.updateData",
+    "bigquery.tables.delete",
+    "bigquery.routines.create",
+    "bigquery.routines.update",
+    "bigquery.routines.delete",
+    "bigquery.models.create",
+    "bigquery.models.updateData",
+    "bigquery.models.delete",
+    "bigquery.transfers.update",
+    "bigquery.jobs.update",
 ]
 #: Permissions that let the identity grant itself more, or act as someone else.
 ADMIN_PERMISSIONS = [
-    "resourcemanager.projects.setIamPolicy", "iam.serviceAccounts.actAs",
-    "iam.serviceAccounts.getAccessToken", "iam.serviceAccountKeys.create",
+    "resourcemanager.projects.setIamPolicy",
+    "iam.serviceAccounts.actAs",
+    "iam.serviceAccounts.getAccessToken",
+    "iam.serviceAccountKeys.create",
 ]
 #: Reported, not refused: connections let remote functions and federated queries run
 #: with the connection's own service account.
 WARN_PERMISSIONS = ["bigquery.connections.use"]
-TABLE_WRITE_PERMISSIONS = ["bigquery.tables.updateData", "bigquery.tables.update", "bigquery.tables.delete", "bigquery.tables.setIamPolicy"]
+TABLE_WRITE_PERMISSIONS = [
+    "bigquery.tables.updateData",
+    "bigquery.tables.update",
+    "bigquery.tables.delete",
+    "bigquery.tables.setIamPolicy",
+]
 #: Dataset access-list roles that can write (legacy names and IAM role names).
-WRITE_ACL_ROLES = {"WRITER", "OWNER", "roles/bigquery.dataEditor", "roles/bigquery.dataOwner", "roles/bigquery.admin",
-                   "roles/editor", "roles/owner"}
+WRITE_ACL_ROLES = {
+    "WRITER",
+    "OWNER",
+    "roles/bigquery.dataEditor",
+    "roles/bigquery.dataOwner",
+    "roles/bigquery.admin",
+    "roles/editor",
+    "roles/owner",
+}
 MAX_TABLES_CHECKED = 1000
 SAFE_ROUTINE_LANGUAGES = {"SQL", "JAVASCRIPT"}
 
@@ -145,7 +169,8 @@ class BigQueryAdapter(Adapter):
             creds, _ = google.auth.default(scopes=SCOPES)
         if conf.impersonate_service_account:
             creds = impersonated_credentials.Credentials(
-                source_credentials=creds, target_principal=conf.impersonate_service_account, target_scopes=SCOPES)
+                source_credentials=creds, target_principal=conf.impersonate_service_account, target_scopes=SCOPES
+            )
         identity = conf.impersonate_service_account or getattr(creds, "service_account_email", None)
         if identity in ("default", ""):
             identity = None
@@ -170,29 +195,40 @@ class BigQueryAdapter(Adapter):
     def preflight(self) -> list[str]:
         warnings: list[str] = []
         if not self.conf.credentials_file and not self.conf.impersonate_service_account:
-            warnings.append("using Application Default Credentials; prefer a dedicated service account with only "
-                            "roles/bigquery.dataViewer (on the datasets) + roles/bigquery.jobUser (on the project).")
+            warnings.append(
+                "using Application Default Credentials; prefer a dedicated service account with only "
+                "roles/bigquery.dataViewer (on the datasets) + roles/bigquery.jobUser (on the project)."
+            )
         problems: list[str] = []
         try:
-            granted = self._project_permissions(PROJECT_WRITE_PERMISSIONS + ADMIN_PERMISSIONS + WARN_PERMISSIONS + ["bigquery.jobs.create"])
+            granted = self._project_permissions(
+                PROJECT_WRITE_PERMISSIONS + ADMIN_PERMISSIONS + WARN_PERMISSIONS + ["bigquery.jobs.create"]
+            )
         except Exception as e:
             raise PreflightError(
                 f"could not test the identity's IAM permissions on project {self.conf.project} (fail-closed): "
                 f"{type(e).__name__}: {str(e)[:300]}. Enable the Cloud Resource Manager API "
-                f"(gcloud services enable cloudresourcemanager.googleapis.com --project {self.conf.project}).") from e
+                f"(gcloud services enable cloudresourcemanager.googleapis.com --project {self.conf.project})."
+            ) from e
         admin = sorted(set(granted) & set(ADMIN_PERMISSIONS))
         if admin:
-            raise PreflightError(f"the BigQuery identity has admin permissions on project {self.conf.project}: "
-                                 f"{', '.join(admin)}. Use a service account with only dataViewer and jobUser.")
+            raise PreflightError(
+                f"the BigQuery identity has admin permissions on project {self.conf.project}: "
+                f"{', '.join(admin)}. Use a service account with only dataViewer and jobUser."
+            )
         if "bigquery.jobs.create" not in granted:
-            raise PreflightError(f"the BigQuery identity cannot create jobs in project {self.conf.project}; "
-                                 "grant roles/bigquery.jobUser on the project.")
+            raise PreflightError(
+                f"the BigQuery identity cannot create jobs in project {self.conf.project}; "
+                "grant roles/bigquery.jobUser on the project."
+            )
         writes = sorted(set(granted) & set(PROJECT_WRITE_PERMISSIONS))
         if writes:
             problems.append(f"project {self.conf.project}: {', '.join(writes)}")
         for p in sorted(set(granted) & set(WARN_PERMISSIONS)):
-            warnings.append(f"the identity has {p}: remote functions and federated queries can run through connections "
-                            "(the guard blocks EXTERNAL_QUERY and remote functions, but grants are the backstop).")
+            warnings.append(
+                f"the identity has {p}: remote functions and federated queries can run through connections "
+                "(the guard blocks EXTERNAL_QUERY and remote functions, but grants are the backstop)."
+            )
 
         try:
             datasets = self._datasets()
@@ -201,15 +237,21 @@ class BigQueryAdapter(Adapter):
         except PreflightError:
             raise
         except Exception as e:
-            raise PreflightError(f"could not check BigQuery dataset and table permissions (fail-closed): "
-                                 f"{type(e).__name__}: {str(e)[:300]}") from e
+            raise PreflightError(
+                f"could not check BigQuery dataset and table permissions (fail-closed): "
+                f"{type(e).__name__}: {str(e)[:300]}"
+            ) from e
         if problems and not self.conf.allow_write_grants:
-            raise PreflightError("the BigQuery identity can write (" + "; ".join(problems) + "). Use a service account "
-                                 "with only roles/bigquery.dataViewer and roles/bigquery.jobUser, or set "
-                                 "allow_write_grants: true if writes are intended.")
+            raise PreflightError(
+                "the BigQuery identity can write (" + "; ".join(problems) + "). Use a service account "
+                "with only roles/bigquery.dataViewer and roles/bigquery.jobUser, or set "
+                "allow_write_grants: true if writes are intended."
+            )
         if problems:
             warnings.append("allow_write_grants is on; the identity can write: " + "; ".join(problems))
-        warnings.append("read-only is enforced by the AST guard, the dry-run statement type and the identity's IAM grants.")
+        warnings.append(
+            "read-only is enforced by the AST guard, the dry-run statement type and the identity's IAM grants."
+        )
         return warnings
 
     def _project_permissions(self, permissions: list[str]) -> list[str]:
@@ -234,11 +276,15 @@ class BigQueryAdapter(Adapter):
             elif etype == "specialGroup" and eid in ("allAuthenticatedUsers", "allUsers"):
                 problems.append(f"dataset {ds}: {role} granted to {eid}")
             elif etype in ("groupByEmail", "domain"):
-                warnings.append(f"dataset {ds}: {role} is granted to {etype} {eid}; group membership cannot be checked, "
-                                "so make sure the Stoplog identity is not in it.")
+                warnings.append(
+                    f"dataset {ds}: {role} is granted to {etype} {eid}; group membership cannot be checked, "
+                    "so make sure the Stoplog identity is not in it."
+                )
         tables = list(self.client.list_tables(ds, max_results=MAX_TABLES_CHECKED + 1))
         if len(tables) > MAX_TABLES_CHECKED:
-            warnings.append(f"dataset {ds} has more than {MAX_TABLES_CHECKED} tables; only the first {MAX_TABLES_CHECKED} were checked for write permissions.")
+            warnings.append(
+                f"dataset {ds} has more than {MAX_TABLES_CHECKED} tables; only the first {MAX_TABLES_CHECKED} were checked for write permissions."
+            )
         for t in tables[:MAX_TABLES_CHECKED]:
             res = self.client.test_iam_permissions(f"{t.project}.{t.dataset_id}.{t.table_id}", TABLE_WRITE_PERMISSIONS)
             granted = sorted(set(res.get("permissions", [])) & set(TABLE_WRITE_PERMISSIONS))
@@ -261,7 +307,10 @@ class BigQueryAdapter(Adapter):
         if hit is None:
             try:
                 t = self.client.get_table(key)
-                hit = (str(getattr(t, "table_type", "") or "TABLE"), list(getattr(t, "clustering_fields", None) or []) or None)
+                hit = (
+                    str(getattr(t, "table_type", "") or "TABLE"),
+                    list(getattr(t, "clustering_fields", None) or []) or None,
+                )
             except Exception:
                 hit = ("UNKNOWN", None)
             self._tables.put(key, hit)
@@ -294,8 +343,11 @@ class BigQueryAdapter(Adapter):
         except Exception as e:
             return CostEstimate.failed("bigquery.dry_run", f"{type(e).__name__}: {str(e)[:300]}")
         if bad:
-            return CostEstimate.failed("bigquery.dry_run", "the query calls code outside BigQuery that the dry run does not price "
-                                       "and that can reach any endpoint: " + "; ".join(bad))
+            return CostEstimate.failed(
+                "bigquery.dry_run",
+                "the query calls code outside BigQuery that the dry run does not price "
+                "and that can reach any endpoint: " + "; ".join(bad),
+            )
         clustered = sorted(k for k, (_, cl) in kinds.items() if cl)
         external = sorted(k for k, (tt, _) in kinds.items() if tt in ("EXTERNAL", "UNKNOWN"))
         views = sorted(k for k, (tt, _) in kinds.items() if tt in ("VIEW", "MATERIALIZED_VIEW", "METADATA"))
@@ -332,7 +384,9 @@ class BigQueryAdapter(Adapter):
             self._stypes.put(sql, stype)
         return stype
 
-    def execute(self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None) -> QueryResult:
+    def execute(
+        self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None
+    ) -> QueryResult:
         if warehouse:
             raise AdapterError("BigQuery adapter cannot route to another warehouse")
         if not self.conf.allow_write_grants:
@@ -341,10 +395,15 @@ class BigQueryAdapter(Adapter):
             except Exception as e:
                 raise AdapterError(f"BigQuery error: {str(e)[:300]}") from e
             if str(stype or "").upper() != "SELECT":
-                raise AdapterError(f"BigQuery reports statement type {stype}, not SELECT; refused (BigQuery runs "
-                                   "stacked statements as a script).")
-        kw: dict = {"use_query_cache": True, "job_timeout_ms": int(timeout_seconds * 1000),
-                    "labels": {_label(k): _label(v) for k, v in {"app": "stoplog", **(tags or {})}.items()}}
+                raise AdapterError(
+                    f"BigQuery reports statement type {stype}, not SELECT; refused (BigQuery runs "
+                    "stacked statements as a script)."
+                )
+        kw: dict = {
+            "use_query_cache": True,
+            "job_timeout_ms": int(timeout_seconds * 1000),
+            "labels": {_label(k): _label(v) for k, v in {"app": "stoplog", **(tags or {})}.items()},
+        }
         if max_bytes_billed is not None:
             kw["maximum_bytes_billed"] = int(max_bytes_billed)
         job = None
@@ -359,7 +418,9 @@ class BigQueryAdapter(Adapter):
                     job.cancel()
                 except Exception:
                     pass
-                raise AdapterError(f"BigQuery timeout after {timeout_seconds}s; job {getattr(job, 'job_id', '?')} cancelled") from e
+                raise AdapterError(
+                    f"BigQuery timeout after {timeout_seconds}s; job {getattr(job, 'job_id', '?')} cancelled"
+                ) from e
             where = f" (job {job.job_id})" if job is not None and getattr(job, "job_id", None) else ""
             raise AdapterError(f"BigQuery error{where}: {str(e)[:300]}") from e
         billed = getattr(job, "total_bytes_billed", None)

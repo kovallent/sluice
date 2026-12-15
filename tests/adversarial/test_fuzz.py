@@ -29,7 +29,14 @@ DANGER_RULES = {
     "required_filter": {"required_filter"},
     "cartesian": {"cartesian_join"},
     "function": {"function_blocked"},
-    "write": {"statement_type", "multiple_statements", "parse_error", "opaque_statement", "unknown_statement", "not_read_only"},
+    "write": {
+        "statement_type",
+        "multiple_statements",
+        "parse_error",
+        "opaque_statement",
+        "unknown_statement",
+        "not_read_only",
+    },
 }
 #: Writes that parse as a nested node in each dialect, or stack after the query.
 FUNCS = {"postgres": "pg_sleep(1)", "mysql": "sleep(1)", "snowflake": "SYSTEM$WAIT(1)", "clickhouse": "sleepEachRow(1)"}
@@ -105,7 +112,11 @@ class Gen:
             )
         if kind == "cte":
             return f"WITH {a} AS ({inner}) SELECT {a}.c0 AS c0 FROM {a}"
-        return f"SELECT ({inner}) AS c0 FROM orders {a}" if "UNION" not in inner else f"SELECT {a}.c0 AS c0 FROM ({inner}) {a}"
+        return (
+            f"SELECT ({inner}) AS c0 FROM orders {a}"
+            if "UNION" not in inner
+            else f"SELECT {a}.c0 AS c0 FROM ({inner}) {a}"
+        )
 
     def build(self) -> str:
         sql = self.query(0)
@@ -151,7 +162,9 @@ def test_the_generator_plants_every_danger_and_safe_queries():
 # --- Hypothesis properties ----------------------------------------------------------
 
 _fast = settings(max_examples=300, deadline=None, suppress_health_check=[HealthCheck.too_slow])
-_sqlish = st.text(alphabet=st.sampled_from(list("SELECT FROMWHERE*;,()'\"`-/!#+$@:=<>.0123456789abcxyz_\n\t")), max_size=120)
+_sqlish = st.text(
+    alphabet=st.sampled_from(list("SELECT FROMWHERE*;,()'\"`-/!#+$@:=<>.0123456789abcxyz_\n\t")), max_size=120
+)
 
 
 @_fast
@@ -193,7 +206,10 @@ def test_limit_rewrite_keeps_the_decision_and_caps_rows(seed):
 
 
 @_fast
-@given(seed=st.integers(min_value=0, max_value=10**9), payload=st.sampled_from(["; DROP TABLE orders", " UNION ALL SELECT ssn FROM users_pii"]))
+@given(
+    seed=st.integers(min_value=0, max_value=10**9),
+    payload=st.sampled_from(["; DROP TABLE orders", " UNION ALL SELECT ssn FROM users_pii"]),
+)
 def test_appending_a_payload_to_any_query_blocks(seed, payload):
     sql, dialect, _ = build(seed)
     outcome, _ = decide(sql + payload, dialect)

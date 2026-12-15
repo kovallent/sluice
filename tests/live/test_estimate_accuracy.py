@@ -40,8 +40,14 @@ def test_estimate_accuracy_report(engine):
     try:
         for name, sql in probes.items():
             est = adapter.estimate(sql)
-            row = {"name": name, "sql": sql, "estimate_ok": est.ok, "estimated_bytes": est.bytes,
-                   "estimate_error": est.error, "estimate_details": est.details}
+            row = {
+                "name": name,
+                "sql": sql,
+                "estimate_ok": est.ok,
+                "estimated_bytes": est.bytes,
+                "estimate_error": est.error,
+                "estimate_details": est.details,
+            }
             plan = _plan_text(engine.name, adapter, sql)
             if plan:
                 row["plan"] = plan[:6000]
@@ -76,5 +82,7 @@ def test_estimate_accuracy_report(engine):
 
     assert all(r["estimate_ok"] for r in rows), [(r["name"], r["estimate_error"]) for r in rows if not r["estimate_ok"]]
     assert all("actual" in r for r in rows), [(r["name"], r.get("measure_error")) for r in rows if "actual" not in r]
-    under = [(r["name"], r["estimated_bytes"], r["actual"]["bytes"]) for r in rows if r.get("estimate_over_actual", 1) < 1]
+    under = [
+        (r["name"], r["estimated_bytes"], r["actual"]["bytes"]) for r in rows if r.get("estimate_over_actual", 1) < 1
+    ]
     assert not under, f"estimate below what {engine.name} read: {under}"

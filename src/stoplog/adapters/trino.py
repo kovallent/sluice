@@ -35,7 +35,14 @@ from .base import Adapter, AdapterError, PreflightError, QueryResult, jsonable
 _ESTIMATE_CACHE = 256
 SCAN_CAP_SLACK = 16 * 1024**2
 #: Errors from a write probe that mean "this user cannot write here".
-_SAFE_PROBE_ERRORS = ("PERMISSION_DENIED", "ACCESS_DENIED", "Access Denied", "NOT_SUPPORTED", "does not support", "READ_ONLY")
+_SAFE_PROBE_ERRORS = (
+    "PERMISSION_DENIED",
+    "ACCESS_DENIED",
+    "Access Denied",
+    "NOT_SUPPORTED",
+    "does not support",
+    "READ_ONLY",
+)
 PROBE_TABLE = "stoplog_preflight_probe"
 
 
@@ -78,16 +85,32 @@ class TrinoAdapter(Adapter):
 
         auth = BasicAuthentication(conf.user, conf.password) if conf.password else None
 
-        def run_fn(sql: str, *, properties: dict | None = None, tags: list[str] | None = None,
-                   read_only: bool = False, max_rows: int | None = None):
+        def run_fn(
+            sql: str,
+            *,
+            properties: dict | None = None,
+            tags: list[str] | None = None,
+            read_only: bool = False,
+            max_rows: int | None = None,
+        ):
             session = ClientSession(
-                user=conf.user, catalog=conf.catalog, schema=conf.schema_, source="stoplog",
-                properties=dict(properties or {}), client_tags=list(tags or []),
+                user=conf.user,
+                catalog=conf.catalog,
+                schema=conf.schema_,
+                source="stoplog",
+                properties=dict(properties or {}),
+                client_tags=list(tags or []),
             )
 
             def request() -> TrinoRequest:
-                return TrinoRequest(host=conf.host, port=conf.port, client_session=session,
-                                    http_scheme=conf.http_scheme, auth=auth, verify=conf.verify)
+                return TrinoRequest(
+                    host=conf.host,
+                    port=conf.port,
+                    client_session=session,
+                    http_scheme=conf.http_scheme,
+                    auth=auth,
+                    verify=conf.verify,
+                )
 
             req = request()
             tx = None
@@ -146,7 +169,8 @@ class TrinoAdapter(Adapter):
                 problems += self._probe_catalog(str(catalog))
             if problems:
                 raise PreflightError(
-                    f"user {user} can write (set allow_write_grants: true only if intended): " + "; ".join(problems[:10])
+                    f"user {user} can write (set allow_write_grants: true only if intended): "
+                    + "; ".join(problems[:10])
                 )
         warnings.append("Trino has no grant listing; write access was probed with EXPLAIN (TYPE VALIDATE).")
         if not self.conf.read_only:
@@ -264,7 +288,9 @@ class TrinoAdapter(Adapter):
             },
         )
 
-    def execute(self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None) -> QueryResult:
+    def execute(
+        self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None
+    ) -> QueryResult:
         if warehouse:
             raise AdapterError("Trino adapter cannot route to another cluster")
         props = {
@@ -279,7 +305,9 @@ class TrinoAdapter(Adapter):
             props["query_max_scan_physical_bytes"] = f"{cap}B"
         client_tags = ["stoplog"] + [f"{k}={v}"[:100] for k, v in sorted((tags or {}).items())]
         try:
-            cols, rows, qid = self._run(sql, properties=props, tags=client_tags, read_only=self.conf.read_only, max_rows=max_rows)
+            cols, rows, qid = self._run(
+                sql, properties=props, tags=client_tags, read_only=self.conf.read_only, max_rows=max_rows
+            )
         except AdapterError:
             raise
         except Exception as e:

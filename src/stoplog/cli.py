@@ -1,13 +1,13 @@
 """`stoplog` command line.
 
-  stoplog demo                         30-second local tour (DuckDB, no credentials)
-  stoplog init [--path policies.yaml]  write a starter policy
-  stoplog check "SQL" [--policy F]     decide without executing (static + dry run)
-  stoplog run "SQL" [--policy F]       govern and execute one query
-  stoplog serve [--policy F]           run the governed MCP server (stdio or HTTP)
-  stoplog doctor [--policy F]          validate the policy and connection safety
-  stoplog approvals list|show|approve|deny
-  stoplog bench [--corpus F]           run the dangerous-SQL benchmark
+stoplog demo                         30-second local tour (DuckDB, no credentials)
+stoplog init [--path policies.yaml]  write a starter policy
+stoplog check "SQL" [--policy F]     decide without executing (static + dry run)
+stoplog run "SQL" [--policy F]       govern and execute one query
+stoplog serve [--policy F]           run the governed MCP server (stdio or HTTP)
+stoplog doctor [--policy F]          validate the policy and connection safety
+stoplog approvals list|show|approve|deny
+stoplog bench [--corpus F]           run the dangerous-SQL benchmark
 """
 
 from __future__ import annotations
@@ -60,7 +60,14 @@ def cmd_init(args) -> int:
 def cmd_check_or_run(args, execute: bool) -> int:
     guard = _guard(args)
     agent, session = _identity(args)
-    o = guard.run(args.sql, agent_id=agent, session_id=session, approval_id=getattr(args, "approval_id", None), execute=execute, tool="cli.run" if execute else "cli.check")
+    o = guard.run(
+        args.sql,
+        agent_id=agent,
+        session_id=session,
+        approval_id=getattr(args, "approval_id", None),
+        execute=execute,
+        tool="cli.run" if execute else "cli.check",
+    )
     print(json.dumps(o.to_dict(), indent=2, default=str))
     return 0 if o.status in ("allowed", "rewritten", "routed") else 2
 
@@ -84,7 +91,9 @@ def cmd_doctor(args) -> int:
     print(f"policy OK (fingerprint {policy.fingerprint()})")
     print(f"  statements allowed: {policy.statements.allow}")
     print(f"  max rows {policy.limits.max_rows}, timeout {policy.limits.statement_timeout_seconds}s")
-    print(f"  cost: approval >${policy.cost.approval_usd}, block >${policy.cost.max_usd}; budgets: session ${policy.budgets.per_session_usd}, agent ${policy.budgets.per_agent_usd}/{policy.budgets.agent_window_hours:g}h")
+    print(
+        f"  cost: approval >${policy.cost.approval_usd}, block >${policy.cost.max_usd}; budgets: session ${policy.budgets.per_session_usd}, agent ${policy.budgets.per_agent_usd}/{policy.budgets.agent_window_hours:g}h"
+    )
     print(f"  audit: {policy.audit.path}")
     conn = load_connection(args.policy)
     adapter = build_adapter(conn)
@@ -107,7 +116,9 @@ def cmd_approvals(args) -> int:
             print("no pending approvals")
         for r in reqs:
             usd = r.estimate.get("usd")
-            print(f"{r.id}  {r.status:8}  agent={r.agent_id}  est={f'${usd:.2f}' if usd is not None else '?'} ({r.estimate.get('accuracy', '?')})  {r.sql[:80]}")
+            print(
+                f"{r.id}  {r.status:8}  agent={r.agent_id}  est={f'${usd:.2f}' if usd is not None else '?'} ({r.estimate.get('accuracy', '?')})  {r.sql[:80]}"
+            )
         return 0
     if not args.id:
         print("approval id required", file=sys.stderr)
@@ -123,7 +134,10 @@ def cmd_approvals(args) -> int:
     # approve / deny: a human at an interactive terminal must confirm.
     print(json.dumps({"sql": r.sql, "estimate": r.estimate, "reasons": r.reasons, "agent": r.agent_id}, indent=2))
     if not sys.stdin.isatty():
-        print("refusing: approvals need an interactive terminal, so an agent cannot approve its own query.", file=sys.stderr)
+        print(
+            "refusing: approvals need an interactive terminal, so an agent cannot approve its own query.",
+            file=sys.stderr,
+        )
         return 1
     answer = input(f"Type the approval id to {args.action}: ").strip()
     if answer != r.id:
@@ -145,7 +159,9 @@ def cmd_bench(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="stoplog", description="Fail-closed MCP gateway with cost guardrails for AI agents on data warehouses.")
+    p = argparse.ArgumentParser(
+        prog="stoplog", description="Fail-closed MCP gateway with cost guardrails for AI agents on data warehouses."
+    )
     p.add_argument("--version", action="version", version=f"stoplog {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 

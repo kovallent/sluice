@@ -39,7 +39,8 @@ def history(adapter, query_id: str, warehouse: str | None = None, wait: float = 
     while True:
         cols, rows = adapter._query(
             "SELECT * FROM TABLE(INFORMATION_SCHEMA.QUERY_HISTORY_BY_SESSION(RESULT_LIMIT => 1000)) WHERE QUERY_ID = %s",
-            (query_id,), warehouse=warehouse,
+            (query_id,),
+            warehouse=warehouse,
         )
         if rows:
             row = dict(zip([c.upper() for c in cols], rows[0]))
@@ -101,7 +102,8 @@ def test_secondary_roles_are_turned_off(snowflake_engine, ro):
         cur.execute("SELECT CURRENT_SECONDARY_ROLES()")
         secondary = cur.fetchone()[0]
         assert not _no_secondary_roles(secondary), (
-            f"expected the CI user's secondary roles to be on (setup.sql step 6), got {secondary}")
+            f"expected the CI user's secondary roles to be on (setup.sql step 6), got {secondary}"
+        )
         before = snowflake_engine.scratch_count()
         cur.execute(f"INSERT INTO {T}.SCRATCH VALUES (1)")  # the hazard: a 'read-only' session writes
         assert snowflake_engine.scratch_count() == before + 1
@@ -117,7 +119,9 @@ def test_secondary_roles_are_turned_off(snowflake_engine, ro):
 
 
 def test_routing_connection_has_secondary_roles_off_too(snowflake_engine, ro):
-    _, rows = ro._query("SELECT CURRENT_SECONDARY_ROLES(), CURRENT_WAREHOUSE()", warehouse=snowflake_engine.capped_warehouse)
+    _, rows = ro._query(
+        "SELECT CURRENT_SECONDARY_ROLES(), CURRENT_WAREHOUSE()", warehouse=snowflake_engine.capped_warehouse
+    )
     assert json.loads(rows[0][0]).get("roles") == "" and rows[0][1] == snowflake_engine.capped_warehouse
 
 
@@ -156,7 +160,14 @@ def test_estimate_counts_repeated_scans(ro):
     assert twice.bytes >= 2 * once.bytes * 0.99, (once.bytes, twice.bytes)
 
 
-@pytest.mark.parametrize("sql", ["SELECT FROM WHERE nope", f"SELECT * FROM {T}.NO_SUCH_TABLE", "SELECT no_such_column FROM STOPLOG_TEST.STOPLOG.ORDERS"])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT FROM WHERE nope",
+        f"SELECT * FROM {T}.NO_SUCH_TABLE",
+        "SELECT no_such_column FROM STOPLOG_TEST.STOPLOG.ORDERS",
+    ],
+)
 def test_estimate_errors_are_returned_not_raised(ro, sql):
     e = ro.estimate(sql)
     assert not e.ok and e.error and e.source == "snowflake.explain"
@@ -229,8 +240,12 @@ def test_stacked_statements_are_refused_by_the_connector(snowflake_engine):
 
 
 def test_query_tag_and_timeout_reach_query_history(ro):
-    r = ro.execute(f"SELECT COUNT(*) AS n FROM {T}.CUSTOMERS", timeout_seconds=45, max_rows=1,
-                   tags={"agent_id": "live-agent", "session_id": "s-1", "query_id": "q-1"})
+    r = ro.execute(
+        f"SELECT COUNT(*) AS n FROM {T}.CUSTOMERS",
+        timeout_seconds=45,
+        max_rows=1,
+        tags={"agent_id": "live-agent", "session_id": "s-1", "query_id": "q-1"},
+    )
     row = history(ro, r.query_id)
     tag = json.loads(row["QUERY_TAG"])
     assert tag == {"app": "stoplog", "agent_id": "live-agent", "session_id": "s-1", "query_id": "q-1"}
@@ -252,12 +267,18 @@ def test_estimate_reads_the_real_warehouse(snowflake_engine, ro):
     report = os.environ.get("STOPLOG_LIVE_REPORT_DIR")
     if report:
         Path(report).mkdir(parents=True, exist_ok=True)
-        (Path(report) / "snowflake-warehouses.json").write_text(json.dumps({"default": d, "routed": routed.details["routed"]}, indent=2, default=str))
+        (Path(report) / "snowflake-warehouses.json").write_text(
+            json.dumps({"default": d, "routed": routed.details["routed"]}, indent=2, default=str)
+        )
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-            f.write("\n### Snowflake warehouses as priced\n\n| warehouse | type | size | generation | credit multiplier |\n|---|---|---|---|---|\n")
+            f.write(
+                "\n### Snowflake warehouses as priced\n\n| warehouse | type | size | generation | credit multiplier |\n|---|---|---|---|---|\n"
+            )
             for w in (d, routed.details["routed"]):
-                f.write(f"| {w['warehouse']} | {w['warehouse_type']} | {w['actual_size']} | {w['generation']} | {w['credit_multiplier']} |\n")
+                f.write(
+                    f"| {w['warehouse']} | {w['warehouse_type']} | {w['actual_size']} | {w['generation']} | {w['credit_multiplier']} |\n"
+                )
 
 
 ADAPTIVE_WH = os.environ.get("SNOWFLAKE_ADAPTIVE_WAREHOUSE", "STOPLOG_ADAPTIVE_WH")
@@ -281,26 +302,38 @@ def test_adaptive_warehouse_is_blocked_while_cost_rules_are_on(snowflake_engine,
         o = Guard(make_policy(tmp_path), ad).run(sql, agent_id="live", session_id="adaptive")
         assert o.status == "blocked" and not o.executed, o.to_dict()
         if os.environ.get("SNOWFLAKE_ADAPTIVE_REQUIRED") == "1":
-            assert exists, f"{ADAPTIVE_WH} is required (SNOWFLAKE_ADAPTIVE_REQUIRED=1) but not visible to the read-only role"
+            assert exists, (
+                f"{ADAPTIVE_WH} is required (SNOWFLAKE_ADAPTIVE_REQUIRED=1) but not visible to the read-only role"
+            )
         if exists:
             assert "ADAPTIVE" in e.error and "ADAPTIVE" in o.reasons[0]["message"], (e.error, o.reasons)
             assert any("ADAPTIVE" in w for w in ad.preflight())
         else:
-            print(f"::warning::{ADAPTIVE_WH} does not exist, so the adaptive block was checked with mocks only; "
-                  "run tests/live/snowflake/adaptive.sql to cover it live")
+            print(
+                f"::warning::{ADAPTIVE_WH} does not exist, so the adaptive block was checked with mocks only; "
+                "run tests/live/snowflake/adaptive.sql to cover it live"
+            )
         report = os.environ.get("STOPLOG_LIVE_REPORT_DIR")
         if report:
             Path(report).mkdir(parents=True, exist_ok=True)
-            (Path(report) / "snowflake-adaptive.json").write_text(json.dumps(
-                {"adaptive_warehouse_exists": exists, "estimate_error": e.error, "status": o.status}, indent=2))
+            (Path(report) / "snowflake-adaptive.json").write_text(
+                json.dumps(
+                    {"adaptive_warehouse_exists": exists, "estimate_error": e.error, "status": o.status}, indent=2
+                )
+            )
     finally:
         ad.close()
 
 
 def test_routed_query_runs_on_the_capped_warehouse(snowflake_engine, ro):
     capped = snowflake_engine.capped_warehouse
-    r = ro.execute(f"SELECT COUNT(*) AS n FROM {T}.CUSTOMERS", timeout_seconds=60, max_rows=1, warehouse=capped,
-                   tags={"routed": True})
+    r = ro.execute(
+        f"SELECT COUNT(*) AS n FROM {T}.CUSTOMERS",
+        timeout_seconds=60,
+        max_rows=1,
+        warehouse=capped,
+        tags={"routed": True},
+    )
     assert r.warehouse == capped and r.rows == [[100]]
     row = history(ro, r.query_id, warehouse=capped)
     assert row["WAREHOUSE_NAME"] == capped and json.loads(row["QUERY_TAG"])["routed"] is True
@@ -327,14 +360,22 @@ def test_governed_path_end_to_end(snowflake_engine, tmp_path):
     )
     guard = Guard(policy, adapter)
     try:
-        ok = guard.run("SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
-                       agent_id="a", session_id="s")
+        ok = guard.run(
+            "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
+            agent_id="a",
+            session_id="s",
+        )
         assert ok.status in ("allowed", "rewritten"), ok.reasons
         assert ok.executed and len(ok.result.rows) == 5
         assert ok.estimate and ok.estimate["accuracy"] == "heuristic" and ok.estimate["source"] == "snowflake.explain"
 
-        for sql in ("SELECT ssn FROM users_pii", "SELECT * FROM STOPLOG_TEST.STOPLOG.USERS_PII",
-                    "INSERT INTO scratch VALUES (1)", "USE SECONDARY ROLES ALL", "SELECT 1; SELECT 2"):
+        for sql in (
+            "SELECT ssn FROM users_pii",
+            "SELECT * FROM STOPLOG_TEST.STOPLOG.USERS_PII",
+            "INSERT INTO scratch VALUES (1)",
+            "USE SECONDARY ROLES ALL",
+            "SELECT 1; SELECT 2",
+        ):
             blocked = guard.run(sql, agent_id="a", session_id="s")
             assert blocked.status == "blocked" and not blocked.executed, (sql, blocked.status)
 
@@ -342,8 +383,11 @@ def test_governed_path_end_to_end(snowflake_engine, tmp_path):
         held = Guard(hold_policy, adapter).run("SELECT COUNT(*) FROM orders", agent_id="a", session_id="s")
         assert held.status == "held" and not held.executed and held.approval_id
 
-        routed_policy = make_policy(tmp_path / "route", cost={"approval_usd": 5.0, "max_usd": 10.0},
-                                    routing={"heavy_query_usd": 0.0, "warehouse": snowflake_engine.capped_warehouse})
+        routed_policy = make_policy(
+            tmp_path / "route",
+            cost={"approval_usd": 5.0, "max_usd": 10.0},
+            routing={"heavy_query_usd": 0.0, "warehouse": snowflake_engine.capped_warehouse},
+        )
         routed = Guard(routed_policy, adapter).run("SELECT COUNT(*) AS n FROM customers", agent_id="a", session_id="s")
         assert routed.status == "routed" and routed.executed, (routed.status, routed.reasons)
         assert routed.result.warehouse == snowflake_engine.capped_warehouse
@@ -371,9 +415,9 @@ ACCURACY_QUERIES = {
     "orders-limit-no-order": f"SELECT * FROM {T}.ORDERS LIMIT 100",
     "sf1-lineitem-sum": f"SELECT SUM(l_extendedprice) FROM {S1}.LINEITEM",
     "sf1-lineitem-q1": f"SELECT l_returnflag, l_linestatus, SUM(l_quantity), SUM(l_extendedprice * (1 - l_discount)), COUNT(*) "
-                       f"FROM {S1}.LINEITEM WHERE l_shipdate <= DATEADD(day, -90, '1998-12-01'::DATE) GROUP BY 1, 2",
+    f"FROM {S1}.LINEITEM WHERE l_shipdate <= DATEADD(day, -90, '1998-12-01'::DATE) GROUP BY 1, 2",
     "sf1-orders-join": f"SELECT o_orderpriority, COUNT(*) FROM {S1}.ORDERS o JOIN {S1}.LINEITEM l ON l.l_orderkey = o.o_orderkey "
-                       f"WHERE o.o_orderdate >= '1995-01-01' AND o.o_orderdate < '1995-04-01' GROUP BY 1",
+    f"WHERE o.o_orderdate >= '1995-01-01' AND o.o_orderdate < '1995-04-01' GROUP BY 1",
     "sf1-customer-point": f"SELECT * FROM {S1}.CUSTOMER WHERE c_custkey = 42",
     "sf10-lineitem-sum": f"SELECT SUM(l_quantity) FROM {S10}.LINEITEM",
     "sf10-lineitem-wide": f"SELECT SUM(l_quantity), SUM(l_extendedprice), SUM(l_discount), SUM(l_tax), MAX(l_comment) FROM {S10}.LINEITEM",
@@ -400,52 +444,74 @@ def test_cost_estimate_accuracy(ro):
         scans = _table_scans(ro, r.query_id)
         exec_s = (h.get("EXECUTION_TIME") or 0) / 1000.0
         scanned = int(h.get("BYTES_SCANNED") or 0)
-        rows.append({
-            "name": name,
-            "estimated_bytes": est.bytes,
-            "bytes_assigned": est.details.get("bytes_assigned"),
-            "pruned_scan_factor": est.details.get("pruned_scan_factor"),
-            "scanned_bytes": scanned,
-            "bytes_ratio": round(scanned / est.bytes, 4) if est.bytes else None,
-            "partitions_assigned": est.details.get("partitions_assigned"),
-            "partitions_total": est.details.get("partitions_total"),
-            "partitions_scanned": h.get("PARTITIONS_SCANNED"),
-            "cache_percent": h.get("PERCENTAGE_SCANNED_FROM_CACHE"),
-            "estimated_seconds": est.details.get("estimated_seconds"),
-            "estimated_usd": est.usd,
-            "execution_seconds": exec_s,
-            "elapsed_seconds": (h.get("TOTAL_ELAPSED_TIME") or 0) / 1000.0,
-            "warehouse_size": h.get("WAREHOUSE_SIZE"),
-            "generation": est.details.get("generation"),
-            # Marginal compute on a running X-Small (1 credit/hour), at the configured $/credit
-            # times the generation multiplier the estimate assumed (1.0 on generation 1).
-            "actual_usd_marginal": round(exec_s / 3600.0 * ro.conf.credit_usd * est.details.get("credit_multiplier", 1.0), 6),
-            "throughput_bytes_per_s": round(scanned / exec_s) if exec_s > 0.5 else None,
-            "plan_global_stats": json.loads(raw_plan).get("GlobalStats"),
-            "table_scans": scans,
-            "operator_bytes_scanned": sum(int(x.get("bytes_scanned") or 0) for x in scans),
-            "operator_partitions_scanned": sum(int(x.get("partitions_scanned") or 0) for x in scans),
-            "history_query_text_matches": (h.get("QUERY_TEXT") or "").strip() == sql.strip(),
-            "history_bytes_written_to_result": h.get("BYTES_WRITTEN_TO_RESULT"),
-            "history_bytes_spilled": (h.get("BYTES_SPILLED_TO_LOCAL_STORAGE"), h.get("BYTES_SPILLED_TO_REMOTE_STORAGE")),
-        })
+        rows.append(
+            {
+                "name": name,
+                "estimated_bytes": est.bytes,
+                "bytes_assigned": est.details.get("bytes_assigned"),
+                "pruned_scan_factor": est.details.get("pruned_scan_factor"),
+                "scanned_bytes": scanned,
+                "bytes_ratio": round(scanned / est.bytes, 4) if est.bytes else None,
+                "partitions_assigned": est.details.get("partitions_assigned"),
+                "partitions_total": est.details.get("partitions_total"),
+                "partitions_scanned": h.get("PARTITIONS_SCANNED"),
+                "cache_percent": h.get("PERCENTAGE_SCANNED_FROM_CACHE"),
+                "estimated_seconds": est.details.get("estimated_seconds"),
+                "estimated_usd": est.usd,
+                "execution_seconds": exec_s,
+                "elapsed_seconds": (h.get("TOTAL_ELAPSED_TIME") or 0) / 1000.0,
+                "warehouse_size": h.get("WAREHOUSE_SIZE"),
+                "generation": est.details.get("generation"),
+                # Marginal compute on a running X-Small (1 credit/hour), at the configured $/credit
+                # times the generation multiplier the estimate assumed (1.0 on generation 1).
+                "actual_usd_marginal": round(
+                    exec_s / 3600.0 * ro.conf.credit_usd * est.details.get("credit_multiplier", 1.0), 6
+                ),
+                "throughput_bytes_per_s": round(scanned / exec_s) if exec_s > 0.5 else None,
+                "plan_global_stats": json.loads(raw_plan).get("GlobalStats"),
+                "table_scans": scans,
+                "operator_bytes_scanned": sum(int(x.get("bytes_scanned") or 0) for x in scans),
+                "operator_partitions_scanned": sum(int(x.get("partitions_scanned") or 0) for x in scans),
+                "history_query_text_matches": (h.get("QUERY_TEXT") or "").strip() == sql.strip(),
+                "history_bytes_written_to_result": h.get("BYTES_WRITTEN_TO_RESULT"),
+                "history_bytes_spilled": (
+                    h.get("BYTES_SPILLED_TO_LOCAL_STORAGE"),
+                    h.get("BYTES_SPILLED_TO_REMOTE_STORAGE"),
+                ),
+            }
+        )
     timed = [x for x in rows if x["throughput_bytes_per_s"]]
     summary = {
         "queries": len(rows),
         "operator_bytes_within_estimate": sum(1 for x in rows if x["operator_bytes_scanned"] <= x["estimated_bytes"]),
-        "operator_partitions_within_assigned": sum(1 for x in rows if x["operator_partitions_scanned"] <= (x["partitions_assigned"] or 0)),
+        "operator_partitions_within_assigned": sum(
+            1 for x in rows if x["operator_partitions_scanned"] <= (x["partitions_assigned"] or 0)
+        ),
         "history_bytes_within_estimate": sum(1 for x in rows if x["scanned_bytes"] <= x["estimated_bytes"]),
-        "max_history_over_estimate": max(round(x["scanned_bytes"] / x["estimated_bytes"], 3) for x in rows if x["estimated_bytes"]),
-        "median_operator_over_estimate": sorted(round(x["operator_bytes_scanned"] / x["estimated_bytes"], 4) for x in rows if x["estimated_bytes"])[len(rows) // 2],
+        "max_history_over_estimate": max(
+            round(x["scanned_bytes"] / x["estimated_bytes"], 3) for x in rows if x["estimated_bytes"]
+        ),
+        "median_operator_over_estimate": sorted(
+            round(x["operator_bytes_scanned"] / x["estimated_bytes"], 4) for x in rows if x["estimated_bytes"]
+        )[len(rows) // 2],
         "median_bytes_ratio": sorted(x["bytes_ratio"] for x in rows if x["bytes_ratio"] is not None)[len(rows) // 2],
-        "median_throughput_bytes_per_s": sorted(x["throughput_bytes_per_s"] for x in timed)[len(timed) // 2] if timed else None,
+        "median_throughput_bytes_per_s": sorted(x["throughput_bytes_per_s"] for x in timed)[len(timed) // 2]
+        if timed
+        else None,
         "configured_throughput_bytes_per_s": ro.conf.scan_bytes_per_second_per_credit,
         "estimate_at_least_actual": sum(1 for x in rows if x["estimated_usd"] >= x["actual_usd_marginal"]),
         "estimate_no_minimum_at_least_actual": sum(
-            1 for x in rows
-            if snowflake_usd(x["estimated_bytes"], warehouse_size="X-SMALL", credit_usd=ro.conf.credit_usd,
-                             scan_bytes_per_second_per_credit=ro.conf.scan_bytes_per_second_per_credit,
-                             min_seconds=0)[0] >= x["actual_usd_marginal"]),
+            1
+            for x in rows
+            if snowflake_usd(
+                x["estimated_bytes"],
+                warehouse_size="X-SMALL",
+                credit_usd=ro.conf.credit_usd,
+                scan_bytes_per_second_per_credit=ro.conf.scan_bytes_per_second_per_credit,
+                min_seconds=0,
+            )[0]
+            >= x["actual_usd_marginal"]
+        ),
     }
     report = {"summary": summary, "queries": rows}
     out = Path(os.environ.get("STOPLOG_LIVE_REPORT_DIR", ".")) / "snowflake-accuracy.json"
@@ -453,10 +519,14 @@ def test_cost_estimate_accuracy(ro):
     out.write_text(json.dumps(report, indent=2, default=str))
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-            f.write("### Snowflake estimate accuracy\n\n| query | est MB | scanned MB | ratio | part. assigned/total | exec s | est $ | marginal $ |\n|---|---|---|---|---|---|---|---|\n")
+            f.write(
+                "### Snowflake estimate accuracy\n\n| query | est MB | scanned MB | ratio | part. assigned/total | exec s | est $ | marginal $ |\n|---|---|---|---|---|---|---|---|\n"
+            )
             for x in rows:
-                f.write(f"| {x['name']} | {x['estimated_bytes'] / 1e6:.1f} | {x['scanned_bytes'] / 1e6:.1f} | {x['bytes_ratio']} | "
-                        f"{x['partitions_assigned']}/{x['partitions_total']} | {x['execution_seconds']:.2f} | {x['estimated_usd']:.4f} | {x['actual_usd_marginal']:.5f} |\n")
+                f.write(
+                    f"| {x['name']} | {x['estimated_bytes'] / 1e6:.1f} | {x['scanned_bytes'] / 1e6:.1f} | {x['bytes_ratio']} | "
+                    f"{x['partitions_assigned']}/{x['partitions_total']} | {x['execution_seconds']:.2f} | {x['estimated_usd']:.4f} | {x['actual_usd_marginal']:.5f} |\n"
+                )
             f.write(f"\n```json\n{json.dumps(summary, indent=2)}\n```\n")
     print(json.dumps(summary, indent=2))
     for x in rows:
@@ -472,7 +542,9 @@ def test_cost_estimate_accuracy(ro):
     assert all(x["history_query_text_matches"] for x in rows)
     under = [x["name"] for x in rows if x["estimated_usd"] < x["actual_usd_marginal"]]
     assert not under, f"estimated USD below the marginal compute actually used: {under}"
-    assert all(str(x["warehouse_size"]).upper().replace("-", "") == "XSMALL" for x in rows), [x["warehouse_size"] for x in rows]
+    assert all(str(x["warehouse_size"]).upper().replace("-", "") == "XSMALL" for x in rows), [
+        x["warehouse_size"] for x in rows
+    ]
 
 
 # ---------------------------------------------------------------- range-scan probe
@@ -484,10 +556,10 @@ RANGE_PROBES = {
     "week-date-literals": f"SELECT SUM(amount) FROM {T}.ORDERS WHERE order_date >= DATE '2026-07-01' AND order_date < DATE '2026-07-08'",
     "week-between": f"SELECT SUM(amount) FROM {T}.ORDERS WHERE order_date BETWEEN '2026-07-01' AND '2026-07-07'",
     "week-in-list": f"SELECT SUM(amount) FROM {T}.ORDERS WHERE order_date IN ('2026-07-01', '2026-07-02', '2026-07-03', "
-                    f"'2026-07-04', '2026-07-05', '2026-07-06', '2026-07-07')",
+    f"'2026-07-04', '2026-07-05', '2026-07-06', '2026-07-07')",
     "week-count-star": f"SELECT COUNT(*) FROM {T}.ORDERS WHERE order_date >= '2026-07-01' AND order_date < '2026-07-08'",
     "week-all-columns": f"SELECT COUNT(DISTINCT note), SUM(amount), MAX(customer_id), MAX(id) FROM {T}.ORDERS "
-                        f"WHERE order_date >= '2026-07-01' AND order_date < '2026-07-08'",
+    f"WHERE order_date >= '2026-07-01' AND order_date < '2026-07-08'",
     "month-between": f"SELECT SUM(amount) FROM {T}.ORDERS WHERE order_date BETWEEN '2026-05-01' AND '2026-05-31'",
     "quarter-between": f"SELECT SUM(amount) FROM {T}.ORDERS WHERE order_date BETWEEN '2026-04-01' AND '2026-06-30'",
 }
@@ -496,19 +568,26 @@ RANGE_PROBES = {
 def _table_scans(ro, query_id: str) -> list[dict]:
     """Per-TableScan operator statistics for a finished query (partitions scanned and
     total, bytes scanned), from GET_QUERY_OPERATOR_STATS."""
-    cols, rows = ro._query("SELECT OPERATOR_TYPE, OPERATOR_STATISTICS, OPERATOR_ATTRIBUTES FROM TABLE(GET_QUERY_OPERATOR_STATS(%s))",
-                           (query_id,))
+    cols, rows = ro._query(
+        "SELECT OPERATOR_TYPE, OPERATOR_STATISTICS, OPERATOR_ATTRIBUTES FROM TABLE(GET_QUERY_OPERATOR_STATS(%s))",
+        (query_id,),
+    )
     out = []
     for op_type, stats, attrs in rows:
         if str(op_type).lower() != "tablescan":
             continue
         s = json.loads(stats) if isinstance(stats, str) else (stats or {})
         a = json.loads(attrs) if isinstance(attrs, str) else (attrs or {})
-        out.append({"table": a.get("table_name"), "columns": a.get("columns"),
-                    "partitions_scanned": (s.get("pruning") or {}).get("partitions_scanned"),
-                    "partitions_total": (s.get("pruning") or {}).get("partitions_total"),
-                    "bytes_scanned": (s.get("io") or {}).get("bytes_scanned"),
-                    "cache_percent": (s.get("io") or {}).get("percentage_scanned_from_cache")})
+        out.append(
+            {
+                "table": a.get("table_name"),
+                "columns": a.get("columns"),
+                "partitions_scanned": (s.get("pruning") or {}).get("partitions_scanned"),
+                "partitions_total": (s.get("pruning") or {}).get("partitions_total"),
+                "bytes_scanned": (s.get("io") or {}).get("bytes_scanned"),
+                "cache_percent": (s.get("io") or {}).get("percentage_scanned_from_cache"),
+            }
+        )
     return out
 
 
@@ -530,22 +609,41 @@ def test_range_scan_probe(ro):
         h = history(ro, r.query_id)
         time.sleep(1)
         scans = _table_scans(ro, r.query_id)
-        rows.append({"name": name, "global_stats": gs, "estimated_bytes": est.bytes,
-                     "history_bytes_scanned": int(h.get("BYTES_SCANNED") or 0), "table_scans": scans})
+        rows.append(
+            {
+                "name": name,
+                "global_stats": gs,
+                "estimated_bytes": est.bytes,
+                "history_bytes_scanned": int(h.get("BYTES_SCANNED") or 0),
+                "table_scans": scans,
+            }
+        )
     out = Path(os.environ.get("STOPLOG_LIVE_REPORT_DIR", ".")) / "snowflake-range-probe.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(rows, indent=2, default=str))
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-            f.write("### Snowflake range-scan probe\n\n| probe | assigned parts | assigned MB | scan parts | scan MB (op) | history MB |\n|---|---|---|---|---|---|\n")
+            f.write(
+                "### Snowflake range-scan probe\n\n| probe | assigned parts | assigned MB | scan parts | scan MB (op) | history MB |\n|---|---|---|---|---|---|\n"
+            )
             for x in rows:
                 sc = x["table_scans"][0] if x["table_scans"] else {}
-                f.write(f"| {x['name']} | {x['global_stats'].get('partitionsAssigned')}/{x['global_stats'].get('partitionsTotal')} | "
-                        f"{int(x['global_stats'].get('bytesAssigned', 0)) / 1e6:.1f} | {sc.get('partitions_scanned')}/{sc.get('partitions_total')} | "
-                        f"{(sc.get('bytes_scanned') or 0) / 1e6:.1f} | {x['history_bytes_scanned'] / 1e6:.1f} |\n")
+                f.write(
+                    f"| {x['name']} | {x['global_stats'].get('partitionsAssigned')}/{x['global_stats'].get('partitionsTotal')} | "
+                    f"{int(x['global_stats'].get('bytesAssigned', 0)) / 1e6:.1f} | {sc.get('partitions_scanned')}/{sc.get('partitions_total')} | "
+                    f"{(sc.get('bytes_scanned') or 0) / 1e6:.1f} | {x['history_bytes_scanned'] / 1e6:.1f} |\n"
+                )
     print(json.dumps(rows, indent=2, default=str))
-    over = [x["name"] for x in rows if sum(int(s.get("bytes_scanned") or 0) for s in x["table_scans"]) > x["estimated_bytes"]]
+    over = [
+        x["name"]
+        for x in rows
+        if sum(int(s.get("bytes_scanned") or 0) for s in x["table_scans"]) > x["estimated_bytes"]
+    ]
     assert not over, f"a table scan read more than the estimate: {over}"
-    extra = [x["name"] for x in rows
-             if sum(int(s.get("partitions_scanned") or 0) for s in x["table_scans"]) > int(x["global_stats"].get("partitionsAssigned") or 0)]
+    extra = [
+        x["name"]
+        for x in rows
+        if sum(int(s.get("partitions_scanned") or 0) for s in x["table_scans"])
+        > int(x["global_stats"].get("partitionsAssigned") or 0)
+    ]
     assert not extra, f"a table scan read partitions that compile-time pruning did not assign: {extra}"

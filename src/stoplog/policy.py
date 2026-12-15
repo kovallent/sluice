@@ -66,45 +66,117 @@ class ColumnRules(_Strict):
 
 DEFAULT_FUNCTION_BLOCK = [
     # DuckDB / local file and network access
-    "read_*", "glob", "parquet_scan", "sniff_csv", "httpfs_*",
+    "read_*",
+    "glob",
+    "parquet_scan",
+    "sniff_csv",
+    "httpfs_*",
     # Postgres side effects and file access
-    "pg_sleep*", "pg_terminate_backend", "pg_cancel_backend", "pg_read_file", "pg_read_binary_file",
-    "pg_ls_*", "pg_stat_file", "lo_*", "dblink*", "set_config",
+    "pg_sleep*",
+    "pg_terminate_backend",
+    "pg_cancel_backend",
+    "pg_read_file",
+    "pg_read_binary_file",
+    "pg_ls_*",
+    "pg_stat_file",
+    "lo_*",
+    "dblink*",
+    "set_config",
     # Postgres: queries hidden in strings, locks, notifications, sequences, admin
-    "*_to_xml*", "*_to_xmlschema", "pg_notify", "pg_advisory*", "pg_try_advisory*",
-    "nextval", "setval", "pg_reload_conf", "pg_rotate_logfile", "pg_switch_wal", "pg_promote",
-    "pg_create_*", "pg_drop_*", "pg_logical_*", "pg_replication_*", "pg_stat_reset*",
-    "pg_file_*", "pg_import_*", "pg_export_snapshot", "pg_log_backend_memory_contexts",
+    "*_to_xml*",
+    "*_to_xmlschema",
+    "pg_notify",
+    "pg_advisory*",
+    "pg_try_advisory*",
+    "nextval",
+    "setval",
+    "pg_reload_conf",
+    "pg_rotate_logfile",
+    "pg_switch_wal",
+    "pg_promote",
+    "pg_create_*",
+    "pg_drop_*",
+    "pg_logical_*",
+    "pg_replication_*",
+    "pg_stat_reset*",
+    "pg_file_*",
+    "pg_import_*",
+    "pg_export_snapshot",
+    "pg_log_backend_memory_contexts",
     # ClickHouse: per-row sleeps and the scalar file() reader
-    "sleepeachrow", "file",
+    "sleepeachrow",
+    "file",
     # MySQL / MariaDB: named locks and common command-execution UDFs
-    "get_lock", "release_lock", "release_all_locks", "sys_exec", "sys_eval",
+    "get_lock",
+    "release_lock",
+    "release_all_locks",
+    "sys_exec",
+    "sys_eval",
     # Snowflake system functions (SYSTEM$CANCEL_ALL_QUERIES, SYSTEM$WAIT, ...)
-    "system$*", "get_ddl",
+    "system$*",
+    "get_ddl",
     # Oracle packages, matched on the qualified name (DBMS_XMLGEN.GETXML runs a query
     # hidden in a string; UTL_HTTP and the URI types reach the network; DBMS_LOCK and
     # DBMS_SESSION sleep), and XQuery, whose fn:collection("oradb:/...") reads tables
-    "dbms_*", "*.dbms_*", "utl_*", "*.utl_*", "owa_*", "*.owa_*", "htp.*", "htf.*", "*.htp.*",
-    "httpuritype", "dburitype", "xdburitype", "*.httpuritype", "*.dburitype", "*.xdburitype",
-    "xmlquery", "xmlexists", "existsnode",
+    "dbms_*",
+    "*.dbms_*",
+    "utl_*",
+    "*.utl_*",
+    "owa_*",
+    "*.owa_*",
+    "htp.*",
+    "htf.*",
+    "*.htp.*",
+    "httpuritype",
+    "dburitype",
+    "xdburitype",
+    "*.httpuritype",
+    "*.dburitype",
+    "*.xdburitype",
+    "xmlquery",
+    "xmlexists",
+    "existsnode",
     # SQL Server: NEXT VALUE FOR advances a sequence; xp_/sp_ procedures in functions
-    "next_value_for", "xp_*", "sp_*", "*.xp_*", "*.sp_*", "openrowset", "openquery", "opendatasource",
+    "next_value_for",
+    "xp_*",
+    "sp_*",
+    "*.xp_*",
+    "*.sp_*",
+    "openrowset",
+    "openquery",
+    "opendatasource",
     # Generative AI calls inside SQL: billed per token or per call on top of the scan,
     # so no dry run or EXPLAIN prices them, and one SELECT can call a model once per row.
     # BigQuery AI.* (AI.GENERATE, AI.IF, AI.SCORE, AI.EMBED, ...) and ML.GENERATE_*;
     # BigQuery ObjectRef OBJ.* (OBJ.GET_ACCESS_URL hands out signed read/write URLs);
     # Snowflake Cortex (SNOWFLAKE.CORTEX.*, AI_COMPLETE, AI_FILTER, ...); Databricks
     # ai_query and ai_* functions, and http_request, which calls external endpoints.
-    "ai.*", "*.ai.*", "ai_*", "ml.generate_*", "*.ml.generate_*", "obj.*", "*.obj.*",
-    "cortex.*", "*.cortex.*", "http_request",
+    "ai.*",
+    "*.ai.*",
+    "ai_*",
+    "ml.generate_*",
+    "*.ml.generate_*",
+    "obj.*",
+    "*.obj.*",
+    "cortex.*",
+    "*.cortex.*",
+    "http_request",
     # Databricks: secret()/try_secret() read secret-scope values (the output redaction
     # matches the whole value, so substring() or hashing leaks it); reflect(),
     # try_reflect() and java_method() call JVM methods.
-    "secret", "try_secret", "reflect", "try_reflect", "java_method",
+    "secret",
+    "try_secret",
+    "reflect",
+    "try_reflect",
+    "java_method",
     # Environment and secrets
-    "getenv", "current_setting",
+    "getenv",
+    "current_setting",
     # Generic
-    "sleep", "benchmark", "load_file", "xp_cmdshell",
+    "sleep",
+    "benchmark",
+    "load_file",
+    "xp_cmdshell",
 ]
 
 
@@ -306,8 +378,10 @@ def cost_decision(
     cost = policy.cost
     timeout = policy.limits.statement_timeout_seconds
 
-    usable = estimate is not None and estimate.ok and (
-        _ACCURACY_RANK[estimate.accuracy] >= _ACCURACY_RANK[cost.min_accuracy]
+    usable = (
+        estimate is not None
+        and estimate.ok
+        and (_ACCURACY_RANK[estimate.accuracy] >= _ACCURACY_RANK[cost.min_accuracy])
     )
     needs_estimate = cost.active or policy.budgets.active or policy.routing.active
     if needs_estimate and not usable:
@@ -326,15 +400,34 @@ def cost_decision(
         return value is not None and limit is not None and value > limit
 
     if over(usd, cost.max_usd):
-        return Decision(Action.BLOCK, [Finding("max_usd", f"Estimated ${usd:,.2f} exceeds the per-query cap ${cost.max_usd:,.2f}.")], sql)
+        return Decision(
+            Action.BLOCK,
+            [Finding("max_usd", f"Estimated ${usd:,.2f} exceeds the per-query cap ${cost.max_usd:,.2f}.")],
+            sql,
+        )
     if over(nbytes, cost.max_bytes):
-        return Decision(Action.BLOCK, [Finding("max_bytes", f"Estimated scan {_fmt_bytes(nbytes)} exceeds the cap {_fmt_bytes(cost.max_bytes)}.")], sql)
+        return Decision(
+            Action.BLOCK,
+            [
+                Finding(
+                    "max_bytes", f"Estimated scan {_fmt_bytes(nbytes)} exceeds the cap {_fmt_bytes(cost.max_bytes)}."
+                )
+            ],
+            sql,
+        )
 
     hold: list[Finding] = []
     if over(usd, cost.approval_usd):
-        hold.append(Finding("approval_usd", f"Estimated ${usd:,.2f} is above the approval threshold ${cost.approval_usd:,.2f}."))
+        hold.append(
+            Finding("approval_usd", f"Estimated ${usd:,.2f} is above the approval threshold ${cost.approval_usd:,.2f}.")
+        )
     if over(nbytes, cost.approval_bytes):
-        hold.append(Finding("approval_bytes", f"Estimated scan {_fmt_bytes(nbytes)} is above the approval threshold {_fmt_bytes(cost.approval_bytes)}."))
+        hold.append(
+            Finding(
+                "approval_bytes",
+                f"Estimated scan {_fmt_bytes(nbytes)} is above the approval threshold {_fmt_bytes(cost.approval_bytes)}.",
+            )
+        )
     writes = analysis.kinds & WRITE_KINDS
     if writes and policy.statements.writes_require_approval:
         hold.append(Finding("write_approval", f"Write statement ({', '.join(sorted(writes))}) requires approval."))
@@ -347,11 +440,18 @@ def cost_decision(
         if not can_route:
             return Decision(
                 Action.BLOCK,
-                [Finding("route_unsupported", "Query must be routed to the capped warehouse, but this adapter cannot route; blocked.")],
+                [
+                    Finding(
+                        "route_unsupported",
+                        "Query must be routed to the capped warehouse, but this adapter cannot route; blocked.",
+                    )
+                ],
                 sql,
             )
         reasons.append(Finding("routed", f"Heavy query routed to capped warehouse '{routing.warehouse}'.", "info"))
-        return Decision(Action.ROUTE, reasons, sql, warehouse=routing.warehouse, timeout_seconds=routing.statement_timeout_seconds)
+        return Decision(
+            Action.ROUTE, reasons, sql, warehouse=routing.warehouse, timeout_seconds=routing.statement_timeout_seconds
+        )
 
     return Decision(Action.REWRITE if rewritten else Action.ALLOW, reasons, sql, timeout_seconds=timeout)
 

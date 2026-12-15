@@ -197,8 +197,13 @@ def test_fault_at_every_step(policy_factory, monkeypatch, site, mode, scenario):
 
     if not fired:
         # The step is not on this path: the scenario's normal outcome.
-        want = {"cheap-read": "rewritten", "held": "held", "approved-resend": "rewritten", "explain-only": "rewritten",
-                "routed": "routed"}[scenario]
+        want = {
+            "cheap-read": "rewritten",
+            "held": "held",
+            "approved-resend": "rewritten",
+            "explain-only": "rewritten",
+            "routed": "routed",
+        }[scenario]
         assert o.status == want
     elif not benign:
         assert o.status not in SUCCESS, f"{site} {mode}: refused step still produced {o.status}"
@@ -235,12 +240,19 @@ def test_fault_at_every_step(policy_factory, monkeypatch, site, mode, scenario):
 # --- malformed results from the warehouse ---------------------------------------------
 
 
-@pytest.mark.parametrize("result", [
-    None, "rows", 42, {"rows": [[1]]},
-    QueryResult(columns=["x"], rows=None),  # type: ignore[arg-type]
-    QueryResult(columns=["x"], rows=((1,), (2,))),  # type: ignore[arg-type]
-    QueryResult(columns=None, rows=[[1]]),  # type: ignore[arg-type]
-], ids=["none", "string", "int", "dict", "rows-none", "rows-tuple", "columns-none"])
+@pytest.mark.parametrize(
+    "result",
+    [
+        None,
+        "rows",
+        42,
+        {"rows": [[1]]},
+        QueryResult(columns=["x"], rows=None),  # type: ignore[arg-type]
+        QueryResult(columns=["x"], rows=((1,), (2,))),  # type: ignore[arg-type]
+        QueryResult(columns=None, rows=[[1]]),  # type: ignore[arg-type]
+    ],
+    ids=["none", "string", "int", "dict", "rows-none", "rows-tuple", "columns-none"],
+)
 def test_malformed_result_is_not_returned(policy_factory, result):
     p = policy_factory()
     ad = FakeAdapter(usd=0.01)
@@ -258,8 +270,11 @@ def test_adapter_ignoring_max_rows_is_capped_by_the_engine(policy_factory):
     assert o.status == "rewritten" and len(o.result.rows) == 5 and o.result.truncated
 
 
-@pytest.mark.parametrize("actual", [math.nan, math.inf, -math.inf, -1e9, -0.01, "0", True, [0]],
-                         ids=["nan", "inf", "-inf", "huge-negative", "negative", "string", "bool", "list"])
+@pytest.mark.parametrize(
+    "actual",
+    [math.nan, math.inf, -math.inf, -1e9, -0.01, "0", True, [0]],
+    ids=["nan", "inf", "-inf", "huge-negative", "negative", "string", "bool", "list"],
+)
 def test_malformed_actual_cost_cannot_erase_spend(policy_factory, actual):
     """Found 2026-12-14: settling a reservation to a NaN or negative actual cost reset
     the session's spend (max(0, nan) is 0) and lowered the agent's rolling spend, so a
@@ -319,8 +334,11 @@ def test_budget_save_failure_blocks_and_leaves_no_phantom_spend(policy_factory, 
     assert g.budgets.snapshot(A, S)["session_spent_usd"] == pytest.approx(1.0)
 
 
-@pytest.mark.parametrize("content", ["", "{", "[]", '{"agents": 5}', '{"agents": {"a": [1]}}', "\x00\x01"],
-                         ids=["empty", "truncated", "list", "agents-int", "entry-not-list", "binary"])
+@pytest.mark.parametrize(
+    "content",
+    ["", "{", "[]", '{"agents": 5}', '{"agents": {"a": [1]}}', "\x00\x01"],
+    ids=["empty", "truncated", "list", "agents-int", "entry-not-list", "binary"],
+)
 def test_corrupt_budget_state_refuses_to_start(policy_factory, tmp_path, content):
     """A budget file that cannot be read must not silently reset spend to zero."""
     path = tmp_path / "budget.json"
@@ -364,8 +382,11 @@ def test_unwritable_audit_path_refuses_to_start(policy_factory, tmp_path):
 # --- the approval store -------------------------------------------------------------
 
 
-@pytest.mark.parametrize("content", ["", "{", "[]", '{"id": "x"}', "null", '{"unexpected": 1}'],
-                         ids=["empty", "truncated", "list", "missing-fields", "null", "unknown-field"])
+@pytest.mark.parametrize(
+    "content",
+    ["", "{", "[]", '{"id": "x"}', "null", '{"unexpected": 1}'],
+    ids=["empty", "truncated", "list", "missing-fields", "null", "unknown-field"],
+)
 def test_corrupt_approval_file_blocks(policy_factory, content):
     p = policy_factory()
     ad = FakeAdapter(usd=4.0)
@@ -452,9 +473,12 @@ def test_mcp_tools_refuse_instead_of_crashing(policy_factory):
     async def go():
         async with Client(srv) as c:
             out = {}
-            for tool, args in [("list_tables", {}), ("describe_table", {"table": "orders"}),
-                               ("check_approval", {"approval_id": "abc123"}),
-                               ("check_approval", {"approval_id": "../etc"})]:
+            for tool, args in [
+                ("list_tables", {}),
+                ("describe_table", {"table": "orders"}),
+                ("check_approval", {"approval_id": "abc123"}),
+                ("check_approval", {"approval_id": "../etc"}),
+            ]:
                 r = await c.call_tool(tool, args)
                 out[(tool, json.dumps(args))] = json.loads(r.content[0].text)
             return out

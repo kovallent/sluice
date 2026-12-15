@@ -75,7 +75,9 @@ def test_fingerprint_changes_with_policy():
 # --- cost decisions ---------------------------------------------------------
 
 
-def _decide(policy, usd=None, nbytes=None, accuracy="exact", sql="SELECT 1", approved=False, can_route=True, error=None):
+def _decide(
+    policy, usd=None, nbytes=None, accuracy="exact", sql="SELECT 1", approved=False, can_route=True, error=None
+):
     a = analyze(sql, "duckdb")
     est = CostEstimate(bytes=nbytes, usd=usd, accuracy=accuracy, error=error)
     return cost_decision(policy, a, est, sql=sql, rewritten=False, approved=approved, can_route=can_route)
@@ -91,7 +93,9 @@ def test_cost_tiers():
 
 
 def test_byte_caps():
-    p = Policy.model_validate({"cost": {"approval_usd": None, "max_usd": None, "approval_bytes": 100, "max_bytes": 1000}})
+    p = Policy.model_validate(
+        {"cost": {"approval_usd": None, "max_usd": None, "approval_bytes": 100, "max_bytes": 1000}}
+    )
     assert _decide(p, nbytes=50).action == Action.ALLOW
     assert _decide(p, nbytes=500).action == Action.HOLD
     assert _decide(p, nbytes=5000).action == Action.BLOCK
@@ -109,16 +113,20 @@ def test_estimate_below_min_accuracy_counts_as_missing():
 
 
 def test_no_cost_rules_no_estimate_needed():
-    p = Policy.model_validate({
-        "cost": {"approval_usd": None, "max_usd": None},
-        "budgets": {"per_session_usd": None, "per_agent_usd": None},
-    })
+    p = Policy.model_validate(
+        {
+            "cost": {"approval_usd": None, "max_usd": None},
+            "budgets": {"per_session_usd": None, "per_agent_usd": None},
+        }
+    )
     a = analyze("SELECT 1", "duckdb")
     assert cost_decision(p, a, None, sql="SELECT 1", rewritten=False).action == Action.ALLOW
 
 
 def test_routing_and_unsupported_routing():
-    p = Policy.model_validate({"routing": {"heavy_query_usd": 0.5, "warehouse": "CAPPED_XS", "statement_timeout_seconds": 90}})
+    p = Policy.model_validate(
+        {"routing": {"heavy_query_usd": 0.5, "warehouse": "CAPPED_XS", "statement_timeout_seconds": 90}}
+    )
     d = _decide(p, usd=0.8)
     assert d.action == Action.ROUTE and d.warehouse == "CAPPED_XS" and d.timeout_seconds == 90
     assert _decide(p, usd=0.8, can_route=False).action == Action.BLOCK

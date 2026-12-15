@@ -100,7 +100,9 @@ class ApprovalStore:
             req.status = "used"
         return req
 
-    def create(self, *, sql: str, agent_id: str, session_id: str, reasons: list[dict], estimate: dict, tables: list[str]) -> ApprovalRequest:
+    def create(
+        self, *, sql: str, agent_id: str, session_id: str, reasons: list[dict], estimate: dict, tables: list[str]
+    ) -> ApprovalRequest:
         now = self._clock()
         req = ApprovalRequest(
             id=secrets.token_hex(6),
@@ -132,7 +134,9 @@ class ApprovalStore:
                 out.append(r)
         return sorted(out, key=lambda r: r.created_at)
 
-    def decide(self, approval_id: str, approve: bool, *, by: str | None = None, note: str | None = None) -> ApprovalRequest:
+    def decide(
+        self, approval_id: str, approve: bool, *, by: str | None = None, note: str | None = None
+    ) -> ApprovalRequest:
         req = self.get(approval_id)
         if req.status != "pending":
             raise ApprovalError(f"approval {approval_id} is already {req.status}")

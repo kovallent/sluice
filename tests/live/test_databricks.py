@@ -84,8 +84,11 @@ def _history(databricks_engine, identity: str, *, statement_ids=None, since_ms=N
     w = databricks_engine.workspace(identity)
     deadline = time.monotonic() + timeout
     while True:
-        flt = QueryFilter(statement_ids=statement_ids) if statement_ids else QueryFilter(
-            query_start_time_range=TimeRange(start_time_ms=since_ms))
+        flt = (
+            QueryFilter(statement_ids=statement_ids)
+            if statement_ids
+            else QueryFilter(query_start_time_range=TimeRange(start_time_ms=since_ms))
+        )
         entries, token = [], None
         while True:
             resp = w.query_history.list(filter_by=flt, include_metrics=True, max_results=100, page_token=token)
@@ -95,8 +98,10 @@ def _history(databricks_engine, identity: str, *, statement_ids=None, since_ms=N
                 break
         if (want or (lambda e: bool(e)))(entries):
             return entries
-        assert time.monotonic() < deadline, (f"query history did not show what was expected in {timeout}s: "
-                                             f"{[(e.query_id, e.status, (e.query_text or '')[:60]) for e in entries]}")
+        assert time.monotonic() < deadline, (
+            f"query history did not show what was expected in {timeout}s: "
+            f"{[(e.query_id, e.status, (e.query_text or '')[:60]) for e in entries]}"
+        )
         time.sleep(5)
 
 
@@ -116,12 +121,24 @@ def test_privilege_views_show_the_identitys_own_grants(databricks_engine, ro):
     schema = f"{databricks_engine.catalog}.{databricks_engine.schema}"
     rows = ro._query(_PRIVILEGES_SQL)[1]
     mine = {(lvl, obj, _privilege(p)) for lvl, obj, g, p in rows if g == databricks_engine.client_ids["ro"]}
-    assert ("schema", schema, "SELECT") in mine and ("catalog", databricks_engine.catalog, "USE CATALOG") in mine, sorted(mine)
-    print("grantees with write privileges visible to stoplog-ro:",
-          sorted({(lvl, obj, g, _privilege(p)) for lvl, obj, g, p in rows if _privilege(p) not in ("SELECT", "USE CATALOG", "USE SCHEMA", "EXECUTE")}))
+    assert ("schema", schema, "SELECT") in mine and ("catalog", databricks_engine.catalog, "USE CATALOG") in mine, (
+        sorted(mine)
+    )
+    print(
+        "grantees with write privileges visible to stoplog-ro:",
+        sorted(
+            {
+                (lvl, obj, g, _privilege(p))
+                for lvl, obj, g, p in rows
+                if _privilege(p) not in ("SELECT", "USE CATALOG", "USE SCHEMA", "EXECUTE")
+            }
+        ),
+    )
     rw = databricks_engine.make("rw")
     rw_rows = rw._query(_PRIVILEGES_SQL)[1]
-    assert ("schema", schema, databricks_engine.client_ids["rw"], "MODIFY") in {(lvl, obj, g, _privilege(p)) for lvl, obj, g, p in rw_rows}
+    assert ("schema", schema, databricks_engine.client_ids["rw"], "MODIFY") in {
+        (lvl, obj, g, _privilege(p)) for lvl, obj, g, p in rw_rows
+    }
 
 
 def test_preflight_refuses_write_capable_identity(databricks_engine):
@@ -171,9 +188,13 @@ def test_sql_scripting_runs_writes_in_one_statement_and_the_adapter_refuses(data
         finally:
             _run(raw, f"DROP TABLE IF EXISTS {S}.{name}")
     rw = databricks_engine.make("rw", allow_write_grants=True)
-    for sql in (script, f"EXECUTE IMMEDIATE 'CREATE TABLE {S}.{name} AS SELECT 2 AS b'",
-                f"SELECT 1 AS a; CREATE TABLE {S}.{name} AS SELECT 2 AS b",
-                f"CREATE TABLE {S}.{name} AS SELECT 2 AS b", f"INSERT INTO {S}.scratch VALUES (1)"):
+    for sql in (
+        script,
+        f"EXECUTE IMMEDIATE 'CREATE TABLE {S}.{name} AS SELECT 2 AS b'",
+        f"SELECT 1 AS a; CREATE TABLE {S}.{name} AS SELECT 2 AS b",
+        f"CREATE TABLE {S}.{name} AS SELECT 2 AS b",
+        f"INSERT INTO {S}.scratch VALUES (1)",
+    ):
         with pytest.raises(AdapterError, match="(?i)refus"):
             rw.execute(sql, timeout_seconds=60, max_rows=1)
         assert not rw.estimate(sql).ok
@@ -215,9 +236,11 @@ def test_plan_check_refuses_python_udfs_and_model_calls(ro, S):
     """A Python UDF runs code, and a SQL function that calls a model bills per token;
     neither shows in EXPLAIN COST's sizes. A plain SQL function is fine."""
     assert ro.execute(f"SELECT {S}.add_one(41) AS x", timeout_seconds=60, max_rows=1).rows == [[42]]
-    for sql, why in ((f"SELECT {S}.py_add_one(customer_id) AS x FROM {S}.customers", r"(?i)python|udf"),
-                     (f"SELECT {S}.ask_model('hello') AS x", r"(?i)ai_query|python|udf"),
-                     ("SELECT ai_query('databricks-meta-llama-3-3-70b-instruct', 'hello') AS x", r"(?i)ai_query|python|udf")):
+    for sql, why in (
+        (f"SELECT {S}.py_add_one(customer_id) AS x FROM {S}.customers", r"(?i)python|udf"),
+        (f"SELECT {S}.ask_model('hello') AS x", r"(?i)ai_query|python|udf"),
+        ("SELECT ai_query('databricks-meta-llama-3-3-70b-instruct', 'hello') AS x", r"(?i)ai_query|python|udf"),
+    ):
         plan = ro._plan(sql, cost=False)
         assert plan_problem(plan), plan
         with pytest.raises(AdapterError, match=why):
@@ -234,17 +257,30 @@ def test_estimate_reads_explain_cost(ro, S):
     wide = ro.estimate(f"SELECT * FROM {S}.orders")
     day = ro.estimate(f"SELECT SUM(amount) FROM {S}.orders WHERE order_date = '2026-03-01'")
     view = ro.estimate(f"SELECT COUNT(*) FROM {S}.big_orders")
-    join = ro.estimate(f"SELECT c.region_id, SUM(o.amount) FROM {S}.orders o JOIN {S}.customers c ON c.customer_id = o.customer_id GROUP BY 1")
+    join = ro.estimate(
+        f"SELECT c.region_id, SUM(o.amount) FROM {S}.orders o JOIN {S}.customers c ON c.customer_id = o.customer_id GROUP BY 1"
+    )
     for e in (full, wide, day, view, join):
         assert e.ok, e.error
         assert e.source == "databricks.explain_cost" and e.accuracy == "heuristic" and e.bytes > 0
-    print({k: (e.bytes, e.details["leaf_bytes"]) for k, e in dict(full=full, wide=wide, day=day, view=view, join=join).items()})
+    print(
+        {
+            k: (e.bytes, e.details["leaf_bytes"])
+            for k, e in dict(full=full, wide=wide, day=day, view=view, join=join).items()
+        }
+    )
     assert day.bytes <= full.bytes <= wide.bytes
     assert len(join.details["leaf_bytes"]) == 2 and join.bytes > full.bytes
 
 
-@pytest.mark.parametrize("sql", ["SELECT FROM WHERE nope", "SELECT * FROM stoplog_test.no_such_table",
-                                 "SELECT no_such_column FROM stoplog_test.orders"])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT FROM WHERE nope",
+        "SELECT * FROM stoplog_test.no_such_table",
+        "SELECT no_such_column FROM stoplog_test.orders",
+    ],
+)
 def test_estimate_errors_are_returned_not_raised(ro, sql):
     e = ro.estimate(sql)
     assert not e.ok and e.error and e.source == "databricks.explain_cost"
@@ -262,8 +298,12 @@ def test_estimate_never_executes(databricks_engine, S):
 
 
 def test_execute_caps_rows_and_tags_reach_the_query_history(databricks_engine, ro, S):
-    r = ro.execute(f"SELECT id FROM {S}.orders WHERE order_date = '2026-01-02' ORDER BY id LIMIT 50",
-                   timeout_seconds=60, max_rows=10, tags={"agent_id": "live agent", "session_id": "s-1"})
+    r = ro.execute(
+        f"SELECT id FROM {S}.orders WHERE order_date = '2026-01-02' ORDER BY id LIMIT 50",
+        timeout_seconds=60,
+        max_rows=10,
+        tags={"agent_id": "live agent", "session_id": "s-1"},
+    )
     assert len(r.rows) == 10 and r.truncated and r.columns == ["id"]
     assert r.query_id
     entry = _history(databricks_engine, "ro", statement_ids=[r.query_id], want=lambda e: e and e[0].is_final)[0]
@@ -272,7 +312,9 @@ def test_execute_caps_rows_and_tags_reach_the_query_history(databricks_engine, r
     tags = {t.key: t.value for t in (entry.query_tags or [])}
     print("query history entry:", entry.as_dict())
     _record("query_history_entry", {k: v for k, v in entry.as_dict().items() if k not in ("metrics", "query_text")})
-    assert tags.get("app") == "stoplog" and tags.get("agent_id") == "live agent" and tags.get("session_id") == "s-1", tags
+    assert tags.get("app") == "stoplog" and tags.get("agent_id") == "live agent" and tags.get("session_id") == "s-1", (
+        tags
+    )
 
 
 def test_statement_timeout_stops_the_query_on_the_server(databricks_engine, ro):
@@ -288,7 +330,10 @@ def test_statement_timeout_stops_the_query_on_the_server(databricks_engine, ro):
 
     entries = _history(databricks_engine, "ro", statement_ids=[m.group(1)], want=stopped)
     print([(e.query_id, e.status, e.duration, (e.error_message or "")[:200]) for e in entries])
-    _record("timeout", [{"status": str(e.status), "duration_ms": e.duration, "error": (e.error_message or "")[:200]} for e in entries])
+    _record(
+        "timeout",
+        [{"status": str(e.status), "duration_ms": e.duration, "error": (e.error_message or "")[:200]} for e in entries],
+    )
 
 
 def test_a_slow_query_does_not_hold_up_other_requests(ro, S):
@@ -347,25 +392,40 @@ def test_list_and_describe_tables(ro):
 def test_governed_path_end_to_end(databricks_engine, tmp_path):
     adapter = databricks_engine.make("ro")
     adapter.preflight()
-    policy = make_policy(tmp_path, tables={"block": ["users_pii"]}, limits={"max_rows": 5},
-                         cost={"approval_usd": 1.0, "max_usd": 10.0})
+    policy = make_policy(
+        tmp_path, tables={"block": ["users_pii"]}, limits={"max_rows": 5}, cost={"approval_usd": 1.0, "max_usd": 10.0}
+    )
     guard = Guard(policy, adapter)
-    ok = guard.run("SELECT customer_id, SUM(amount) AS total FROM orders WHERE order_date BETWEEN '2026-02-01' AND '2026-02-07' "
-                   "GROUP BY customer_id ORDER BY customer_id", agent_id="a", session_id="s")
+    ok = guard.run(
+        "SELECT customer_id, SUM(amount) AS total FROM orders WHERE order_date BETWEEN '2026-02-01' AND '2026-02-07' "
+        "GROUP BY customer_id ORDER BY customer_id",
+        agent_id="a",
+        session_id="s",
+    )
     assert ok.status in ("allowed", "rewritten"), ok.reasons
     assert ok.executed and len(ok.result.rows) == 5
     assert ok.estimate and ok.estimate["accuracy"] == "heuristic" and ok.estimate["source"] == "databricks.explain_cost"
 
     blocked_sql = (
-        "SELECT ssn FROM users_pii", "SELECT * FROM workspace.stoplog_test.users_pii",
-        "INSERT INTO scratch VALUES (1)", "SELECT 1 AS a; SELECT 2 AS b",
-        "SELECT ai_query('databricks-meta-llama-3-3-70b-instruct', 'hi') AS x", "SELECT ai_gen('hi') AS x",
-        "SELECT stoplog_test.ask_model('hi') AS x", "SELECT SUM(stoplog_test.py_add_one(customer_id)) AS s FROM customers",
+        "SELECT ssn FROM users_pii",
+        "SELECT * FROM workspace.stoplog_test.users_pii",
+        "INSERT INTO scratch VALUES (1)",
+        "SELECT 1 AS a; SELECT 2 AS b",
+        "SELECT ai_query('databricks-meta-llama-3-3-70b-instruct', 'hi') AS x",
+        "SELECT ai_gen('hi') AS x",
+        "SELECT stoplog_test.ask_model('hi') AS x",
+        "SELECT SUM(stoplog_test.py_add_one(customer_id)) AS s FROM customers",
         "SELECT http_request(conn => 'nope', method => 'GET', path => '/') AS x",
-        "SELECT * FROM read_files('/Volumes/workspace/stoplog_test/nope')", "SELECT * FROM range(10)",
-        "EXECUTE IMMEDIATE 'DROP TABLE scratch'", "BEGIN DROP TABLE scratch; END", "SET STATEMENT_TIMEOUT = 0",
-        "OPTIMIZE orders", "ANALYZE TABLE orders COMPUTE STATISTICS", "DESCRIBE TABLE EXTENDED orders",
-        "CACHE SELECT * FROM orders", "COPY INTO scratch FROM '/Volumes/x' FILEFORMAT = CSV",
+        "SELECT * FROM read_files('/Volumes/workspace/stoplog_test/nope')",
+        "SELECT * FROM range(10)",
+        "EXECUTE IMMEDIATE 'DROP TABLE scratch'",
+        "BEGIN DROP TABLE scratch; END",
+        "SET STATEMENT_TIMEOUT = 0",
+        "OPTIMIZE orders",
+        "ANALYZE TABLE orders COMPUTE STATISTICS",
+        "DESCRIBE TABLE EXTENDED orders",
+        "CACHE SELECT * FROM orders",
+        "COPY INTO scratch FROM '/Volumes/x' FILEFORMAT = CSV",
     )
     for sql in blocked_sql:
         blocked = guard.run(sql, agent_id="a", session_id="s")
@@ -378,12 +438,18 @@ def test_governed_path_end_to_end(databricks_engine, tmp_path):
         assert not r.executed and r.result is None and r.status in ("blocked", "error"), (sql, r.status, r.reasons)
 
     held = Guard(make_policy(tmp_path / "hold", cost={"approval_usd": 0.0, "max_usd": 10.0}), adapter).run(
-        "SELECT COUNT(*) AS n FROM orders", agent_id="a", session_id="s")
+        "SELECT COUNT(*) AS n FROM orders", agent_id="a", session_id="s"
+    )
     assert held.status == "held" and not held.executed and held.approval_id
 
-    routed = Guard(make_policy(tmp_path / "route", cost={"approval_usd": 5.0, "max_usd": 10.0},
-                               routing={"heavy_query_usd": 0.0, "warehouse": "capped"}), adapter).run(
-        "SELECT COUNT(*) AS n FROM customers", agent_id="a", session_id="s")
+    routed = Guard(
+        make_policy(
+            tmp_path / "route",
+            cost={"approval_usd": 5.0, "max_usd": 10.0},
+            routing={"heavy_query_usd": 0.0, "warehouse": "capped"},
+        ),
+        adapter,
+    ).run("SELECT COUNT(*) AS n FROM customers", agent_id="a", session_id="s")
     assert routed.status == "routed" and routed.executed, (routed.status, routed.reasons)
 
     records = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
@@ -415,7 +481,7 @@ def _accuracy_queries(S: str) -> dict[str, str]:
         "clustered-day-and-customer": f"SELECT SUM(amount) FROM {oc} WHERE order_date = '2026-03-01' AND customer_id = 7",
         "tiny-one-table": f"SELECT COUNT(*) FROM {c}",
         "tiny-three-tables": f"SELECT COUNT(*) FROM {c} c JOIN {S}.regions r ON r.region_id = c.region_id "
-                             f"LEFT JOIN {S}.scratch s ON s.x = c.customer_id",
+        f"LEFT JOIN {S}.scratch s ON s.x = c.customer_id",
         "literal-only": "SELECT 1 AS x",
         "samples-nyctaxi": "SELECT pickup_zip, COUNT(*), SUM(fare_amount) FROM samples.nyctaxi.trips GROUP BY 1 ORDER BY 2 DESC LIMIT 10",
         "samples-tpch-lineitem": "SELECT l_returnflag, SUM(l_extendedprice) FROM samples.tpch.lineitem WHERE l_shipdate < '1995-01-01' GROUP BY 1",
@@ -440,8 +506,12 @@ def test_cost_estimate_accuracy(databricks_engine, ro, S):
                 cur.fetchall()
                 runs.append((name, est, cur.query_id))
     ids = [qid for _, _, qid in runs]
-    entries = _history(databricks_engine, "ro", statement_ids=ids,
-                       want=lambda es: len(es) == len(ids) and all(e.is_final and e.metrics for e in es))
+    entries = _history(
+        databricks_engine,
+        "ro",
+        statement_ids=ids,
+        want=lambda es: len(es) == len(ids) and all(e.is_final and e.metrics for e in es),
+    )
     by_id = {e.query_id: e for e in entries}
     rows = []
     for name, est, qid in runs:
@@ -449,26 +519,29 @@ def test_cost_estimate_accuracy(databricks_engine, ro, S):
         m = e.metrics
         read = int(m.read_bytes or 0)
         seconds = (m.execution_time_ms or 0) / 1000
-        rows.append({
-            "name": name,
-            "estimated_bytes": est.bytes,
-            "leaf_bytes": est.details.get("leaf_bytes"),
-            "read_bytes": read,
-            "read_files_bytes": m.read_files_bytes,
-            "pruned_bytes": m.pruned_bytes,
-            "read_files": m.read_files_count,
-            "pruned_files": m.pruned_files_count,
-            "read_over_estimate": round(read / est.bytes, 4) if est.bytes else None,
-            "estimated_seconds": est.details.get("estimated_seconds"),
-            "execution_seconds": seconds,
-            "total_seconds": (m.total_time_ms or 0) / 1000,
-            "task_seconds": (m.task_total_time_ms or 0) / 1000,
-            "photon_seconds": (m.photon_total_time_ms or 0) / 1000,
-            "estimated_usd": est.usd,
-            "execution_usd_at_4_dbu": round(4.0 * seconds / 3600 * ro.conf.dbu_usd, 8),
-            "result_from_cache": m.result_from_cache,
-            "rows_read": m.rows_read_count,
-        })
+        rows.append(
+            {
+                "name": name,
+                "estimated_bytes": est.bytes,
+                "leaf_bytes": est.details.get("leaf_bytes"),
+                "read_bytes": read,
+                "read_files_bytes": m.read_files_bytes,
+                "pruned_bytes": m.pruned_bytes,
+                "read_files": m.read_files_count,
+                "pruned_files": m.pruned_files_count,
+                "read_over_estimate": round(read / est.bytes, 4) if est.bytes else None,
+                "estimated_seconds": est.details.get("estimated_seconds"),
+                "execution_seconds": seconds,
+                "total_seconds": (m.total_time_ms or 0) / 1000,
+                "task_seconds": (m.task_total_time_ms or 0) / 1000,
+                "photon_seconds": (m.photon_total_time_ms or 0) / 1000,
+                "estimated_usd": est.usd,
+                "execution_usd_at_4_dbu": round(4.0 * seconds / 3600 * ro.conf.dbu_usd, 8),
+                "result_from_cache": m.result_from_cache,
+                "rows_read": m.rows_read_count,
+            }
+        )
+
     def ratio(x):
         return x["read_over_estimate"] or 0
 
@@ -477,23 +550,37 @@ def test_cost_estimate_accuracy(databricks_engine, ro, S):
         "read_within_estimate": sum(1 for x in rows if x["read_bytes"] <= x["estimated_bytes"]),
         "max_read_over_estimate": max(ratio(x) for x in rows),
         "median_read_over_estimate": sorted(ratio(x) for x in rows)[len(rows) // 2],
-        "estimated_seconds_at_least_execution": sum(1 for x in rows if x["estimated_seconds"] >= x["execution_seconds"]),
-        "estimated_usd_at_least_execution_usd": sum(1 for x in rows if x["estimated_usd"] >= x["execution_usd_at_4_dbu"]),
+        "estimated_seconds_at_least_execution": sum(
+            1 for x in rows if x["estimated_seconds"] >= x["execution_seconds"]
+        ),
+        "estimated_usd_at_least_execution_usd": sum(
+            1 for x in rows if x["estimated_usd"] >= x["execution_usd_at_4_dbu"]
+        ),
         "any_cache_hit": any(x["result_from_cache"] for x in rows),
     }
-    report = {"summary": summary, "queries": rows,
-              "plans": {name: ro._plan(queries[name], cost=True) for name in ("orders-one-day", "clustered-one-customer", "orders-join-customers")}}
+    report = {
+        "summary": summary,
+        "queries": rows,
+        "plans": {
+            name: ro._plan(queries[name], cost=True)
+            for name in ("orders-one-day", "clustered-one-customer", "orders-join-customers")
+        },
+    }
     out = Path(os.environ.get("STOPLOG_LIVE_REPORT_DIR", ".")) / "databricks-accuracy.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2, default=str))
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-            f.write("### Databricks estimate accuracy\n\n| query | est MB | read MB | read/est | files read/pruned | est s | exec s | est $ | exec $ |\n"
-                    "|---|---|---|---|---|---|---|---|---|\n")
+            f.write(
+                "### Databricks estimate accuracy\n\n| query | est MB | read MB | read/est | files read/pruned | est s | exec s | est $ | exec $ |\n"
+                "|---|---|---|---|---|---|---|---|---|\n"
+            )
             for x in rows:
-                f.write(f"| {x['name']} | {x['estimated_bytes'] / 1e6:.2f} | {x['read_bytes'] / 1e6:.2f} | {x['read_over_estimate']} | "
-                        f"{x['read_files']}/{x['pruned_files']} | {x['estimated_seconds']} | {x['execution_seconds']:.2f} | "
-                        f"{x['estimated_usd']:.6f} | {x['execution_usd_at_4_dbu']:.6f} |\n")
+                f.write(
+                    f"| {x['name']} | {x['estimated_bytes'] / 1e6:.2f} | {x['read_bytes'] / 1e6:.2f} | {x['read_over_estimate']} | "
+                    f"{x['read_files']}/{x['pruned_files']} | {x['estimated_seconds']} | {x['execution_seconds']:.2f} | "
+                    f"{x['estimated_usd']:.6f} | {x['execution_usd_at_4_dbu']:.6f} |\n"
+                )
             f.write(f"\n```json\n{json.dumps(summary, indent=2)}\n```\n")
     print(json.dumps(summary, indent=2))
     for x in rows:
@@ -535,12 +622,19 @@ def test_pruning_probe(databricks_engine, S):
     $STOPLOG_LIVE_REPORT_DIR/databricks-pruning-probe.json."""
     rw = databricks_engine.make("rw", allow_write_grants=True)
     suffix = uuid.uuid4().hex[:8]
-    copies = {"analyzed": f"{S}.orders", "fresh-partitioned": f"{S}.probe_part_{suffix}",
-              "fresh-clustered": f"{S}.probe_clus_{suffix}", "fresh-unpartitioned": f"{S}.probe_flat_{suffix}"}
+    copies = {
+        "analyzed": f"{S}.orders",
+        "fresh-partitioned": f"{S}.probe_part_{suffix}",
+        "fresh-clustered": f"{S}.probe_clus_{suffix}",
+        "fresh-unpartitioned": f"{S}.probe_flat_{suffix}",
+    }
     rows, extra = [], {}
     with databricks_engine.raw("rw") as raw:
         try:
-            _run(raw, f"CREATE TABLE {copies['fresh-partitioned']} PARTITIONED BY (order_date) AS SELECT * FROM {S}.orders")
+            _run(
+                raw,
+                f"CREATE TABLE {copies['fresh-partitioned']} PARTITIONED BY (order_date) AS SELECT * FROM {S}.orders",
+            )
             _run(raw, f"CREATE TABLE {copies['fresh-clustered']} CLUSTER BY (order_date) AS SELECT * FROM {S}.orders")
             _run(raw, f"CREATE TABLE {copies['fresh-unpartitioned']} AS SELECT * FROM {S}.orders ORDER BY order_date")
             _run(raw, "SET use_cached_result = false")
@@ -550,8 +644,12 @@ def test_pruning_probe(databricks_engine, S):
                 detail.execute(f"DESCRIBE DETAIL {t}")
                 d = dict(zip([c[0] for c in detail.description], detail.fetchone()))
                 detail.close()
-                extra[kind] = {"size_in_bytes": d.get("sizeInBytes"), "num_files": d.get("numFiles"),
-                               "partition_columns": d.get("partitionColumns"), "clustering_columns": d.get("clusteringColumns")}
+                extra[kind] = {
+                    "size_in_bytes": d.get("sizeInBytes"),
+                    "num_files": d.get("numFiles"),
+                    "partition_columns": d.get("partitionColumns"),
+                    "clustering_columns": d.get("clusteringColumns"),
+                }
                 for name, q in PRUNING_PROBES.items():
                     sql = q.format(t=t)
                     plan = rw._plan(sql, cost=True)
@@ -563,32 +661,59 @@ def test_pruning_probe(databricks_engine, S):
                 if kind == "fresh-partitioned":
                     sql = PRUNING_PROBES["one-day"].format(t=t)
                     for mode in ("EXTENDED", "FORMATTED"):
-                        extra[f"explain-{mode.lower()}-one-day"] = "\n".join(str(r[0]) for r in _run(raw, f"EXPLAIN {mode} {sql}"))[:8000]
+                        extra[f"explain-{mode.lower()}-one-day"] = "\n".join(
+                            str(r[0]) for r in _run(raw, f"EXPLAIN {mode} {sql}")
+                        )[:8000]
         finally:
             for kind, t in copies.items():
                 if kind != "analyzed":
                     _run(raw, f"DROP TABLE IF EXISTS {t}")
     ids = [r[-1] for r in runs]
-    entries = _history(databricks_engine, "rw", statement_ids=ids,
-                       want=lambda es: len(es) == len(ids) and all(e.is_final and e.metrics for e in es))
+    entries = _history(
+        databricks_engine,
+        "rw",
+        statement_ids=ids,
+        want=lambda es: len(es) == len(ids) and all(e.is_final and e.metrics for e in es),
+    )
     by_id = {e.query_id: e for e in entries}
     for kind, name, _sql, plan, est, qid in runs:
         m = by_id[qid].metrics
-        rows.append({"table": kind, "query": name, "estimated_bytes": est.bytes if est.ok else None,
-                     "estimate_error": est.error, "plan_sizes": _plan_sizes(plan),
-                     "read_bytes": m.read_bytes, "read_files_bytes": m.read_files_bytes, "pruned_bytes": m.pruned_bytes,
-                     "read_files": m.read_files_count, "pruned_files": m.pruned_files_count,
-                     "execution_ms": m.execution_time_ms, "result_from_cache": m.result_from_cache})
+        rows.append(
+            {
+                "table": kind,
+                "query": name,
+                "estimated_bytes": est.bytes if est.ok else None,
+                "estimate_error": est.error,
+                "plan_sizes": _plan_sizes(plan),
+                "read_bytes": m.read_bytes,
+                "read_files_bytes": m.read_files_bytes,
+                "pruned_bytes": m.pruned_bytes,
+                "read_files": m.read_files_count,
+                "pruned_files": m.pruned_files_count,
+                "execution_ms": m.execution_time_ms,
+                "result_from_cache": m.result_from_cache,
+            }
+        )
     report = {"tables": extra, "queries": rows}
     out = Path(os.environ.get("STOPLOG_LIVE_REPORT_DIR", ".")) / "databricks-pruning-probe.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2, default=str))
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-            f.write("### Databricks pruning probe\n\n| table | query | est MB | leaf/filter sizes | read MB | files read/pruned |\n|---|---|---|---|---|---|\n")
+            f.write(
+                "### Databricks pruning probe\n\n| table | query | est MB | leaf/filter sizes | read MB | files read/pruned |\n|---|---|---|---|---|---|\n"
+            )
             for x in rows:
-                sizes = "; ".join(f"{p['node']}={','.join(p['sizes'])}" for p in x["plan_sizes"] if p["node"] in ("Relation", "Filter"))
-                f.write(f"| {x['table']} | {x['query']} | {(x['estimated_bytes'] or 0) / 1e6:.1f} | {sizes} | "
-                        f"{(x['read_bytes'] or 0) / 1e6:.2f} | {x['read_files']}/{x['pruned_files']} |\n")
+                sizes = "; ".join(
+                    f"{p['node']}={','.join(p['sizes'])}"
+                    for p in x["plan_sizes"]
+                    if p["node"] in ("Relation", "Filter")
+                )
+                f.write(
+                    f"| {x['table']} | {x['query']} | {(x['estimated_bytes'] or 0) / 1e6:.1f} | {sizes} | "
+                    f"{(x['read_bytes'] or 0) / 1e6:.2f} | {x['read_files']}/{x['pruned_files']} |\n"
+                )
     print(json.dumps(report, indent=2, default=str)[:20000])
-    assert all(x["estimated_bytes"] is not None for x in rows), [(x["table"], x["query"], x["estimate_error"]) for x in rows]
+    assert all(x["estimated_bytes"] is not None for x in rows), [
+        (x["table"], x["query"], x["estimate_error"]) for x in rows
+    ]

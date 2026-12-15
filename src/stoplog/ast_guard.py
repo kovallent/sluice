@@ -139,17 +139,34 @@ _UNSAFE_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029\ufe
 #: already blocked as opaque statements or table functions.
 CATALOG_STATISTICS = [
     # Postgres
-    "pg_stats", "pg_stats_ext", "pg_stats_ext_exprs", "pg_statistic", "pg_statistic_ext", "pg_statistic_ext_data",
+    "pg_stats",
+    "pg_stats_ext",
+    "pg_stats_ext_exprs",
+    "pg_statistic",
+    "pg_statistic_ext",
+    "pg_statistic_ext_data",
     # MySQL histograms; MariaDB engine-independent statistics
-    "information_schema.column_statistics", "mysql.column_stats", "mysql.column_stats*",
+    "information_schema.column_statistics",
+    "mysql.column_stats",
+    "mysql.column_stats*",
     # Oracle (ALL_, DBA_, USER_ and CDB_ prefixes): low/high values and histogram endpoints
-    "*_tab_col_statistics", "*_tab_histograms", "*_part_col_statistics", "*_part_histograms",
-    "*_subpart_col_statistics", "*_subpart_histograms", "*_tab_columns", "*_histograms",
-    "*_tab_cols", "*_tab_cols_v$", "*_stat_extensions",
+    "*_tab_col_statistics",
+    "*_tab_histograms",
+    "*_part_col_statistics",
+    "*_part_histograms",
+    "*_subpart_col_statistics",
+    "*_subpart_histograms",
+    "*_tab_columns",
+    "*_histograms",
+    "*_tab_cols",
+    "*_tab_cols_v$",
+    "*_stat_extensions",
     # StarRocks statistics database (named tables: a `_statistics_.*` pattern would also
     # match every unqualified table, whose schema is unknown)
-    "_statistics_.column_statistics", "_statistics_.histogram_statistics",
-    "_statistics_.external_column_statistics", "_statistics_.external_histogram_statistics",
+    "_statistics_.column_statistics",
+    "_statistics_.histogram_statistics",
+    "_statistics_.external_column_statistics",
+    "_statistics_.external_histogram_statistics",
 ]
 
 #: SQL Server table hints that only relax locking. Every other table hint (UPDLOCK,
@@ -251,7 +268,7 @@ def table_matches(ref: TableRef, pattern: str, rules: GuardRules, *, unknown_mat
     """
     pparts = [_norm(p) for p in pattern.split(".")]
     rparts = [_norm(ref.catalog or rules.default_catalog), _norm(ref.db or rules.default_db), _norm(ref.name)]
-    rparts = rparts[-len(pparts):] if len(pparts) <= 3 else rparts
+    rparts = rparts[-len(pparts) :] if len(pparts) <= 3 else rparts
     if len(pparts) > 3:
         return False
     unknown = False
@@ -284,10 +301,17 @@ def _table_ref(t: exp.Table) -> TableRef:
             fname = str(this.this)
         return TableRef(name=_norm(fname), is_function=True)
     name = t.name
-    is_path = isinstance(this, exp.Identifier) and this.quoted and any(c in name for c in "/\\") or (
+    is_path = (
         isinstance(this, exp.Identifier)
         and this.quoted
-        and name.lower().endswith((".csv", ".parquet", ".json", ".jsonl", ".ndjson", ".tsv", ".txt", ".db", ".duckdb"))
+        and any(c in name for c in "/\\")
+        or (
+            isinstance(this, exp.Identifier)
+            and this.quoted
+            and name.lower().endswith(
+                (".csv", ".parquet", ".json", ".jsonl", ".ndjson", ".tsv", ".txt", ".db", ".duckdb")
+            )
+        )
     )
     return TableRef(name=name, db=t.db, catalog=t.catalog, is_path=bool(is_path))
 
@@ -612,9 +636,14 @@ def _analyze_statement(root: exp.Expr, a: Analysis, rules: GuardRules) -> None:
         # SQL Server OPTION (...) query hints (MAXDOP, QUERYTRACEON, USE HINT, ...) change how
         # the server runs the query, beyond what the estimate planned.
         if isinstance(node, exp.Query) and node.args.get("options"):
-            a.block("query_hint", "OPTION (...) query hints are not allowed; they change how the server runs the query.")
+            a.block(
+                "query_hint", "OPTION (...) query hints are not allowed; they change how the server runs the query."
+            )
         if isinstance(node, exp.WithTableHint):
-            names = {_norm(e.name if isinstance(e, (exp.Var, exp.Identifier, exp.Column)) else e.sql()) for e in node.expressions}
+            names = {
+                _norm(e.name if isinstance(e, (exp.Var, exp.Identifier, exp.Column)) else e.sql())
+                for e in node.expressions
+            }
             unsafe = sorted(n for n in names if n not in _SAFE_TABLE_HINTS)
             if unsafe:
                 a.block("table_hint", f"Table hints {', '.join(unsafe)} take locks or force plans; not allowed.")
@@ -839,13 +868,19 @@ def _check_columns(scope: Scope, expr: exp.Select, table_sources: dict, a: Analy
                 report(col.name, alias)
         for alias, cols in outer.items():
             if hit(col.name, cols):
-                a.block("column_blocked", f"Column '{col.name}' may resolve to a blocked column of '{alias}' in an enclosing query.")
+                a.block(
+                    "column_blocked",
+                    f"Column '{col.name}' may resolve to a blocked column of '{alias}' in an enclosing query.",
+                )
         # A bare table name or alias is the whole row in Postgres, DuckDB and BigQuery
         # (`SELECT c FROM customers c`, `row_to_json(c)`, `(c).email`).
         if _norm(col.name) in with_blocked:
             expose(f"The whole-row reference '{col.name}'", _norm(col.name), with_blocked[_norm(col.name)])
         if _norm(col.name) in outer:
-            a.block("column_blocked", f"The whole-row reference '{col.name}' would expose blocked columns of an enclosing query.")
+            a.block(
+                "column_blocked",
+                f"The whole-row reference '{col.name}' would expose blocked columns of an enclosing query.",
+            )
 
     if not with_blocked:
         return
@@ -885,7 +920,10 @@ def _check_scope(scope: Scope, a: Analysis, rules: GuardRules) -> None:
     if rules.column_block and table_sources:
         _check_columns(scope, expr, table_sources, a, rules)
 
-    if any(isinstance(p, exp.Star) or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star)) for p in expr.expressions):
+    if any(
+        isinstance(p, exp.Star) or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star))
+        for p in expr.expressions
+    ):
         a.has_star = True
 
     if rules.block_cartesian_joins:
@@ -951,10 +989,16 @@ def _render(analysis: Analysis, tree: exp.Expr, max_rows: int, notes: list[str])
     try:
         sql = tree.sql(dialect=dialect, comments=False)
     except Exception as e:  # generator failure: block, never fall back to the original
-        return Rewrite(analysis.sql, False, error=f"Could not generate the LIMIT rewrite ({type(e).__name__}); blocked.")
+        return Rewrite(
+            analysis.sql, False, error=f"Could not generate the LIMIT rewrite ({type(e).__name__}); blocked."
+        )
     problem = _check_rewrite(sql, dialect, analysis.rules, max_rows)
     if problem:
-        return Rewrite(analysis.sql, False, error=f"The LIMIT rewrite did not survive re-checking ({problem}); blocked (fail-closed).")
+        return Rewrite(
+            analysis.sql,
+            False,
+            error=f"The LIMIT rewrite did not survive re-checking ({problem}); blocked (fail-closed).",
+        )
     return Rewrite(sql, True, notes)
 
 
@@ -1028,7 +1072,9 @@ def enforce_limit(analysis: Analysis, max_rows: int, *, _check: bool = True) -> 
         return done(new, f"Added LIMIT {max_rows}.")
 
     if not _limit_bounds_rows(existing):
-        return done(_wrap_with_limit(root, max_rows), f"Added LIMIT {max_rows} around a LIMIT that does not cap total rows.")
+        return done(
+            _wrap_with_limit(root, max_rows), f"Added LIMIT {max_rows} around a LIMIT that does not cap total rows."
+        )
 
     if isinstance(existing, exp.Fetch):
         count = existing.args.get("count")

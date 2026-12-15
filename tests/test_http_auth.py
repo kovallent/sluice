@@ -135,14 +135,26 @@ def test_build_http_app_wraps_only_when_a_token_is_set(policy_factory):
         build_http_app(server, host="0.0.0.0", environ={})
 
 
-_INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-    "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}
+_INIT = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+}
 
 
-@pytest.mark.parametrize("host,own", [
-    ("127.0.0.1", "127.0.0.1"), ("localhost", "localhost"), ("::1", "[::1]"), ("[::1]", "[::1]"),
-    ("127.0.0.2", "127.0.0.2"), ("127.1.2.3", "127.1.2.3"), ("LOCALHOST", "localhost"),
-])
+@pytest.mark.parametrize(
+    "host,own",
+    [
+        ("127.0.0.1", "127.0.0.1"),
+        ("localhost", "localhost"),
+        ("::1", "[::1]"),
+        ("[::1]", "[::1]"),
+        ("127.0.0.2", "127.0.0.2"),
+        ("127.1.2.3", "127.1.2.3"),
+        ("LOCALHOST", "localhost"),
+    ],
+)
 def test_tokenless_loopback_refuses_dns_rebinding(policy_factory, host, own):
     """Found 2026-12-14: without a token, the MCP SDK checked Host and Origin only for
     the exact strings 127.0.0.1, localhost and ::1. Bound to any other loopback spelling,

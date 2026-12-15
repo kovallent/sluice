@@ -38,9 +38,26 @@ from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult,
 SAFE_SYSTEM_PRIVILEGES = {"CREATE SESSION", "READ ANY TABLE", "SELECT ANY TABLE", "SELECT ANY DICTIONARY"}
 READ_OBJECT_PRIVILEGES = {"SELECT", "READ"}
 READ_OBJECT_TYPES = {"TABLE", "VIEW", "MATERIALIZED VIEW"}
-OWNED_TYPES = ("TABLE", "SEQUENCE", "PROCEDURE", "FUNCTION", "PACKAGE", "TRIGGER", "TYPE", "VIEW", "SYNONYM", "JAVA CLASS")
-FULL_SCANS = {("TABLE ACCESS", "FULL"), ("INDEX", "FAST FULL SCAN"), ("INDEX", "FULL SCAN"), ("MAT_VIEW ACCESS", "FULL"),
-              ("TABLE ACCESS", "STORAGE FULL"), ("INDEX", "STORAGE FAST FULL SCAN")}
+OWNED_TYPES = (
+    "TABLE",
+    "SEQUENCE",
+    "PROCEDURE",
+    "FUNCTION",
+    "PACKAGE",
+    "TRIGGER",
+    "TYPE",
+    "VIEW",
+    "SYNONYM",
+    "JAVA CLASS",
+)
+FULL_SCANS = {
+    ("TABLE ACCESS", "FULL"),
+    ("INDEX", "FAST FULL SCAN"),
+    ("INDEX", "FULL SCAN"),
+    ("MAT_VIEW ACCESS", "FULL"),
+    ("TABLE ACCESS", "STORAGE FULL"),
+    ("INDEX", "STORAGE FAST FULL SCAN"),
+}
 
 
 class OracleAdapter(Adapter):
@@ -65,7 +82,10 @@ class OracleAdapter(Adapter):
 
         def connect_fn():
             params = oracledb.ConnectParams(
-                host=conf.host, port=conf.port, service_name=conf.service_name, tcp_connect_timeout=conf.connect_timeout,
+                host=conf.host,
+                port=conf.port,
+                service_name=conf.service_name,
+                tcp_connect_timeout=conf.connect_timeout,
                 protocol="tcps" if conf.tcps else "tcp",
             )
             conn = oracledb.connect(user=conf.user, password=conf.password, params=params)
@@ -124,7 +144,19 @@ class OracleAdapter(Adapter):
                 "FROM plan_table WHERE statement_id = :sid ORDER BY id",
                 {"sid": sid},
             )
-            keys = ("id", "parent_id", "operation", "options", "owner", "object", "object_type", "rows", "bytes", "cost", "io_cost")
+            keys = (
+                "id",
+                "parent_id",
+                "operation",
+                "options",
+                "owner",
+                "object",
+                "object_type",
+                "rows",
+                "bytes",
+                "cost",
+                "io_cost",
+            )
             return [dict(zip(keys, r)) for r in cur.fetchall()]
         finally:
             cur.close()
@@ -152,15 +184,20 @@ class OracleAdapter(Adapter):
         user = who[0][0]
         role_names = sorted(str(r[0]).upper() for r in roles)
         if user in ("SYS", "SYSTEM") or "DBA" in role_names:
-            raise PreflightError(f"refusing to serve as {user}: an administrator. Create a user with CREATE SESSION and SELECT grants only.")
+            raise PreflightError(
+                f"refusing to serve as {user}: an administrator. Create a user with CREATE SESSION and SELECT grants only."
+            )
         if self.conf.allow_write_grants:
             warnings.append("allow_write_grants is on: the user's privileges were not checked.")
         else:
-            problems = [f"system privilege {p}" for p in sorted({str(r[0]).upper() for r in privs} - SAFE_SYSTEM_PRIVILEGES)]
+            problems = [
+                f"system privilege {p}" for p in sorted({str(r[0]).upper() for r in privs} - SAFE_SYSTEM_PRIVILEGES)
+            ]
             try:
                 _, owned = self._query(
                     "SELECT object_type, count(*) FROM user_objects WHERE object_type IN ("
-                    + ", ".join(f"'{t}'" for t in OWNED_TYPES) + ") GROUP BY object_type ORDER BY 1"
+                    + ", ".join(f"'{t}'" for t in OWNED_TYPES)
+                    + ") GROUP BY object_type ORDER BY 1"
                 )
                 _, objs = self._query(
                     "SELECT p.privilege, p.table_schema, p.table_name, p.type FROM all_tab_privs p "
@@ -180,7 +217,9 @@ class OracleAdapter(Adapter):
                 )
         if not self.conf.read_only:
             warnings.append("read_only is off: queries do not run in a read-only transaction.")
-        warnings.append("Oracle's read-only transaction does not stop DDL; Stoplog refuses any plan that is not a SELECT.")
+        warnings.append(
+            "Oracle's read-only transaction does not stop DDL; Stoplog refuses any plan that is not a SELECT."
+        )
         return warnings
 
     # ------------------------------------------------------------------
@@ -201,13 +240,20 @@ class OracleAdapter(Adapter):
         try:
             rows = self._plan(sql)
         except Exception as e:
-            return CostEstimate.failed("oracle.explain_plan", f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}")
+            return CostEstimate.failed(
+                "oracle.explain_plan", f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"
+            )
         if not rows:
             return CostEstimate.failed("oracle.explain_plan", "EXPLAIN PLAN returned no rows")
         bs = int(self.conf.block_size)
         try:
-            full = {(r["owner"], r["object"], str(r["object_type"] or "TABLE").upper()) for r in rows
-                    if (str(r["operation"]).upper(), str(r["options"] or "").upper()) in FULL_SCANS and r["owner"] and r["object"]}
+            full = {
+                (r["owner"], r["object"], str(r["object_type"] or "TABLE").upper())
+                for r in rows
+                if (str(r["operation"]).upper(), str(r["options"] or "").upper()) in FULL_SCANS
+                and r["owner"]
+                and r["object"]
+            }
             blocks = self._block_counts(full)
         except Exception as e:
             return CostEstimate.failed("oracle.explain_plan", f"could not read table statistics: {e}")
@@ -229,7 +275,14 @@ class OracleAdapter(Adapter):
             else:
                 continue
             total += b
-            scans.append({"op": " ".join(filter(None, key)), "object": f"{r['owner']}.{r['object']}", "rows": r["rows"], "bytes": b})
+            scans.append(
+                {
+                    "op": " ".join(filter(None, key)),
+                    "object": f"{r['owner']}.{r['object']}",
+                    "rows": r["rows"],
+                    "bytes": b,
+                }
+            )
         total = max(total, int(rows[0]["io_cost"] or 0) * bs)
         details = {
             "plan_cost": rows[0]["cost"],
@@ -250,14 +303,18 @@ class OracleAdapter(Adapter):
             details=details,
         )
 
-    def execute(self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None) -> QueryResult:
+    def execute(
+        self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None
+    ) -> QueryResult:
         if warehouse:
             raise AdapterError("Oracle adapter cannot route to another warehouse")
         if self.conf.read_only:
             try:
                 rows = self._plan(sql)
             except Exception as e:
-                raise AdapterError(f"Oracle could not plan the query (fail-closed): {str(e).splitlines()[0][:300]}") from e
+                raise AdapterError(
+                    f"Oracle could not plan the query (fail-closed): {str(e).splitlines()[0][:300]}"
+                ) from e
             kind = self._plan_statement(rows)
             if kind != "SELECT":
                 raise AdapterError(f"read-only: Oracle plans this as {kind}, not SELECT; refused")

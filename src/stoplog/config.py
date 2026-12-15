@@ -284,9 +284,18 @@ class DremioConnection(_Strict):
 
 
 Connection = (
-    DuckDBConnection | SnowflakeConnection | BigQueryConnection | DatabricksConnection
-    | PostgresConnection | ClickHouseConnection | TrinoConnection | MySQLConnection
-    | SQLServerConnection | OracleConnection | StarRocksConnection | DremioConnection
+    DuckDBConnection
+    | SnowflakeConnection
+    | BigQueryConnection
+    | DatabricksConnection
+    | PostgresConnection
+    | ClickHouseConnection
+    | TrinoConnection
+    | MySQLConnection
+    | SQLServerConnection
+    | OracleConnection
+    | StarRocksConnection
+    | DremioConnection
 )
 
 #: connection `type` -> config model

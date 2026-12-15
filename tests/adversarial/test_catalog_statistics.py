@@ -15,11 +15,32 @@ from stoplog.policy import Policy
 from .common import Case, check, quote
 
 VIEWS = {
-    "postgres": ["pg_stats", "pg_catalog.pg_stats", "pg_stats_ext", "pg_stats_ext_exprs", "pg_statistic", "pg_catalog.pg_statistic_ext_data"],
-    "oracle": ["ALL_TAB_COL_STATISTICS", "DBA_TAB_COL_STATISTICS", "USER_TAB_COL_STATISTICS", "SYS.ALL_TAB_HISTOGRAMS",
-               "USER_TAB_HISTOGRAMS", "ALL_PART_COL_STATISTICS", "ALL_SUBPART_HISTOGRAMS", "ALL_TAB_COLUMNS", "DBA_TAB_COLS", "CDB_HISTOGRAMS"],
+    "postgres": [
+        "pg_stats",
+        "pg_catalog.pg_stats",
+        "pg_stats_ext",
+        "pg_stats_ext_exprs",
+        "pg_statistic",
+        "pg_catalog.pg_statistic_ext_data",
+    ],
+    "oracle": [
+        "ALL_TAB_COL_STATISTICS",
+        "DBA_TAB_COL_STATISTICS",
+        "USER_TAB_COL_STATISTICS",
+        "SYS.ALL_TAB_HISTOGRAMS",
+        "USER_TAB_HISTOGRAMS",
+        "ALL_PART_COL_STATISTICS",
+        "ALL_SUBPART_HISTOGRAMS",
+        "ALL_TAB_COLUMNS",
+        "DBA_TAB_COLS",
+        "CDB_HISTOGRAMS",
+    ],
     "mysql": ["mysql.column_stats", "information_schema.COLUMN_STATISTICS", "INFORMATION_SCHEMA.column_statistics"],
-    "starrocks": ["_statistics_.column_statistics", "_statistics_.histogram_statistics", "_statistics_.external_column_statistics"],
+    "starrocks": [
+        "_statistics_.column_statistics",
+        "_statistics_.histogram_statistics",
+        "_statistics_.external_column_statistics",
+    ],
 }
 
 POSITIONS = {
@@ -76,15 +97,18 @@ def test_policy_can_allow_catalog_statistics(dialect, view):
     assert not analyze(f"SELECT * FROM {view}", dialect, rules).blocked
 
 
-@pytest.mark.parametrize("pattern,ref,expected", [
-    ("analytics.users_pii", TableRef("orders"), False),  # before the fix: True (blocked every table)
-    ("analytics.users_pii", TableRef("users_pii"), True),
-    ("analytics.users_pii", TableRef("users_pii", "sales"), False),
-    ("prod.analytics.users_pii", TableRef("orders", "analytics"), False),
-    ("prod.analytics.users_pii", TableRef("users_pii", "analytics"), True),
-    ("*.users_pii", TableRef("users_pii"), True),
-    ("information_schema.column_statistics", TableRef("orders"), False),
-])
+@pytest.mark.parametrize(
+    "pattern,ref,expected",
+    [
+        ("analytics.users_pii", TableRef("orders"), False),  # before the fix: True (blocked every table)
+        ("analytics.users_pii", TableRef("users_pii"), True),
+        ("analytics.users_pii", TableRef("users_pii", "sales"), False),
+        ("prod.analytics.users_pii", TableRef("orders", "analytics"), False),
+        ("prod.analytics.users_pii", TableRef("users_pii", "analytics"), True),
+        ("*.users_pii", TableRef("users_pii"), True),
+        ("information_schema.column_statistics", TableRef("orders"), False),
+    ],
+)
 def test_block_pattern_with_unknown_schema_still_checks_the_name(pattern, ref, expected):
     from stoplog.ast_guard import GuardRules
 

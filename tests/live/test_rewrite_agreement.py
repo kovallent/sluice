@@ -61,13 +61,16 @@ _THREE_ORACLE = "(SELECT 1 AS a FROM dual UNION ALL SELECT 1 FROM dual UNION ALL
 UNCAPPED = {
     "postgres": [f"SELECT a FROM {_THREE} ORDER BY a FETCH FIRST 1 ROWS WITH TIES"],
     "trino": [f"SELECT a FROM {_THREE} ORDER BY a FETCH FIRST 1 ROWS WITH TIES"],
-    "oracle": [f"SELECT a FROM {_THREE_ORACLE} ORDER BY a FETCH FIRST 1 ROWS WITH TIES",
-               f"SELECT a FROM {_THREE_ORACLE} FETCH FIRST 100 PERCENT ROWS ONLY"],
-    "sqlserver": [f"SELECT TOP 1 WITH TIES a FROM {_THREE} ORDER BY a",
-                  f"SELECT TOP 100 PERCENT a FROM {_THREE}"],
-    "clickhouse": [f"SELECT a FROM {_THREE} ORDER BY a LIMIT 1 WITH TIES",
-                   "SELECT a FROM (SELECT 1 AS a UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 2"
-                   " UNION ALL SELECT 3 UNION ALL SELECT 3) t LIMIT 1 BY a"],
+    "oracle": [
+        f"SELECT a FROM {_THREE_ORACLE} ORDER BY a FETCH FIRST 1 ROWS WITH TIES",
+        f"SELECT a FROM {_THREE_ORACLE} FETCH FIRST 100 PERCENT ROWS ONLY",
+    ],
+    "sqlserver": [f"SELECT TOP 1 WITH TIES a FROM {_THREE} ORDER BY a", f"SELECT TOP 100 PERCENT a FROM {_THREE}"],
+    "clickhouse": [
+        f"SELECT a FROM {_THREE} ORDER BY a LIMIT 1 WITH TIES",
+        "SELECT a FROM (SELECT 1 AS a UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 2"
+        " UNION ALL SELECT 3 UNION ALL SELECT 3) t LIMIT 1 BY a",
+    ],
 }
 CAP = 2
 
@@ -82,6 +85,7 @@ def adapter_for(request):
             assert adapter.execute("SELECT 1 AS a" + FROM.get(name, ""), timeout_seconds=60, max_rows=1).columns, name
             _adapters[name] = adapter
         return _adapters[name]
+
     yield get
 
 

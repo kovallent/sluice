@@ -90,10 +90,18 @@ def test_malformed_estimate_blocks(policy_factory, name, budgets):
     assert o.status == "blocked" and ad.executed == []
 
 
-@pytest.mark.parametrize("spent,next_usd,ok", [
-    (0.0, 0.5, True), (24.0, 0.5, True), (24.5, 0.5, True), (24.5, 0.500001, False),
-    (25.0, 0.0, True), (25.0, 0.01, False), (24.99, 0.02, False),
-])
+@pytest.mark.parametrize(
+    "spent,next_usd,ok",
+    [
+        (0.0, 0.5, True),
+        (24.0, 0.5, True),
+        (24.5, 0.5, True),
+        (24.5, 0.500001, False),
+        (25.0, 0.0, True),
+        (25.0, 0.01, False),
+        (24.99, 0.02, False),
+    ],
+)
 def test_session_budget_at_the_cap(policy_factory, spent, next_usd, ok):
     """per_session_usd is 25: a query that would take the session past 25 is blocked;
     reaching exactly 25 is allowed."""
@@ -126,6 +134,7 @@ def _injector(fired: list, result=None, raises=True):
         if raises:
             raise Fault("injected")
         return result
+
     return fn
 
 
@@ -206,5 +215,7 @@ def test_approval_cannot_be_reused_across_sessions_after_consumption(policy_fact
     held = g.run("SELECT id FROM orders", agent_id=A, session_id=S)
     ApprovalStore(p.approvals).decide(held.approval_id, True)
     assert g.run("SELECT id FROM orders", agent_id=A, session_id=S, approval_id=held.approval_id).status == "rewritten"
-    assert g.run("SELECT id FROM orders", agent_id=A, session_id="other", approval_id=held.approval_id).status == "blocked"
+    assert (
+        g.run("SELECT id FROM orders", agent_id=A, session_id="other", approval_id=held.approval_id).status == "blocked"
+    )
     assert len(ad.executed) == 1

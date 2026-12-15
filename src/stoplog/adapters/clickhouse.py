@@ -33,15 +33,59 @@ from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult,
 
 #: Grant keywords that let the user change data, schema, access or the server.
 WRITE_GRANTS = (
-    "ALL", "INSERT", "ALTER", "CREATE", "DROP", "UNDROP", "TRUNCATE", "OPTIMIZE", "BACKUP",
-    "KILL", "SYSTEM", "ROLE ADMIN", "ACCESS MANAGEMENT", "SET DEFINER", "MOVE PARTITION",
-    "CREATE USER", "ALTER USER", "DROP USER", "CREATE ROLE", "ALTER ROLE", "DROP ROLE",
-    "CREATE ROW POLICY", "ALTER ROW POLICY", "DROP ROW POLICY", "CREATE QUOTA", "ALTER QUOTA",
-    "DROP QUOTA", "CREATE SETTINGS PROFILE", "ALTER SETTINGS PROFILE", "DROP SETTINGS PROFILE",
-    "ALLOW SQL SECURITY NONE", "DISPLAYSECRETSINSHOWANDSELECT", "INTROSPECTION",
+    "ALL",
+    "INSERT",
+    "ALTER",
+    "CREATE",
+    "DROP",
+    "UNDROP",
+    "TRUNCATE",
+    "OPTIMIZE",
+    "BACKUP",
+    "KILL",
+    "SYSTEM",
+    "ROLE ADMIN",
+    "ACCESS MANAGEMENT",
+    "SET DEFINER",
+    "MOVE PARTITION",
+    "CREATE USER",
+    "ALTER USER",
+    "DROP USER",
+    "CREATE ROLE",
+    "ALTER ROLE",
+    "DROP ROLE",
+    "CREATE ROW POLICY",
+    "ALTER ROW POLICY",
+    "DROP ROW POLICY",
+    "CREATE QUOTA",
+    "ALTER QUOTA",
+    "DROP QUOTA",
+    "CREATE SETTINGS PROFILE",
+    "ALTER SETTINGS PROFILE",
+    "DROP SETTINGS PROFILE",
+    "ALLOW SQL SECURITY NONE",
+    "DISPLAYSECRETSINSHOWANDSELECT",
+    "INTROSPECTION",
     # Sources: table functions and engines that reach files, URLs and other systems.
-    "SOURCES", "FILE", "URL", "REMOTE", "MONGO", "REDIS", "MYSQL", "POSTGRES", "SQLITE",
-    "ODBC", "JDBC", "HDFS", "S3", "HIVE", "AZURE", "KAFKA", "NATS", "RABBITMQ", "TABLE ENGINE",
+    "SOURCES",
+    "FILE",
+    "URL",
+    "REMOTE",
+    "MONGO",
+    "REDIS",
+    "MYSQL",
+    "POSTGRES",
+    "SQLITE",
+    "ODBC",
+    "JDBC",
+    "HDFS",
+    "S3",
+    "HIVE",
+    "AZURE",
+    "KAFKA",
+    "NATS",
+    "RABBITMQ",
+    "TABLE ENGINE",
 )
 _ESTIMATE_CACHE = 256
 ROW_CAP_SLACK = 100_000
@@ -87,8 +131,13 @@ class ClickHouseAdapter(Adapter):
 
         def client_fn():
             return clickhouse_connect.get_client(
-                host=conf.host, port=conf.port, username=conf.username, password=conf.password or "",
-                database=conf.database, secure=conf.secure, client_name="stoplog",
+                host=conf.host,
+                port=conf.port,
+                username=conf.username,
+                password=conf.password or "",
+                database=conf.database,
+                secure=conf.secure,
+                client_name="stoplog",
                 autogenerate_session_id=False,
             )
 
@@ -175,7 +224,9 @@ class ClickHouseAdapter(Adapter):
                 meta = {(d, n): (e, r, b) for d, n, e, r, b in mrows}
             raw = self._uncompressed_bytes(tables)
         except Exception as e:
-            return CostEstimate.failed("clickhouse.explain_estimate", f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}")
+            return CostEstimate.failed(
+                "clickhouse.explain_estimate", f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"
+            )
 
         for t in tables:
             engine = meta.get(t, ("?", 0, 0))[0]
@@ -185,7 +236,9 @@ class ClickHouseAdapter(Adapter):
                     f"cannot estimate {t[0]}.{t[1]} (engine {engine}); EXPLAIN ESTIMATE covers MergeTree tables only",
                 )
         if tables and not rows:
-            return CostEstimate.failed("clickhouse.explain_estimate", "EXPLAIN ESTIMATE returned no rows for a query that reads tables")
+            return CostEstimate.failed(
+                "clickhouse.explain_estimate", "EXPLAIN ESTIMATE returned no rows for a query that reads tables"
+            )
 
         scans = []
         nrows = nbytes = 0
@@ -196,7 +249,8 @@ class ClickHouseAdapter(Adapter):
                 try:
                     _, extra = self._query(
                         "SELECT toInt64(ifNull(total_rows, 0)), toInt64(ifNull(total_bytes, 0)) FROM system.tables "
-                        "WHERE database = {d:String} AND name = {n:String}", {"d": database, "n": table},
+                        "WHERE database = {d:String} AND name = {n:String}",
+                        {"d": database, "n": table},
                     )
                     total_rows, total_bytes = extra[0] if extra else (0, 0)
                     raw.update(self._uncompressed_bytes([(database, table)]))
@@ -208,7 +262,15 @@ class ClickHouseAdapter(Adapter):
             b = int(int(trows) * per_row)
             nrows += int(trows)
             nbytes += b
-            scans.append({"table": f"{database}.{table}", "parts": int(parts), "rows": int(trows), "marks": int(marks), "bytes": b})
+            scans.append(
+                {
+                    "table": f"{database}.{table}",
+                    "parts": int(parts),
+                    "rows": int(trows),
+                    "marks": int(marks),
+                    "bytes": b,
+                }
+            )
 
         with self._lock:
             self._estimates[sql] = nrows
@@ -228,7 +290,9 @@ class ClickHouseAdapter(Adapter):
             },
         )
 
-    def execute(self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None) -> QueryResult:
+    def execute(
+        self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None
+    ) -> QueryResult:
         if warehouse:
             raise AdapterError("ClickHouse adapter cannot route to another warehouse")
         settings: dict = {
