@@ -28,7 +28,7 @@ agent ──MCP──▶ Stoplog ──▶ warehouse
                7. audit, then execute with a statement timeout
 ```
 
-Status: **v0.1, alpha.** Licensed under [Apache 2.0](https://github.com/kovallent/stoplog/blob/main/LICENSE).
+Website: [stoplog.dev](https://stoplog.dev). Status: **v0.1, alpha.** Licensed under [Apache 2.0](https://github.com/kovallent/stoplog/blob/main/LICENSE).
 
 ## Quickstart (30 seconds, no credentials)
 
