@@ -36,7 +36,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/kovallent/stoplog"
+Homepage = "https://stoplog.dev"
 Source = "https://github.com/kovallent/stoplog"
 Issues = "https://github.com/kovallent/stoplog/issues"
 Changelog = "https://github.com/kovallent/stoplog/blob/main/CHANGELOG.md"
