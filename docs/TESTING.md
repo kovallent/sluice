@@ -71,8 +71,12 @@ A failing seed in `test_fuzz.py` replays exactly; fix the guard and keep the see
 - `scripts/ci_test_report.py` reads the JUnit report, writes the totals to the run summary with progress toward the 10,000-case launch gate, and **fails the job if any test is skipped**, failed or errored, or if no tests ran.
 - `stoplog bench` over the dangerous-SQL corpus.
 - A wheel and sdist build, then `stoplog demo` from the wheel in a clean virtualenv.
+- `lint`: `ruff check`, `ruff format --check` and `mypy` on `src/` (versions pinned in the `dev` extra), and a check that every action in every workflow is pinned by a full commit SHA.
+- `other-os`: `pytest` (without `tests/live/`, which needs Docker on Linux) and `stoplog bench` on macOS and Windows, Python 3.13.
 
-Actions are pinned by commit SHA and the workflow has read-only `contents` permission. The Postgres, ClickHouse, Trino, MySQL, MariaDB, SQL Server, Oracle, StarRocks and Dremio tests run against real servers; Snowflake and BigQuery also run live in their own workflows; Databricks is still mocked.
+`.github/workflows/latest-deps.yml` runs every Monday: the full suite, live engines included, with the newest sqlglot and mcp installed past the bounds in `pyproject.toml`. sqlglot changes its parser in minor releases, and the guard's decisions depend on it, so a change shows up there before it reaches a user. `.github/dependabot.yml` opens weekly update PRs for the actions and the Python dependencies; sqlglot and mcp each get their own PR.
+
+Actions are pinned by commit SHA and every workflow declares minimal permissions (read-only `contents`; `id-token: write` only in the jobs that publish or sign in to a cloud warehouse). The Postgres, ClickHouse, Trino, MySQL, MariaDB, SQL Server, Oracle, StarRocks and Dremio tests run against real servers; Snowflake and BigQuery also run live in their own workflows; Databricks is still mocked.
 
 | Area | File | Against |
 |---|---|---|

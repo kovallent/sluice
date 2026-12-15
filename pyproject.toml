@@ -25,7 +25,10 @@ classifiers = [
   "Topic :: Security",
 ]
 dependencies = [
-  "sqlglot>=26",
+  # The guard's decisions depend on how sqlglot parses, and sqlglot changes its parser
+  # in minor releases too. Lower bound: the release CI last verified; upper bound: the
+  # next major. The weekly `Latest dependencies` workflow runs the suite on the newest.
+  "sqlglot>=30.40,<31",
   "mcp>=2.0,<3",
   "pydantic>=2.6",
   "PyYAML>=6",
@@ -55,7 +58,7 @@ oracle = ["oracledb>=3.0"]
 starrocks = ["PyMySQL>=1.1,<2"]
 # The Dremio adapter uses the REST API through the standard library: no extra needed.
 all = ["stoplog[snowflake,bigquery,databricks,postgres,clickhouse,trino,mysql,sqlserver,oracle,starrocks]"]
-dev = ["pytest>=8", "hypothesis>=6.100"]
+dev = ["pytest>=8", "hypothesis>=6.100", "ruff==0.17.7", "mypy==2.4.1"]
 
 [project.scripts]
 stoplog = "stoplog.cli:main"

@@ -1,0 +1,3 @@
+# Formatting-only commits; git blame --ignore-revs-file .git-blame-ignore-revs
+# ruff format (line length 120)
+468c1ad1e36ce91248157a78aa12ee348212adb1

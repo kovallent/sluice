@@ -1,0 +1,47 @@
+name: Latest dependencies
+
+# sqlglot changes how it parses in minor releases, and the guard's decisions depend
+# on it. Every week, run the suite with the newest sqlglot and mcp, ignoring the
+# upper bounds in pyproject.toml, so a parser change shows up here before a user
+# installs it.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  latest:
+    name: pytest with the newest sqlglot and mcp
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Start local warehouses
+        run: docker compose -f tests/live/compose.yaml up -d
+      - name: Install, then upgrade sqlglot and mcp past their bounds
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[all,dev]"
+          python -m pip install --upgrade sqlglot mcp
+          python -m pip show sqlglot mcp | grep -E "^(Name|Version)"
+      - name: Wait for the local warehouses
+        run: docker compose -f tests/live/compose.yaml up -d --wait --wait-timeout 300
+      - name: Run the full test suite
+        env:
+          STOPLOG_LIVE: "1"
+          STOPLOG_LIVE_ENGINES: postgres,clickhouse,trino,mysql,mariadb
+        run: python -m pytest -rs --junitxml=junit.xml
+      - name: Report test count and check for skips
+        if: always()
+        run: python scripts/ci_test_report.py junit.xml --label "latest sqlglot and mcp"
+      - name: Dangerous-SQL benchmark
+        run: stoplog bench

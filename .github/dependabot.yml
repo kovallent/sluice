@@ -1,0 +1,23 @@
+# Weekly update PRs for the pinned GitHub Actions (by commit SHA) and the Python
+# dependencies in pyproject.toml. Each PR runs the full CI, live engines included.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    # sqlglot and mcp change what the guard and the server do: one PR each, never grouped.
+    groups:
+      dev-tools:
+        patterns: ["pytest", "hypothesis", "ruff", "mypy"]
+    commit-message:
+      prefix: deps
