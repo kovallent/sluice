@@ -3,7 +3,7 @@
 DuckDB ships with Stoplog and runs the local demo (`stoplog demo`). Tested in CI against real DuckDB. No identity to create: Stoplog opens the database file itself.
 
 ```bash
-pip install "git+https://github.com/kovallent/stoplog"
+pip install stoplog
 ```
 
 ## Connect Stoplog

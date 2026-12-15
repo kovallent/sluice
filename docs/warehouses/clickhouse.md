@@ -3,7 +3,7 @@
 Tested against a real ClickHouse 25.8 server in CI (Docker, [`tests/live/compose.yaml`](../../tests/live/compose.yaml)). ClickHouse Cloud uses the same adapter over HTTPS but is untested.
 
 ```bash
-pip install "stoplog[clickhouse] @ git+https://github.com/kovallent/stoplog"
+pip install "stoplog[clickhouse]"
 ```
 
 ## 1. Create a read-only identity

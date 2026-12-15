@@ -4,14 +4,14 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-### Security
-- Windows: consuming an approval no longer fails when another thread has the approval file open. `os.replace` and reads of the store retry briefly on `PermissionError` (a Windows sharing violation), and once a caller holds the `.used` marker, a JSON status rewrite that still fails no longer turns its approved query into an error. Single use still rests on the marker, so this cannot let an approval run twice. Found by `test_approval_consumed_once_under_threads[64]` on the Windows CI job, where no thread won.
-- The LIMIT rewrite is checked before it runs. Stoplog still runs the agent's SQL verbatim when the cap needs no change; when it does, the SQL that sqlglot generates has its comments dropped, must parse back to the same text, must pass every guard rule again and must already carry the cap, or the query is blocked. A generator bug can no longer turn a checked query into an unchecked one.
-- New rule `unicode_escape`: `U&'...'` strings and `U&"..."` names are blocked wherever sqlglot does not decode them (everywhere but Postgres, and Trino strings). Servers that decode them read `U&"\0065mail"` as the column `email`, while sqlglot read a column `U` AND-ed with another, so the column rules never saw `email`. Found when Dremio rejected the rewrite of a `U&'...'` string that it ran unchanged.
-- `TOP n PERCENT`, `FETCH FIRST n PERCENT ROWS`, DuckDB `LIMIT n%`, `WITH TIES` and ClickHouse `LIMIT n BY` no longer count as a row cap; the query gets an outer `LIMIT`. They used to run unchanged when `n` was below `max_rows` (the engine still truncated the result it returned).
+## [0.1.0a2] - 2026-12-15
+
+Second pre-release. It brings the PyPI package up to date with `main`: twelve warehouse adapters and every extra (`pip install "stoplog[postgres]"` now works), the live-account fixes for Snowflake, BigQuery and Databricks, and about 21,000 tests. It is still an alpha: Stoplog has not launched, and `0.1.0` is kept for the launch.
+
+**Migrations from 0.1.0a1** (details below): MySQL and MariaDB estimates are now about the size of the tables read, so review `max_bytes` and `approval_bytes` for MySQL; on Snowflake, point `warehouse` (and `routing.warehouse`) at a `STANDARD` warehouse, because adaptive warehouses are blocked while cost rules are on, and set `gen2_credit_multiplier` on generation 2.
 
 ### Added
-- Setup guides for every warehouse in `docs/warehouses/`: the `CREATE ROLE` / `GRANT` statements (or IAM roles) for a read-only identity, the `connection:` block, what Stoplog enforces on that warehouse, and how accurate its estimates are. `docs/QUICKSTART.md` covers installing (from GitHub until the next PyPI release), the policy, `stoplog doctor` and connecting an agent. The README links both.
+- Setup guides for every warehouse in `docs/warehouses/`: the `CREATE ROLE` / `GRANT` statements (or IAM roles) for a read-only identity, the `connection:` block, what Stoplog enforces on that warehouse, and how accurate its estimates are. `docs/QUICKSTART.md` covers installing, the policy, `stoplog doctor` and connecting an agent. The README links both.
 - A terminal demo for the README and website: `docs/assets/demo.cast` (asciinema) and `docs/assets/demo.gif`, recorded from real `stoplog run` calls on the local DuckDB demo by `scripts/record-demo.sh`.
 - CI: a `lint` job (`ruff check`, `ruff format --check`, `mypy`, and a check that every action is pinned by commit SHA), `pytest` on macOS and Windows, a weekly `Latest dependencies` workflow that runs the suite on the newest sqlglot and mcp, and Dependabot for actions and Python dependencies.
 - `tests/test_rewrite_safety.py`: the LIMIT rewrite of every allowed corpus query in every dialect, re-spelled quote, comment and literal forms, faults injected into sqlglot's generator, and a check that each adapter parses with its own engine's dialect. `tests/live/test_rewrite_agreement.py` runs original and rewrite on each real server and compares the rows.
@@ -28,7 +28,6 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 - Adapters for Postgres, ClickHouse, Trino and MySQL/MariaDB (`stoplog[postgres]`, `[clickhouse]`, `[trino]`, `[mysql]`, all in `[all]`). Each estimates from the engine's planner, runs queries in a database-level read-only mode, sets server-side timeouts (and a row or scan cap on ClickHouse and Trino), and refuses admin or write-capable identities at startup.
 - Live tests against real Postgres 17, ClickHouse 25.8, Trino 479, MySQL 8.4 and MariaDB 11.8 in Docker (`tests/live/`, `STOPLOG_LIVE=1`), including an adapter conformance suite. CI starts the servers and runs them on every pull request.
 - 75 dialect cases in the dangerous-SQL corpus (Postgres, ClickHouse, Trino, MySQL): attacks that must block and valid queries that must pass for each dialect.
-
 - Adapters for SQL Server, Oracle, StarRocks and Dremio (`stoplog[sqlserver]`, `[oracle]`, `[starrocks]`, all in `[all]`; Dremio needs no extra). None of these engines has a read-only session that stops everything, so each adapter also checks the server's own plan before running a query: SQL Server's `SHOWPLAN_XML` must show one `SELECT`, Oracle's `EXPLAIN PLAN` must be a `SELECT` with no sequence step, StarRocks' plan may only have a `RESULT SINK`, and Dremio must be able to `EXPLAIN` the statement with no table write. Timeouts cancel the query on the server.
 - Live tests against SQL Server 2022, Oracle Database Free, StarRocks 3.5 and Dremio OSS 26 in Docker (compose profile `heavy`), run by a new `live-heavy` CI job. `STOPLOG_LIVE_ENGINES` selects engines.
 - 58 corpus cases for T-SQL, Oracle, StarRocks, Dremio and nested comments.
@@ -43,8 +42,14 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 - BigQuery: a client-side timeout cancels the job; errors name the job id.
 - Snowflake estimates: `bytes_accuracy` is now `planner_estimate`, not `upper_bound`. Live, full scans and equality filters scanned within 0.1% of `bytesAssigned`, but date-range filters scanned 3.4x to 4.0x more. When pruning skipped partitions, the estimate is now `bytesAssigned` × `pruned_scan_factor` (new setting, default 4.0), capped at the whole table. The default `scan_bytes_per_second_per_credit` is now 512 MiB/s (measured X-Small throughput was 0.55 to 2.2 GiB/s), so USD estimates drop by about 60% for large scans.
 - Snowflake preflight warns when the warehouse is not `STANDARD` (newer accounts create adaptive warehouses by default, which the credit model does not cover), and reports Snowflake's default account feature privileges on `PUBLIC` as warnings.
+- A comma join that sqlglot's BigQuery, ClickHouse and Databricks dialects record as `CROSS`, and an explicit `CROSS JOIN` with a qualified WHERE equality, now count as joined (they were over-blocked as cartesian).
+- ClickHouse `FROM t FINAL` and `ARRAY JOIN` are now understood (they were blocked as unknown sources).
 
 ### Security
+- Windows: consuming an approval no longer fails when another thread has the approval file open. `os.replace` and reads of the store retry briefly on `PermissionError` (a Windows sharing violation), and once a caller holds the `.used` marker, a JSON status rewrite that still fails no longer turns its approved query into an error. Single use still rests on the marker, so this cannot let an approval run twice. Found by `test_approval_consumed_once_under_threads[64]` on the Windows CI job, where no thread won.
+- The LIMIT rewrite is checked before it runs. Stoplog still runs the agent's SQL verbatim when the cap needs no change; when it does, the SQL that sqlglot generates has its comments dropped, must parse back to the same text, must pass every guard rule again and must already carry the cap, or the query is blocked. A generator bug can no longer turn a checked query into an unchecked one.
+- New rule `unicode_escape`: `U&'...'` strings and `U&"..."` names are blocked wherever sqlglot does not decode them (everywhere but Postgres, and Trino strings). Servers that decode them read `U&"\0065mail"` as the column `email`, while sqlglot read a column `U` AND-ed with another, so the column rules never saw `email`. Found when Dremio rejected the rewrite of a `U&'...'` string that it ran unchanged.
+- `TOP n PERCENT`, `FETCH FIRST n PERCENT ROWS`, DuckDB `LIMIT n%`, `WITH TIES` and ClickHouse `LIMIT n BY` no longer count as a row cap; the query gets an outer `LIMIT`. They used to run unchanged when `n` was below `max_rows` (the engine still truncated the result it returned).
 - Budgets: an actual cost reported as NaN, infinite, negative or not a number no longer settles a reservation. Settling to NaN reset the session's spend to zero, and a negative figure lowered the agent's rolling spend, so a misbehaving adapter could let an agent past its budget. The estimate now stays counted.
 - Streamable HTTP without a token: Host and Origin are now checked on every loopback bind. The MCP SDK checked them only for `127.0.0.1`, `localhost` and `::1`, so a bind to `127.0.0.2`, `[::1]` or `LOCALHOST` could be reached by a web page through DNS rebinding.
 - `Guard.run()` never raises: a failure inside failure handling (a refund, an audit write) now returns a refusal instead of an exception. Any audit writer failure (a closed stderr, an unserializable field), not only an `OSError`, is an audit failure.
@@ -75,11 +80,7 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 - MySQL `@var := ...` assignments are blocked as session-state changes.
 - New default blocked functions: Postgres `query_to_xml` and the other `*_to_xml` functions (they run a query given as a string, bypassing table rules), `pg_notify`, advisory locks, `nextval`/`setval` and admin functions; ClickHouse `sleepEachRow` and scalar `file()`; MySQL `GET_LOCK`/`RELEASE_LOCK` and `sys_exec`/`sys_eval`.
 
-### Changed
-- A comma join that sqlglot's BigQuery, ClickHouse and Databricks dialects record as `CROSS`, and an explicit `CROSS JOIN` with a qualified WHERE equality, now count as joined (they were over-blocked as cartesian).
-- ClickHouse `FROM t FINAL` and `ARRAY JOIN` are now understood (they were blocked as unknown sources).
-
-## [0.1.0a1] - unreleased
+## [0.1.0a1] - 2026-12-14
 
 First pre-release, published to reserve the `stoplog` name on PyPI. It is an alpha: the cloud adapters (Snowflake, BigQuery, Databricks) are tested with mocks only, and Stoplog has not launched.
 
@@ -91,5 +92,6 @@ First pre-release, published to reserve the `stoplog` name on PyPI. It is an alp
 - JSON audit record for every request, written before execution.
 - Adapters: DuckDB, Snowflake, BigQuery, Databricks. CLI: `stoplog serve`, `demo`, `bench`, `doctor`, `approvals`.
 
-[Unreleased]: https://github.com/kovallent/stoplog/compare/v0.1.0a1...HEAD
+[Unreleased]: https://github.com/kovallent/stoplog/compare/v0.1.0a2...HEAD
+[0.1.0a2]: https://github.com/kovallent/stoplog/compare/v0.1.0a1...v0.1.0a2
 [0.1.0a1]: https://github.com/kovallent/stoplog/releases/tag/v0.1.0a1

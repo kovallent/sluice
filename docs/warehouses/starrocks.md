@@ -3,7 +3,7 @@
 Tested against a real StarRocks 3.5 server (the all-in-one image) in CI (Docker, [`tests/live/compose.yaml`](../../tests/live/compose.yaml), `heavy` profile). CelerData and shared-data clusters are untested.
 
 ```bash
-pip install "stoplog[starrocks] @ git+https://github.com/kovallent/stoplog"
+pip install "stoplog[starrocks]"
 ```
 
 ## 1. Create a read-only identity

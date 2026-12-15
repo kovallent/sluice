@@ -33,11 +33,11 @@ Website: [stoplog.dev](https://stoplog.dev). Status: **v0.1, alpha.** Licensed u
 ## Quickstart (30 seconds, no credentials)
 
 ```bash
-pip install "git+https://github.com/kovallent/stoplog"
+pip install stoplog
 stoplog demo
 ```
 
-Needs Python 3.11 or later. This installs the latest `main`. PyPI has only the older `0.1.0a1` pre-release, which a plain `pip install stoplog` also picks up: it supports four warehouses and predates the live-account fixes, so install from GitHub until the next release. The [quickstart](https://github.com/kovallent/stoplog/blob/main/docs/QUICKSTART.md) covers install extras, the policy, `stoplog doctor` and connecting an agent.
+Needs Python 3.11 or later. Stoplog is in alpha, so PyPI has pre-releases only (the latest is `0.1.0a2`); a plain `pip install stoplog` installs it. The [quickstart](https://github.com/kovallent/stoplog/blob/main/docs/QUICKSTART.md) covers install extras, the policy, `stoplog doctor` and connecting an agent.
 
 The demo builds a local DuckDB database and runs a scripted agent session against it. You will see a normal query get a `LIMIT`, a `DELETE`, a stacked `DROP`, PII read through a CTE, a cartesian join and a file read get blocked, an expensive scan get blocked by the per-query cap, a cheaper one get held for approval, approved, and run, and the next one stopped by the session budget. Cost in the demo is simulated (DuckDB is free); see [`docs/COST_ESTIMATES.md`](https://github.com/kovallent/stoplog/blob/main/docs/COST_ESTIMATES.md).
 
@@ -172,8 +172,6 @@ Secrets are never read from YAML: write `password: env:SNOWFLAKE_PASSWORD`.
 | BigQuery | `pip install "stoplog[bigquery]"` | real BigQuery sandbox project in the `Live BigQuery` workflow (keyless, workload identity federation), plus mocks | [bigquery.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/bigquery.md) |
 | Databricks | `pip install "stoplog[databricks]"` | real Free Edition workspace in the `Live Databricks` workflow (OAuth service principals), plus mocks | [databricks.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/databricks.md) |
 
-The extras on PyPI arrive with the next release. Until then, install one from GitHub: `pip install "stoplog[postgres] @ git+https://github.com/kovallent/stoplog"`.
-
 The self-hosted adapters run in CI against real servers started from [`tests/live/compose.yaml`](https://github.com/kovallent/stoplog/blob/main/tests/live/compose.yaml); managed versions (RDS, Aurora, Supabase, Neon, ClickHouse Cloud, Starburst Galaxy, PlanetScale, Azure SQL, Fabric Warehouse, Synapse dedicated SQL pools, Autonomous Database, CelerData, Dremio Cloud) use the same adapters or dialects but have not been tested. Snowflake, BigQuery and Databricks run against live accounts in their own workflows (`Live Snowflake`, `Live BigQuery`, `Live Databricks`). See [`docs/TESTING.md`](https://github.com/kovallent/stoplog/blob/main/docs/TESTING.md) for what the mocks cover and the live checks still to do.
 
 ## Dangerous-SQL benchmark
@@ -184,7 +182,7 @@ The test suite adds about 19,000 generated cases on top of the corpus (`tests/ad
 
 ## Recent work
 
-On `main` since the `0.1.0a1` pre-release; the full list is in [`CHANGELOG.md`](https://github.com/kovallent/stoplog/blob/main/CHANGELOG.md).
+New in the `0.1.0a2` pre-release (2026-12-15) since `0.1.0a1`; the full list is in [`CHANGELOG.md`](https://github.com/kovallent/stoplog/blob/main/CHANGELOG.md).
 
 - **Tighter Snowflake estimates.** Estimates now come from the micro-partitions `EXPLAIN` assigns to the query, plus 1%, so a filtered query is priced about 4x closer to what it reads (one month of a date-partitioned table: 109 MB instead of 432 MB). On 21 of 21 live accuracy queries the estimate stayed above the bytes the scan actually read. The live accuracy tests on self-hosted engines now fail on any under-estimate wherever the engine reports what it read.
 - **Snowflake warehouse costs.** Adaptive warehouses bill per query at a rate Snowflake does not publish, so Stoplog blocks them while cost rules, budgets or routing are on. Generation 2, resized and routed warehouses are now priced from the warehouse that actually runs the query.

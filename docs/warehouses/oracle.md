@@ -3,7 +3,7 @@
 Tested against a real Oracle Database Free (23ai/26ai) server in CI (Docker, [`tests/live/compose.yaml`](../../tests/live/compose.yaml), `heavy` profile). Autonomous Database and older releases are untested.
 
 ```bash
-pip install "stoplog[oracle] @ git+https://github.com/kovallent/stoplog"
+pip install "stoplog[oracle]"
 ```
 
 The extra installs `python-oracledb`, which runs in thin mode: no Oracle client libraries needed.

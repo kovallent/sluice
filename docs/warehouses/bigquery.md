@@ -3,7 +3,7 @@
 Tested against a live BigQuery sandbox project in the keyless `Live BigQuery` workflow (141 of 141 pass), plus mocks. The commands below follow [`tests/live/bigquery/setup.sh`](../../tests/live/bigquery/setup.sh), which those runs use, without its test decoys.
 
 ```bash
-pip install "stoplog[bigquery] @ git+https://github.com/kovallent/stoplog"
+pip install "stoplog[bigquery]"
 ```
 
 ## 1. Create a read-only identity

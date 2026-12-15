@@ -2,28 +2,20 @@
 
 From nothing to an agent querying your warehouse through Stoplog. Needs Python 3.11 or later.
 
-## Which version to install
+## Install
 
-**Install from GitHub for now.** The only release on PyPI is the quiet pre-release `0.1.0a1` (2026-12-14). Because it is the only version, a plain `pip install stoplog` installs it, but it predates most of the work on `main`:
-
-| | `0.1.0a1` on PyPI | `main` on GitHub |
-|---|---|---|
-| Warehouses | DuckDB, Snowflake, BigQuery, Databricks | those plus Postgres, ClickHouse, Trino, MySQL, MariaDB, SQL Server, Oracle, StarRocks, Dremio |
-| Install extras | `snowflake`, `bigquery`, `databricks` | one per warehouse (below) |
-| Live-account fixes | none | among others: Snowflake secondary roles turned off on every connection, BigQuery IAM checks at startup, Databricks plan checks, adaptive warehouses blocked |
-
-The setup guides describe `main`. Once the next release is on PyPI, `pip install "stoplog[snowflake]"` will give the same thing; until then:
+Stoplog is in alpha, so PyPI has pre-releases only. Because no final release exists yet, a plain `pip install stoplog` installs the latest one (`0.1.0a2`, 2026-12-15).
 
 ```bash
 python -m venv .venv && . .venv/bin/activate      # or use pipx
-pip install "git+https://github.com/kovallent/stoplog"
-stoplog --version     # main still reports 0.1.0a1 until the next release
+pip install stoplog
+stoplog --version     # 0.1.0a2
 ```
 
 For a warehouse driver, add its extra:
 
 ```bash
-pip install "stoplog[snowflake] @ git+https://github.com/kovallent/stoplog"
+pip install "stoplog[snowflake]"
 ```
 
 | Warehouse | Extra |
@@ -35,7 +27,7 @@ pip install "stoplog[snowflake] @ git+https://github.com/kovallent/stoplog"
 | SQL Server, Oracle, StarRocks | `sqlserver`, `oracle`, `starrocks` |
 | All of them | `all` |
 
-To pin a commit, put `@<commit sha>` after the URL.
+To try unreleased work from `main`, install from GitHub instead: `pip install "stoplog[snowflake] @ git+https://github.com/kovallent/stoplog"` (add `@<commit sha>` after the URL to pin a commit). `0.1.0a1`, the first pre-release, has only four warehouses and predates the live-account fixes; avoid pinning it.
 
 ## 1. Try it with no credentials
 

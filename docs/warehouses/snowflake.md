@@ -3,7 +3,7 @@
 Tested against a live Snowflake trial account in the `Live Snowflake` workflow (147 of 147 pass), plus mocks. The statements below follow [`tests/live/snowflake/setup.sql`](../../tests/live/snowflake/setup.sql), which those runs use, without its test decoys.
 
 ```bash
-pip install "stoplog[snowflake] @ git+https://github.com/kovallent/stoplog"
+pip install "stoplog[snowflake]"
 ```
 
 ## 1. Create a read-only identity

@@ -37,10 +37,10 @@ A pending publisher does not reserve the name: the name is only taken when the f
 4. Tag and push from `main`:
 
    ```bash
-   git tag v0.1.0a1
-   git push origin v0.1.0a1
+   git tag v0.1.0a2        # the version in pyproject.toml, with a leading v
+   git push origin v0.1.0a2
    ```
 
-5. Watch the run. When `testpypi` passes, approve the `pypi` job. Check <https://pypi.org/p/stoplog>, then `pip install --pre stoplog` in a clean virtualenv.
+5. Watch the run. When `testpypi` passes, approve the `pypi` job. Check <https://pypi.org/p/stoplog>, then in a clean virtualenv run `pip install "stoplog[postgres]==<version>"`, `stoplog --version` and `stoplog demo`. (Until a final release exists, a plain `pip install stoplog` picks the latest pre-release; after one exists, pre-releases need `--pre` or an exact version.)
 
 A version can never be uploaded twice to PyPI, even after it is deleted. If a release is broken, yank it on PyPI and release the next version.

@@ -3,7 +3,7 @@
 Tested against a real Postgres 17 server in CI (Docker, [`tests/live/compose.yaml`](../../tests/live/compose.yaml)). Aurora PostgreSQL, RDS, Supabase, Neon and AlloyDB use the same adapter but are untested.
 
 ```bash
-pip install "stoplog[postgres] @ git+https://github.com/kovallent/stoplog"
+pip install "stoplog[postgres]"
 ```
 
 ## 1. Create a read-only identity
