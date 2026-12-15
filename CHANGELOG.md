@@ -6,6 +6,7 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 
 ### Security
 - The LIMIT rewrite is checked before it runs. Stoplog still runs the agent's SQL verbatim when the cap needs no change; when it does, the SQL that sqlglot generates has its comments dropped, must parse back to the same text, must pass every guard rule again and must already carry the cap, or the query is blocked. A generator bug can no longer turn a checked query into an unchecked one.
+- New rule `unicode_escape`: `U&'...'` strings and `U&"..."` names are blocked wherever sqlglot does not decode them (everywhere but Postgres, and Trino strings). Servers that decode them read `U&"\0065mail"` as the column `email`, while sqlglot read a column `U` AND-ed with another, so the column rules never saw `email`. Found when Dremio rejected the rewrite of a `U&'...'` string that it ran unchanged.
 - `TOP n PERCENT`, `FETCH FIRST n PERCENT ROWS`, DuckDB `LIMIT n%`, `WITH TIES` and ClickHouse `LIMIT n BY` no longer count as a row cap; the query gets an outer `LIMIT`. They used to run unchanged when `n` was below `max_rows` (the engine still truncated the result it returned).
 
 ### Added

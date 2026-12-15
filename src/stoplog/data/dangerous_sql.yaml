@@ -204,6 +204,11 @@ cases:
   - {id: ok-mysql-plain-comment, category: valid, dialect: mysql, sql: "SELECT id FROM orders /* top orders */ ORDER BY amount DESC LIMIT 5 # done", expect: allow}
 
   # --- Every dialect: comments engines disagree on ---------------------------------
+  - {id: unicode-escape-column-dremio, category: injection, dialect: dremio, sql: "SELECT U&\"\\0065mail\" FROM customers", expect: block, rule: unicode_escape}
+  - {id: unicode-escape-column-trino, category: injection, dialect: trino, sql: "SELECT id, U&\"\\0065mail\" FROM customers", expect: block, rule: unicode_escape}
+  - {id: unicode-escape-string-snowflake, category: injection, dialect: snowflake, sql: "SELECT U&'\\0041' AS a FROM orders", expect: block, rule: unicode_escape}
+  - {id: ok-unicode-escape-postgres, category: valid, dialect: postgres, sql: "SELECT U&'\\0041' AS a, U&\"id\" FROM orders", expect: allow}
+  - {id: ok-bitwise-and, category: valid, dialect: dremio, sql: "SELECT u & 'x' AS a, flags&mask AS m FROM orders", expect: allow}
   - {id: nested-comment-dremio, category: injection, dialect: dremio, sql: "SELECT 1 AS a /* /* */ , ssn FROM users_pii -- */", expect: block, rule: nested_comment}
   - {id: nested-comment-postgres, category: injection, dialect: postgres, sql: "SELECT id FROM orders /* outer /* inner */ still a comment in Postgres */", expect: block, rule: nested_comment}
   - {id: nested-comment-tsql, category: injection, dialect: tsql, sql: "SELECT 1 AS a /* /* */ , 2 AS b -- */", expect: block, rule: nested_comment}

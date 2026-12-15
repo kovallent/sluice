@@ -22,6 +22,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope
+from sqlglot.tokens import TokenType
 
 # sqlglot logs a warning and falls back to exp.Command for syntax it does not
 # understand. We block Command, so silence the noise rather than the behaviour.
@@ -562,6 +563,33 @@ def _describe_char(c: str) -> str:
     return f"the control character U+{ord(c[0]):04X}"
 
 
+def _unicode_escape(sql: str, dialect: str) -> bool:
+    """A Unicode-escape string or name (``U&'...'``, ``U&"..."``) that sqlglot does not decode.
+
+    Postgres, Trino and Dremio (Calcite) read ``U&"\\0073sn"`` as the name ``ssn``. Outside
+    Postgres, sqlglot reads it as a column ``U`` AND-ed with a column ``\\0073sn``, so the
+    column rules never see ``ssn``. sqlglot's tokenizer splits such text into ``U``, ``&``
+    and a quoted token with nothing between them; a tokenizer error is left to the parser.
+    """
+    if "&" not in sql:
+        return False
+    try:
+        tokens = sqlglot.Dialect.get_or_raise(dialect).tokenize(sql)
+    except Exception:
+        return False
+    for u, amp, quoted in zip(tokens, tokens[1:], tokens[2:]):
+        if (
+            u.token_type == TokenType.VAR
+            and u.text.upper() == "U"
+            and amp.token_type == TokenType.AMP
+            and quoted.token_type in (TokenType.STRING, TokenType.IDENTIFIER)
+            and u.end + 1 == amp.start
+            and amp.end + 1 == quoted.start
+        ):
+            return True
+    return False
+
+
 def analyze(sql: str, dialect: str, rules: GuardRules | None = None) -> Analysis:
     """Parse and inspect `sql`. Never raises for bad SQL: problems become findings."""
     rules = rules or GuardRules()
@@ -585,6 +613,12 @@ def analyze(sql: str, dialect: str, rules: GuardRules | None = None) -> Analysis
             "nested_comment",
             "A block comment opens another comment before it closes. Engines disagree on where such a comment "
             "ends, so the server could run text the guard read as a comment; not allowed.",
+        )
+    if _unicode_escape(sql, dialect):
+        a.block(
+            "unicode_escape",
+            "U&'...' and U&\"...\" Unicode-escape strings and names are not read the same way by the guard and "
+            "the server (an escaped name can spell a blocked column); write the characters themselves.",
         )
     try:
         statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]

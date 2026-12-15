@@ -138,3 +138,21 @@ def test_limit_that_does_not_cap_rows_is_capped_on_the_server(adapter_for, engin
     assert rw.error is None and rw.changed, rw.error
     rewritten = adapter.execute(rw.sql, timeout_seconds=30, max_rows=100)
     assert 0 < len(rewritten.rows) <= CAP, (engine_name, rw.sql, len(rewritten.rows))
+
+
+@pytest.mark.parametrize("engine_name", ENGINES + CLOUD)
+def test_unicode_escape_names_are_blocked_where_the_server_decodes_them(adapter_for, engine_name):
+    """`U&"\\0061"` is the name `a` on servers that decode Unicode escapes, while sqlglot
+    (outside Postgres) reads a column `U` AND-ed with a column `\\0061`, so a blocked column
+    could be spelled past the column rules. Whenever the server runs it, the guard must block."""
+    inner = "(SELECT 1 AS a" + FROM.get(engine_name, "") + ") t"
+    sql = f'SELECT U&"\\0061" FROM {inner}'
+    dialect = DIALECT.get(engine_name, engine_name)
+    blocked = analyze(sql, dialect, RULES).blocked
+    adapter = adapter_for(engine_name)
+    try:
+        result = adapter.execute(sql, timeout_seconds=30, max_rows=10)
+    except Exception:
+        return  # the server does not accept the form
+    print(f'{engine_name} decodes U&"..." names: returned {result.columns}')
+    assert blocked or dialect == "postgres", f"{engine_name} ran {sql!r} and the guard allows it"
