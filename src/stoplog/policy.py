@@ -138,7 +138,7 @@ class CostRules(_Strict):
     min_accuracy: Literal["exact", "upper_bound", "heuristic"] = "heuristic"
 
     @model_validator(mode="after")
-    def _ordered(self) -> "CostRules":
+    def _ordered(self) -> CostRules:
         if self.approval_usd is not None and self.max_usd is not None and self.approval_usd > self.max_usd:
             raise ValueError("cost.approval_usd must be <= cost.max_usd")
         if self.approval_bytes is not None and self.max_bytes is not None and self.approval_bytes > self.max_bytes:
@@ -173,7 +173,7 @@ class RoutingRules(_Strict):
     statement_timeout_seconds: int = Field(default=120, ge=1, le=172800)
 
     @model_validator(mode="after")
-    def _needs_target(self) -> "RoutingRules":
+    def _needs_target(self) -> RoutingRules:
         if (self.heavy_query_usd is not None or self.heavy_query_bytes is not None) and not self.warehouse:
             raise ValueError("routing.warehouse is required when a routing threshold is set")
         return self
@@ -256,7 +256,7 @@ def load_policy(path: str | Path | None) -> Policy:
 # ---------------------------------------------------------------------------
 
 
-class Action(str, Enum):
+class Action(str, Enum):  # noqa: UP042  # StrEnum would change str(Action.X)
     ALLOW = "allow"
     REWRITE = "rewrite"  # allowed, with a changed SQL text
     ROUTE = "route"  # allowed, on the capped heavy-query warehouse

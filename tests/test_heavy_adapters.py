@@ -5,8 +5,8 @@ tests/live/ (STOPLOG_LIVE=1); these tests need no server.
 
 from __future__ import annotations
 
-import math
 import json
+import math
 
 import pytest
 

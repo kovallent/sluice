@@ -26,7 +26,8 @@ from __future__ import annotations
 
 import json
 import threading
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ..cost import CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult, jsonable
@@ -63,7 +64,7 @@ class PostgresAdapter(Adapter):
         self.default_db = conf.schema_ or "public"
 
     @classmethod
-    def connect(cls, conf) -> "PostgresAdapter":
+    def connect(cls, conf) -> PostgresAdapter:
         try:
             import psycopg  # type: ignore
         except ImportError as e:  # pragma: no cover
@@ -187,6 +188,8 @@ class PostgresAdapter(Adapter):
             doc = rows[0][0] if rows else None
             if isinstance(doc, str):
                 doc = json.loads(doc)
+            if not doc:
+                raise ValueError("EXPLAIN returned no plan")
             plan = doc[0]["Plan"]
         except Exception as e:
             return CostEstimate.failed("postgres.explain", f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}")

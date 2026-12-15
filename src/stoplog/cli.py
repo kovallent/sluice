@@ -107,7 +107,7 @@ def cmd_approvals(args) -> int:
             print("no pending approvals")
         for r in reqs:
             usd = r.estimate.get("usd")
-            print(f"{r.id}  {r.status:8}  agent={r.agent_id}  est={'$%.2f' % usd if usd is not None else '?'} ({r.estimate.get('accuracy', '?')})  {r.sql[:80]}")
+            print(f"{r.id}  {r.status:8}  agent={r.agent_id}  est={f'${usd:.2f}' if usd is not None else '?'} ({r.estimate.get('accuracy', '?')})  {r.sql[:80]}")
         return 0
     if not args.id:
         print("approval id required", file=sys.stderr)

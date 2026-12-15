@@ -16,7 +16,6 @@ own contract rates. The defaults are public list prices, for illustration only.
 from __future__ import annotations
 
 import math
-
 from dataclasses import asdict, dataclass, field
 from typing import Literal
 
@@ -56,7 +55,7 @@ class CostEstimate:
         return {k: v for k, v in asdict(self).items() if v not in (None, {}, "")}
 
     @classmethod
-    def failed(cls, source: str, error: str) -> "CostEstimate":
+    def failed(cls, source: str, error: str) -> CostEstimate:
         return cls(source=source, error=error)
 
 

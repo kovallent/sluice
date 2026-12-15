@@ -42,6 +42,8 @@ class DuckDBAdapter(Adapter):
         )
         self._lock = threading.Lock()
         row = self._conn.execute("SELECT current_database(), current_schema()").fetchone()
+        if row is None:
+            raise AdapterError("DuckDB returned no current database")
         self.default_catalog, self.default_db = row[0], row[1]
         self._stats = {
             f"{d}.{s}.{t}".lower(): (int(rows or 0), int(cols or 0))

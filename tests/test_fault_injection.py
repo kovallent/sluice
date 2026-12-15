@@ -29,7 +29,6 @@ import stoplog.engine as engine_mod
 from stoplog.adapters.base import QueryResult
 from stoplog.approvals import ApprovalStore
 from stoplog.audit import AuditError, AuditLog
-from stoplog.budget import BudgetTracker
 from stoplog.engine import Guard
 
 from .conftest import FakeAdapter

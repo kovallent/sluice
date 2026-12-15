@@ -572,7 +572,7 @@ def test_pruning_probe(databricks_engine, S):
     entries = _history(databricks_engine, "rw", statement_ids=ids,
                        want=lambda es: len(es) == len(ids) and all(e.is_final and e.metrics for e in es))
     by_id = {e.query_id: e for e in entries}
-    for kind, name, sql, plan, est, qid in runs:
+    for kind, name, _sql, plan, est, qid in runs:
         m = by_id[qid].metrics
         rows.append({"table": kind, "query": name, "estimated_bytes": est.bytes if est.ok else None,
                      "estimate_error": est.error, "plan_sizes": _plan_sizes(plan),

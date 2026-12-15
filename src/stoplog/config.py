@@ -332,11 +332,11 @@ def load_connection(path: str | Path | None, override: dict | None = None) -> Co
         raw = {"type": "duckdb"}
     raw = _resolve_env(raw)
     kind = raw.get("type")
-    model = CONNECTION_TYPES.get(kind)
+    model = CONNECTION_TYPES.get(kind) if isinstance(kind, str) else None
     if model is None:
         raise ConfigError(f"unknown connection type {kind!r}")
     try:
-        return model.model_validate(raw)
+        return model.model_validate(raw)  # type: ignore[return-value]  # every CONNECTION_TYPES value is a Connection
     except ValidationError as e:
         raise ConfigError(f"invalid connection config:\n{e}") from e
 

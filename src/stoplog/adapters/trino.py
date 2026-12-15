@@ -26,7 +26,8 @@ import json
 import math
 import threading
 from collections import OrderedDict
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ..cost import CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PreflightError, QueryResult, jsonable
@@ -66,7 +67,7 @@ class TrinoAdapter(Adapter):
         self.default_db = conf.schema_ or ""
 
     @classmethod
-    def connect(cls, conf) -> "TrinoAdapter":
+    def connect(cls, conf) -> TrinoAdapter:
         try:
             from trino import constants
             from trino.auth import BasicAuthentication
@@ -171,12 +172,12 @@ class TrinoAdapter(Adapter):
             if any(s in str(e) for s in _SAFE_PROBE_ERRORS):
                 return []
             raise PreflightError(f"could not list schemas in {catalog} (fail-closed): {e}") from e
-        schemas = [s[0] for s in schemas if s[0] != "information_schema"]
-        if not schemas:
+        names = [str(s[0]) for s in schemas if s[0] != "information_schema"]
+        if not names:
             return []
         # A plain CREATE TABLE is not access-checked by EXPLAIN (TYPE VALIDATE); a CTAS is.
-        if self._probe(f"CREATE TABLE {_q(catalog)}.{_q(schemas[0])}.{_q(PROBE_TABLE)} AS SELECT 1 AS x WITH NO DATA"):
-            problems.append(f"CREATE TABLE in {catalog}.{schemas[0]}")
+        if self._probe(f"CREATE TABLE {_q(catalog)}.{_q(names[0])}.{_q(PROBE_TABLE)} AS SELECT 1 AS x WITH NO DATA"):
+            problems.append(f"CREATE TABLE in {catalog}.{names[0]}")
         try:
             _, tables = self._meta(
                 f"SELECT table_schema, table_name FROM {_q(catalog)}.information_schema.tables "
@@ -219,7 +220,7 @@ class TrinoAdapter(Adapter):
         # references in the SQL and scale up, so a repeated scan is never under-counted.
         refs = self._table_references(sql)
         per_table: dict[str, list[int]] = {}
-        scans = []
+        scans: list[dict[str, Any]] = []
         for info in inputs:
             t = info.get("table") or {}
             st = t.get("schemaTable") or {}

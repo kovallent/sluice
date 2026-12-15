@@ -34,7 +34,7 @@ from collections import OrderedDict
 from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Any
 
-from ..cost import CostEstimate, bytes_to_usd
+from ..cost import Accuracy, CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PreflightError, QueryResult
 
 MIB = 1024**2
@@ -129,7 +129,7 @@ class BigQueryAdapter(Adapter):
         self._stypes = _Cache(size=1024, ttl=600.0)
 
     @classmethod
-    def connect(cls, conf) -> "BigQueryAdapter":
+    def connect(cls, conf) -> BigQueryAdapter:
         try:
             import google.auth  # type: ignore
             from google.auth import impersonated_credentials  # type: ignore
@@ -299,7 +299,7 @@ class BigQueryAdapter(Adapter):
         clustered = sorted(k for k, (_, cl) in kinds.items() if cl)
         external = sorted(k for k, (tt, _) in kinds.items() if tt in ("EXTERNAL", "UNKNOWN"))
         views = sorted(k for k, (tt, _) in kinds.items() if tt in ("VIEW", "MATERIALIZED_VIEW", "METADATA"))
-        accuracy = "heuristic" if external else ("upper_bound" if clustered or views else "exact")
+        accuracy: Accuracy = "heuristic" if external else ("upper_bound" if clustered or views else "exact")
         billed = billed_upper_bound(nbytes, len(tables))
         details: dict = {
             "usd_per_tib": self.conf.usd_per_tib,

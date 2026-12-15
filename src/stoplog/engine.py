@@ -188,7 +188,7 @@ class Guard:
         purpose: str | None,
     ) -> Outcome:
         analysis: Analysis | None = None
-        ctx = dict(agent_id=agent_id, session_id=session_id, user=user, tool=tool)
+        ctx: dict[str, Any] = dict(agent_id=agent_id, session_id=session_id, user=user, tool=tool)
         reservation = None
         started = False
         try:
@@ -257,6 +257,8 @@ class Guard:
                 # The estimate priced the default warehouse. Re-price it for the routing
                 # warehouse (its own type and size) and decide again on that figure.
                 try:
+                    if not decision.warehouse:
+                        raise ValueError("the routing decision names no warehouse")
                     routed = self.adapter.estimate_on_warehouse(estimate, decision.warehouse)
                 except Exception as e:
                     routed = CostEstimate.failed(self.adapter.name, f"{type(e).__name__}: {e}")
@@ -435,10 +437,12 @@ class Guard:
 
     def describe_table(self, table: str, *, agent_id: str, session_id: str) -> list[dict] | str:
         """Columns for a table, honouring table and column rules. Audited."""
-        from .ast_guard import _blocked_columns_for, _table_ref
         import fnmatch
+
         import sqlglot
         from sqlglot import exp
+
+        from .ast_guard import _blocked_columns_for, _table_ref
 
         t = None
         if re.fullmatch(r"[A-Za-z_][\w$]*(\.[A-Za-z_][\w$]*){0,2}", table or ""):

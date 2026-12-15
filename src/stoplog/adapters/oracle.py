@@ -29,7 +29,8 @@ from __future__ import annotations
 
 import threading
 import uuid
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ..cost import CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult, jsonable
@@ -56,7 +57,7 @@ class OracleAdapter(Adapter):
         self.default_db = (conf.schema_ or conf.user).upper()
 
     @classmethod
-    def connect(cls, conf) -> "OracleAdapter":
+    def connect(cls, conf) -> OracleAdapter:
         try:
             import oracledb  # type: ignore
         except ImportError as e:  # pragma: no cover

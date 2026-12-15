@@ -15,8 +15,8 @@ from __future__ import annotations
 import fnmatch
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Iterable
 
 import sqlglot
 from sqlglot import exp
@@ -45,11 +45,11 @@ WRITE_KINDS = {
 }
 
 # Root expression types that are read queries.
-_QUERY_ROOTS: tuple[type[exp.Expression], ...] = (exp.Select, exp.SetOperation, exp.Subquery)
+_QUERY_ROOTS: tuple[type[exp.Query], ...] = (exp.Select, exp.SetOperation, exp.Subquery)
 
 # Node type -> statement kind, for anything that writes, changes state or runs
 # something we cannot inspect. Checked at EVERY depth of the tree.
-_STATEMENT_NODES: list[tuple[type[exp.Expression], str]] = [
+_STATEMENT_NODES: list[tuple[type[exp.Expr], str]] = [
     (exp.Insert, "insert"),
     (exp.Update, "update"),
     (exp.Delete, "delete"),
@@ -63,7 +63,7 @@ _STATEMENT_NODES: list[tuple[type[exp.Expression], str]] = [
     (exp.Copy, "copy"),
     (exp.Into, "select_into"),
 ]
-_OPAQUE_NODES: list[tuple[type[exp.Expression], str]] = [
+_OPAQUE_NODES: list[tuple[type[exp.Expr], str]] = [
     (exp.Command, "command"),
     (exp.Attach, "attach"),
     (exp.Detach, "detach"),
@@ -188,7 +188,7 @@ class Finding:
 class Analysis:
     sql: str
     dialect: str
-    parsed: exp.Expression | None = None
+    parsed: exp.Expr | None = None
     statement_count: int = 0
     kinds: set[str] = field(default_factory=set)
     tables: list[TableRef] = field(default_factory=list)
@@ -310,7 +310,7 @@ def _qualified_function_name(f: exp.Func) -> str | None:
     return None
 
 
-def _statement_kind(root: exp.Expression) -> str:
+def _statement_kind(root: exp.Expr) -> str:
     if isinstance(root, _QUERY_ROOTS):
         return "select"
     for typ, kind in _STATEMENT_NODES + _OPAQUE_NODES:
@@ -319,14 +319,14 @@ def _statement_kind(root: exp.Expression) -> str:
     return "unknown"
 
 
-def _scopes(root: exp.Expression) -> list[Scope] | None:
+def _scopes(root: exp.Expr) -> list[Scope] | None:
     try:
         return list(traverse_scope(root))
     except Exception:  # sqlglot raises several error types for odd trees
         return None
 
 
-def _is_single_row_subquery(node: exp.Expression) -> bool:
+def _is_single_row_subquery(node: exp.Expr) -> bool:
     """A CROSS JOIN against an un-grouped aggregate subquery returns one row: not cartesian."""
     if not isinstance(node, exp.Subquery):
         return False
@@ -340,7 +340,7 @@ def _join_alias(join: exp.Join) -> str:
     return _norm(join.this.alias_or_name)
 
 
-def _links_join(where: exp.Expression | None, alias: str) -> bool:
+def _links_join(where: exp.Expr | None, alias: str) -> bool:
     """Does WHERE contain `alias.col = other.col` for an explicitly qualified other side?"""
     if where is None:
         return False
@@ -382,7 +382,7 @@ def _check_cartesian(select: exp.Select, analysis: Analysis) -> None:
 _RESTRICTING_COMPARISONS = (exp.EQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Like, exp.ILike)
 
 
-def _refs_column(node: exp.Expression | None, alias: str, column: str) -> bool:
+def _refs_column(node: exp.Expr | None, alias: str, column: str) -> bool:
     """Does `node` reference alias.column in this scope (not inside a nested query)?"""
     if node is None:
         return False
@@ -399,7 +399,7 @@ def _refs_column(node: exp.Expression | None, alias: str, column: str) -> bool:
     return False
 
 
-def _restricts(node: exp.Expression, alias: str, column: str) -> bool:
+def _restricts(node: exp.Expr, alias: str, column: str) -> bool:
     """Is `node` a predicate that, whenever it is true, limits rows by `column`?
 
     A conjunct (``AND``) restricts if any part restricts. A disjunction (``OR``)
@@ -442,7 +442,7 @@ def _restricts(node: exp.Expression, alias: str, column: str) -> bool:
     return False
 
 
-def _constant(node: exp.Expression | None) -> tuple[str, object] | None:
+def _constant(node: exp.Expr | None) -> tuple[str, object] | None:
     """A comparable constant: a number, or a string (dates written as ISO strings, or
     DATE '...' / CAST('...' AS DATE), order correctly as strings)."""
     while isinstance(node, (exp.Paren, exp.Cast)):
@@ -460,7 +460,7 @@ def _constant(node: exp.Expression | None) -> tuple[str, object] | None:
     return None
 
 
-def _interval(node: exp.Expression, alias: str, column: str) -> tuple[str, object, object] | None:
+def _interval(node: exp.Expr, alias: str, column: str) -> tuple[str, object, object] | None:
     """The values of `column` a simple comparison keeps, as (kind, low, high) with None
     for an open end, or None when the branch is not `column <op> constant`."""
     while isinstance(node, exp.Paren):
@@ -488,13 +488,13 @@ def _interval(node: exp.Expression, alias: str, column: str) -> tuple[str, objec
     return None
 
 
-def _is_the_column(node: exp.Expression, alias: str, column: str) -> bool:
+def _is_the_column(node: exp.Expr, alias: str, column: str) -> bool:
     while isinstance(node, (exp.Paren, exp.Cast)):
         node = node.this
     return isinstance(node, exp.Column) and _norm(node.name) == _norm(column) and _norm(node.table) in ("", alias)
 
 
-def _covers_every_value(branches: list[exp.Expression], alias: str, column: str) -> bool:
+def _covers_every_value(branches: list[exp.Expr], alias: str, column: str) -> bool:
     """True when OR-ed comparisons of `column` with constants keep every value (or all
     but single points, as ``x < c OR x > c`` does): a tautology that prunes nothing.
     ``IS NULL`` branches only add the nulls. Branches of any other shape make the
@@ -586,7 +586,7 @@ def analyze(sql: str, dialect: str, rules: GuardRules | None = None) -> Analysis
     return a
 
 
-def _analyze_statement(root: exp.Expression, a: Analysis, rules: GuardRules) -> None:
+def _analyze_statement(root: exp.Expr, a: Analysis, rules: GuardRules) -> None:
     root_kind = _statement_kind(root)
     a.kinds.add(root_kind)
 
@@ -728,7 +728,7 @@ def _analyze_statement(root: exp.Expression, a: Analysis, rules: GuardRules) -> 
                 _check_cartesian(sel, a)
 
 
-def _is_cte_reference(t: exp.Table, root: exp.Expression) -> bool:
+def _is_cte_reference(t: exp.Table, root: exp.Expr) -> bool:
     if t.db or t.catalog:
         return False
     names = {_norm(c.alias) for c in root.find_all(exp.CTE)}
@@ -751,7 +751,7 @@ def _blocked_columns_for(ref: TableRef, rules: GuardRules) -> list[str]:
 _EXPANDING_NODES = tuple(getattr(exp, n) for n in ("Columns", "PositionalColumn") if hasattr(exp, n))
 
 
-def _is_star(node: exp.Expression) -> str | None:
+def _is_star(node: exp.Expr) -> str | None:
     """'' for `*`, the qualifier for `t.*`, None for anything else."""
     if isinstance(node, exp.Star):
         return ""
@@ -760,7 +760,7 @@ def _is_star(node: exp.Expression) -> str | None:
     return None
 
 
-def _own_nodes(expr: exp.Expression):
+def _own_nodes(expr: exp.Expr):
     """Every node of a SELECT that belongs to its own scope: nested queries are skipped
     (they are scopes of their own and are checked separately)."""
     stack = list(expr.iter_expressions())
@@ -916,7 +916,7 @@ class Rewrite:
     error: str | None = None
 
 
-def _limit_bounds_rows(limit: exp.Expression) -> bool:
+def _limit_bounds_rows(limit: exp.Expr) -> bool:
     """Whether a LIMIT/FETCH/TOP clause caps the number of rows returned.
 
     A percentage (`TOP 10 PERCENT`, `FETCH FIRST 10 PERCENT ROWS`, DuckDB `LIMIT 10%`)
@@ -930,11 +930,11 @@ def _limit_bounds_rows(limit: exp.Expression) -> bool:
     return not limit.args.get("expressions")  # LIMIT n BY ...
 
 
-def _wrap_with_limit(root: exp.Expression, max_rows: int) -> exp.Expression:
+def _wrap_with_limit(root: exp.Query, max_rows: int) -> exp.Expr:
     return exp.select("*").from_(root.copy().subquery("stoplog_limited")).limit(max_rows)
 
 
-def _render(analysis: Analysis, tree: exp.Expression, max_rows: int, notes: list[str]) -> Rewrite:
+def _render(analysis: Analysis, tree: exp.Expr, max_rows: int, notes: list[str]) -> Rewrite:
     """Generate the rewritten SQL and check it before anything runs it.
 
     Decision (2026-12-15): Stoplog sends the warehouse the SQL it checked. It runs the
@@ -963,7 +963,7 @@ def _render(analysis: Analysis, tree: exp.Expression, max_rows: int, notes: list
 #: of a query that contains one is blocked; the same query under the cap runs verbatim.
 #: Trino reads ``0x41`` as the integer 65, but sqlglot reads a hex string and writes
 #: ``X'41'``, which Trino reads as varbinary.
-_REWRITE_HAZARDS: dict[str, tuple[type[exp.Expression], ...]] = {
+_REWRITE_HAZARDS: dict[str, tuple[type[exp.Expr], ...]] = {
     "trino": (exp.HexString,),
 }
 
@@ -977,8 +977,9 @@ def _check_rewrite(sql: str, dialect: str, rules: GuardRules | None, max_rows: i
     if any(node.comments for node in again.parsed.walk()):
         return "a comment appeared in the generated SQL"
     hazards = _REWRITE_HAZARDS.get(_norm(dialect))
-    if hazards and again.parsed.find(*hazards):
-        return f"{again.parsed.find(*hazards).key} literals are re-spelled with another meaning in {dialect}"
+    hazard = again.parsed.find(*hazards) if hazards else None
+    if hazard is not None:
+        return f"{hazard.key} literals are re-spelled with another meaning in {dialect}"
     # The generated text must parse back to a tree that generates the same text. Trees are
     # not compared directly, because sqlglot parses some forms into a different but
     # equivalent node (a LIMIT it printed as FETCH FIRST, a $$ string it printed quoted).
@@ -1008,7 +1009,7 @@ def enforce_limit(analysis: Analysis, max_rows: int, *, _check: bool = True) -> 
     if max_rows <= 0:
         return Rewrite(analysis.sql, False)
 
-    def done(tree: exp.Expression, note: str) -> Rewrite:
+    def done(tree: exp.Expr, note: str) -> Rewrite:
         if not _check:
             return Rewrite(analysis.sql, True, [note])
         return _render(analysis, tree, max_rows, [note])
@@ -1019,6 +1020,7 @@ def enforce_limit(analysis: Analysis, max_rows: int, *, _check: bool = True) -> 
 
     existing = target.args.get("limit")
     if existing is None:
+        new: exp.Expr
         if target is root:
             new = root.copy().limit(max_rows)
         else:

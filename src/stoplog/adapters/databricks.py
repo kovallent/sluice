@@ -33,7 +33,8 @@ from __future__ import annotations
 import inspect
 import re
 import threading
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ..cost import CostEstimate, dbu_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult, jsonable
@@ -204,7 +205,7 @@ class DatabricksAdapter(Adapter):
         self.default_db = conf.schema_ or ""
 
     @classmethod
-    def connect(cls, conf) -> "DatabricksAdapter":
+    def connect(cls, conf) -> DatabricksAdapter:
         try:
             from databricks import sql as dbsql  # type: ignore
         except ImportError as e:  # pragma: no cover

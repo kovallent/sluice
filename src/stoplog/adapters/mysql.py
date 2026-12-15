@@ -24,7 +24,8 @@ import json
 import math
 import re
 import threading
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ..cost import CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult, jsonable
@@ -137,7 +138,7 @@ class MySQLAdapter(Adapter):
         self.default_db = conf.database
 
     @classmethod
-    def connect(cls, conf) -> "MySQLAdapter":
+    def connect(cls, conf) -> MySQLAdapter:
         try:
             import pymysql  # type: ignore
         except ImportError as e:  # pragma: no cover

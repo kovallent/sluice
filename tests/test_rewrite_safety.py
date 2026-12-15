@@ -19,7 +19,6 @@ import sqlglot
 from sqlglot import exp
 
 import stoplog.adapters as adapters_pkg
-from stoplog import ast_guard
 from stoplog.adapters.base import Adapter
 from stoplog.ast_guard import analyze, enforce_limit
 from stoplog.engine import Guard

@@ -3,9 +3,9 @@ warehouse. It never decides policy; the engine does."""
 
 from __future__ import annotations
 
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-import threading
 from typing import Any
 
 from ..cost import CostEstimate
@@ -117,5 +117,5 @@ class Adapter(ABC):
     def describe_table(self, table: str) -> list[dict]:
         ...
 
-    def close(self) -> None:  # pragma: no cover - optional
+    def close(self) -> None:  # noqa: B027  # pragma: no cover - optional, not abstract
         pass

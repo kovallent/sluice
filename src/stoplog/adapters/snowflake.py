@@ -35,7 +35,8 @@ import json
 import math
 import re
 import threading
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ..cost import SNOWFLAKE_CREDITS_PER_HOUR, CostEstimate, snowflake_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult
@@ -123,7 +124,7 @@ class SnowflakeAdapter(Adapter):
         self.default_db = conf.schema_ or ""
 
     @classmethod
-    def connect(cls, conf) -> "SnowflakeAdapter":
+    def connect(cls, conf) -> SnowflakeAdapter:
         try:
             import snowflake.connector  # type: ignore
         except ImportError as e:  # pragma: no cover
@@ -289,7 +290,7 @@ class SnowflakeAdapter(Adapter):
         qas = 1.0
         if _truthy(row.get("enable_query_acceleration")):
             try:
-                scale = float(row.get("query_acceleration_max_scale_factor"))
+                scale = float(row.get("query_acceleration_max_scale_factor"))  # type: ignore[arg-type]  # None raises: fails closed below
             except (TypeError, ValueError):
                 scale = 0.0
             if not math.isfinite(scale) or scale <= 0:

@@ -101,7 +101,7 @@ SCENARIOS: list[tuple[str, str]] = [
 def run_demo(workdir: str | Path = ".stoplog/demo", *, out=print, auto_approve: bool = True) -> int:
     from .adapters.duckdb import DuckDBAdapter
     from .approvals import ApprovalStore
-    from .config import load_connection
+    from .config import DuckDBConnection, load_connection
     from .engine import Guard
     from .policy import load_policy
 
@@ -115,6 +115,8 @@ def run_demo(workdir: str | Path = ".stoplog/demo", *, out=print, auto_approve: 
 
     policy = load_policy(policy_path)
     conn = load_connection(policy_path)
+    if not isinstance(conn, DuckDBConnection):
+        raise RuntimeError("the demo policy must use a DuckDB connection")
     adapter = DuckDBAdapter(conn.path, usd_per_tib=conn.usd_per_tib, scale_factor=conn.scale_factor)
     guard = Guard(policy, adapter)
     agent, session = "demo-agent", "demo-session"

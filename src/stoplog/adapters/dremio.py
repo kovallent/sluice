@@ -37,7 +37,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ..cost import CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PreflightError, QueryResult, jsonable
@@ -135,7 +136,7 @@ class DremioAdapter(Adapter):
         self.default_db = ".".join(conf.context or [])
 
     @classmethod
-    def connect(cls, conf) -> "DremioAdapter":
+    def connect(cls, conf) -> DremioAdapter:
         return cls(conf)
 
     # ------------------------------------------------------------------ HTTP

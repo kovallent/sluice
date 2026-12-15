@@ -33,7 +33,8 @@ from __future__ import annotations
 import math
 import threading
 import xml.etree.ElementTree as ET
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ..cost import CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult, jsonable
@@ -111,7 +112,7 @@ class SQLServerAdapter(Adapter):
         self.default_db = conf.schema_ or "dbo"
 
     @classmethod
-    def connect(cls, conf) -> "SQLServerAdapter":
+    def connect(cls, conf) -> SQLServerAdapter:
         try:
             import mssql_python  # type: ignore
         except ImportError as e:  # pragma: no cover
