@@ -17,6 +17,8 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 from tests.live.conftest import ACCURACY
 
 
@@ -86,3 +88,59 @@ def test_estimate_accuracy_report(engine):
         (r["name"], r["estimated_bytes"], r["actual"]["bytes"]) for r in rows if r.get("estimate_over_actual", 1) < 1
     ]
     assert not under, f"estimate below what {engine.name} read: {under}"
+
+
+MYSQL_FAMILY = ["mysql", "mariadb"]
+
+
+def _admin_cursor(engine):
+    """A writable root session (the adapter's own sessions are read-only)."""
+    import pymysql
+
+    from tests.live.conftest import ADMIN_PASSWORD, HOST
+
+    port = int(
+        os.environ.get(f"STOPLOG_LIVE_{engine.name.upper()}_PORT", {"mysql": "13306", "mariadb": "13307"}[engine.name])
+    )
+    conn = pymysql.connect(host=HOST, port=port, user="root", password=ADMIN_PASSWORD, autocommit=True)
+    return conn, conn.cursor()
+
+
+@pytest.mark.parametrize("engine_name", MYSQL_FAMILY)
+def test_mysql_estimate_covers_a_table_that_grew_since_its_statistics(request, engine_name):
+    """Sizes come from InnoDB statistics, which are recalculated once 10% of the rows
+    change. Grow a table by 9% with no ANALYZE: the estimate (+10% margin) must still
+    cover the table's fresh size."""
+    engine = request.getfixturevalue(f"{engine_name}_engine")
+    _, cur = _admin_cursor(engine)
+    cur.execute("DROP TABLE IF EXISTS stoplog_test.grown")
+    cur.execute("CREATE TABLE stoplog_test.grown (id INT PRIMARY KEY, pad CHAR(200)) STATS_PERSISTENT = 1")
+    cur.execute("INSERT INTO stoplog_test.grown SELECT id, 'x' FROM stoplog_test.orders WHERE id <= 20000")
+    cur.execute("ANALYZE TABLE stoplog_test.grown")
+    cur.fetchall()
+    cur.execute("INSERT INTO stoplog_test.grown SELECT id + 20000, 'x' FROM stoplog_test.orders WHERE id <= 1800")
+    ro = engine.make("ro")
+    est = ro.estimate("SELECT * FROM stoplog_test.grown")
+    assert est.ok, est.error
+    cur.execute("ANALYZE TABLE stoplog_test.grown")
+    cur.fetchall()
+    cur.execute(
+        "SELECT CEIL((data_length + index_length) / @@innodb_page_size) * @@innodb_page_size "
+        "FROM information_schema.tables WHERE table_schema = 'stoplog_test' AND table_name = 'grown'"
+    )
+    fresh = int(cur.fetchone()[0])
+    assert est.bytes >= fresh, (est.bytes, fresh, est.details)
+
+
+@pytest.mark.parametrize("engine_name", MYSQL_FAMILY)
+def test_mysql_estimate_fails_closed_without_automatic_statistics(request, engine_name):
+    """With STATS_AUTO_RECALC = 0 a table's sizes can trail it without limit."""
+    engine = request.getfixturevalue(f"{engine_name}_engine")
+    _, cur = _admin_cursor(engine)
+    cur.execute("DROP TABLE IF EXISTS stoplog_test.frozen")
+    cur.execute("CREATE TABLE stoplog_test.frozen (id INT PRIMARY KEY) STATS_AUTO_RECALC = 0")
+    cur.execute("INSERT INTO stoplog_test.frozen VALUES (1), (2), (3)")
+    est = engine.make("ro").estimate("SELECT * FROM stoplog_test.frozen")
+    assert not est.ok and "STATS_AUTO_RECALC" in est.error
+    # A unique-key lookup is sized from the table's statistics too, so it fails as well.
+    assert not engine.make("ro").estimate("SELECT * FROM stoplog_test.frozen WHERE id = 1").ok

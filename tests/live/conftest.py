@@ -488,7 +488,12 @@ def _mysql_engine(name: str, port_env: str, default_port: str) -> Engine:
         "CREATE TABLE stoplog_test.users_pii (customer_id INT PRIMARY KEY, ssn CHAR(9))",
         "INSERT INTO stoplog_test.users_pii SELECT id, LPAD(id, 9, '0') FROM stoplog_test.orders WHERE id <= 100",
         "CREATE TABLE stoplog_test.scratch (x INT)",
-        "ANALYZE TABLE stoplog_test.orders, stoplog_test.customers, stoplog_test.users_pii",
+        # Skewed and wide: one date holds a tenth of the rows, so MySQL's per-key row
+        # guess (the average) is 30x low for it; 100-byte rows make full scans re-read pages.
+        "CREATE TABLE stoplog_test.skewed (id INT PRIMARY KEY, d DATE, pad CHAR(100), KEY (d))",
+        "INSERT INTO stoplog_test.skewed SELECT id, IF(id % 10 = 0, DATE '2026-06-01', "
+        "DATE '2026-01-01' + INTERVAL (id % 300) DAY), 'x' FROM stoplog_test.orders",
+        "ANALYZE TABLE stoplog_test.orders, stoplog_test.customers, stoplog_test.users_pii, stoplog_test.skewed",
         "DROP USER IF EXISTS 'stoplog_ro'@'%'",
         "DROP USER IF EXISTS 'stoplog_rw'@'%'",
         "DROP ROLE IF EXISTS 'stoplog_writer'",
@@ -532,10 +537,29 @@ def _mysql_engine(name: str, port_env: str, default_port: str) -> Engine:
         finally:
             c.close()
 
+    def table_pages(cur, sql: str) -> int:
+        """Distinct pages the query's tables hold now: ANALYZE (fresh sizes), then
+        DATA_LENGTH + INDEX_LENGTH. No plan can touch more distinct pages than that."""
+        import sqlglot
+        from sqlglot import exp
+
+        names = sorted({t.name for t in sqlglot.parse_one(sql, read="mysql").find_all(exp.Table) if t.name})
+        cur.execute("ANALYZE TABLE " + ", ".join(f"stoplog_test.{n}" for n in names))
+        cur.fetchall()
+        marks = ", ".join(["%s"] * len(names))
+        cur.execute(
+            "SELECT COALESCE(SUM(CEIL((data_length + index_length) / @@innodb_page_size)), 0) FROM "
+            f"information_schema.tables WHERE table_schema = 'stoplog_test' AND table_name IN ({marks})",
+            tuple(names),
+        )
+        return int(cur.fetchone()[0] or 0)
+
     def measure(sql: str) -> dict:
         c = admin()
         try:
             cur = c.cursor()
+            if name == "mysql":
+                cur.execute("SET SESSION information_schema_stats_expiry = 0")
             cur.execute(
                 "SELECT AVG_ROW_LENGTH, DATA_LENGTH, TABLE_ROWS FROM information_schema.tables "
                 "WHERE table_schema = 'stoplog_test' AND table_name = 'orders'"
@@ -550,22 +574,41 @@ def _mysql_engine(name: str, port_env: str, default_port: str) -> Engine:
             handler = {k: int(v) for k, v in cur.fetchall()}
             cur.execute("SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_read_requests'")
             pages = int(cur.fetchone()[1]) - before
+            ceiling = table_pages(cur, sql)
         finally:
             c.close()
         cur_page = 16384
         rows = sum(v for k, v in handler.items() if k != "Handler_read_first")
+        # Distinct pages read are at most both the logical page reads (a page read twice
+        # counts twice there) and the pages the tables hold.
+        distinct = min(pages, ceiling)
         return {
-            "bytes": pages * cur_page,
+            "bytes": distinct * cur_page,
+            "logical_page_reads": pages,
+            "table_pages": ceiling,
             "rows": rows,
             "avg_row_length": avg,
             "data_length": data_length,
             "table_rows": table_rows,
             "handler": handler,
             "buffer_pool_page_requests": pages,
-            "source": "Innodb_buffer_pool_read_requests (logical page reads) x 16 KiB",
+            "source": "distinct pages read, at most min(Innodb_buffer_pool_read_requests, the tables' pages after "
+            "ANALYZE) x 16 KiB",
         }
 
-    ACCURACY[name] = (measure, accuracy_probes("stoplog_test.orders"))
+    in_list = ", ".join(f"DATE '2026-01-01' + INTERVAL {i} DAY" for i in range(250))
+    ACCURACY[name] = (
+        measure,
+        {
+            **accuracy_probes("stoplog_test.orders"),
+            "skewed-hot-key": "SELECT * FROM stoplog_test.skewed WHERE d = DATE '2026-06-01'",
+            "skewed-forced-index": "SELECT * FROM stoplog_test.skewed FORCE INDEX (d) WHERE d = DATE '2026-06-01'",
+            "skewed-long-in-list": f"SELECT * FROM stoplog_test.skewed FORCE INDEX (d) WHERE d IN ({in_list}, DATE '2026-06-01')",
+            "skewed-join": "SELECT count(*) FROM stoplog_test.orders o JOIN stoplog_test.skewed s ON s.d = o.order_date "
+            "WHERE o.id IN (152, 153, 154)",
+            "wide-full-scan": "SELECT * FROM stoplog_test.skewed",
+        },
+    )
 
     return Engine(
         name,

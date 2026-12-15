@@ -1,11 +1,13 @@
 """MySQL and MariaDB adapter (PyMySQL). The flavor is read from ``VERSION()``.
 
-- Pre-flight estimate: ``EXPLAIN FORMAT=JSON`` (plans only), turned into InnoDB pages
-  per table access (``innodb_pages``): a full scan reads the table's ``DATA_LENGTH``, a
-  keyed access its B-tree descent and rows, times the runs the join prefix implies.
-  MySQL's own ``data_read_per_join`` counts row bytes, not pages, and read 7% to 70% of
-  the pages a query touched in the live suite, so it is not used. Row counts are
-  optimizer guesses, so the tier is ``heuristic``. Neither engine bills per query; USD is a scan-price proxy.
+- Pre-flight estimate (owner decision 2026-12-15): ``EXPLAIN FORMAT=JSON`` (plans only)
+  names the tables a query reads, and each is priced at its full size, ``DATA_LENGTH +
+  INDEX_LENGTH`` plus 10% for statistics that trail the table: the most distinct pages
+  any plan can touch. Only a ``const`` or ``system`` access (one row by a unique key,
+  read once) is priced by its B-tree descent (``innodb_pages``). The optimizer's row
+  counts are guesses, not bounds: on a skewed key, a page model built on them was 36x
+  low. The tier stays ``heuristic``; neither engine bills per query, so USD is a
+  scan-price proxy.
 - Read-only at two layers: every query runs in ``START TRANSACTION READ ONLY`` and is
   rolled back afterwards.
 - Run-time backstops: ``max_execution_time`` (MySQL, milliseconds, SELECT only) or
@@ -33,6 +35,12 @@ from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult,
 SAFE_PRIVILEGES = {"SELECT", "SHOW VIEW", "SHOW DATABASES", "USAGE"}
 #: Access types that read a whole index or table each time they run.
 FULL_ACCESS = {"ALL", "index"}
+#: Access types that read at most one row, by a unique key, once per query: the only
+#: ones priced below the whole table.
+SINGLE_ROW_ACCESS = {"const", "system"}
+#: InnoDB recalculates persistent statistics once 10% of a table's rows have changed, so
+#: DATA_LENGTH and INDEX_LENGTH can trail the table by about that much.
+STALE_STATS_MARGIN = 1.10
 
 
 def _rows_after(t: dict, prefix: float, flavor: str) -> float:
@@ -181,6 +189,10 @@ class MySQLAdapter(Adapter):
             self.version = str(cur.fetchone()[0])
             self.flavor = "mariadb" if "mariadb" in self.version.lower() else "mysql"
             cur.execute("SET SESSION sql_mode = %s", (SQL_MODE,))
+            if self.flavor == "mysql":
+                # information_schema.TABLES sizes are cached for a day by default; read
+                # the storage engine's current statistics instead.
+                cur.execute("SET SESSION information_schema_stats_expiry = 0")
             if self.conf.read_only:
                 cur.execute("SET SESSION TRANSACTION READ ONLY")
             cur.close()
@@ -324,26 +336,40 @@ class MySQLAdapter(Adapter):
             else:
                 cost = float(plan.get("query_block", {}).get("cost") or 0)
             meta, page = self._table_meta(sql, [t for t, _ in accesses])
-            for t, executions in accesses:
+            # Each table access in the plan: the whole table if it may read more than one
+            # row, else its B-tree descent (never more than the whole table). A table the
+            # plan reads twice (a self-join, a UNION) is counted twice, like a repeated scan
+            # on every other engine; the runs of a nested loop are not multiplied, since
+            # they come from row guesses and one access touches at most the whole table.
+            for t, _executions in accesses:
                 name = str(t.get("table_name"))
                 if name.startswith("<") or "materialized" in name:  # derived tables: inner tables are counted
                     continue
-                if t.get("access_type") is None:
+                access = t.get("access_type")
+                if access is None:
                     if t.get("message"):
                         continue  # e.g. "no matching row", impossible WHERE
                     raise ValueError(f"no access type for {name}")
                 if name.lower() not in meta:
                     raise ValueError(f"cannot size table {name} (fail-closed)")
-                pages, runs = innodb_pages(t, executions, meta[name.lower()], page, self.flavor)
-                b = int(pages * runs * page)
+                m = meta[name.lower()]
+                if m["stale"]:
+                    raise ValueError(m["stale"])
+                full = math.ceil(math.ceil((m["data"] + m["index"]) / page) * STALE_STATS_MARGIN) + 1
+                if access in SINGLE_ROW_ACCESS:
+                    lookup, _ = innodb_pages(t, 1.0, (m["data"], m["index"], m["rows"]), page, self.flavor)
+                    pages, priced_as = min(lookup, full), "unique-key lookup"
+                else:
+                    pages, priced_as = full, "whole table"
+                b = int(pages * page)
                 total += b
                 scans.append(
                     {
-                        "table": name,
-                        "access": t.get("access_type"),
+                        "table": ".".join(m["id"]),
+                        "access": access,
                         "key": t.get("key"),
-                        "pages_per_run": pages,
-                        "runs": runs,
+                        "priced_as": priced_as,
+                        "pages": pages,
                         "bytes": b,
                     }
                 )
@@ -362,13 +388,14 @@ class MySQLAdapter(Adapter):
                 "query_cost": cost,
                 "scans": scans[:50],
                 "usd_per_tib": self.conf.usd_per_tib,
-                "note": f"InnoDB pages each table access reads, from the plan and table sizes. {'MySQL' if self.flavor == 'mysql' else 'MariaDB'} does not bill per query; USD is a scan-price proxy.",
+                "note": f"Each table read, at its full size (+10% for trailing statistics); one-row unique-key lookups at their B-tree pages. {'MySQL' if self.flavor == 'mysql' else 'MariaDB'} does not bill per query; USD is a scan-price proxy.",
             },
         )
 
-    def _table_meta(self, sql: str, accesses: list[dict]) -> tuple[dict[str, tuple[int, int, int]], int]:
-        """(data_length, index_length, table_rows) per table name or alias in the plan,
-        and the InnoDB page size."""
+    def _table_meta(self, sql: str, accesses: list[dict]) -> tuple[dict[str, dict[str, Any]], int]:
+        """Per table name or alias in the plan: the table it is (``id``), DATA_LENGTH,
+        INDEX_LENGTH, TABLE_ROWS, and ``stale``, a reason its sizes cannot be trusted (or
+        empty). Also the InnoDB page size."""
         import sqlglot
         from sqlglot import exp
 
@@ -378,20 +405,37 @@ class MySQLAdapter(Adapter):
                 aliases.setdefault(tbl.alias_or_name.lower(), set()).add((tbl.db.lower(), tbl.name.lower()))
         names = {str(t.get("table_name")).lower() for t in accesses}
         wanted = {n for a in names for _, n in aliases.get(a, {("", a)})}
-        _, prow = self._run("SELECT @@innodb_page_size, DATABASE()")
+        _, prow = self._run("SELECT @@innodb_page_size, DATABASE(), @@innodb_stats_auto_recalc")
         page, current = int(prow[0][0] or 16384), str(prow[0][1] or "").lower()
+        auto_recalc = str(prow[0][2]).upper() in ("1", "ON")
         if not wanted:
             return {}, page
         marks = ", ".join(["%s"] * len(wanted))
         _, rows = self._run(
             "SELECT LOWER(table_schema), LOWER(table_name), COALESCE(data_length, 0), COALESCE(index_length, 0), "
-            f"COALESCE(table_rows, 0) FROM information_schema.tables WHERE LOWER(table_name) IN ({marks})",
+            "COALESCE(table_rows, 0), COALESCE(engine, ''), COALESCE(create_options, '') "
+            f"FROM information_schema.tables WHERE LOWER(table_name) IN ({marks})",
             tuple(sorted(wanted)),
         )
-        sizes: dict[tuple[str, str], tuple[int, int, int]] = {
-            (d, n): (int(a), int(b), int(c)) for d, n, a, b, c in rows
-        }
-        meta: dict[str, tuple[int, int, int]] = {}
+        sizes: dict[tuple[str, str], dict[str, Any]] = {}
+        for d, n, data, index, nrows, engine, options in rows:
+            opts = str(options).lower().replace(" ", "")
+            stale = ""
+            if str(engine).lower() == "innodb" and (
+                "stats_auto_recalc=0" in opts or (not auto_recalc and "stats_auto_recalc=1" not in opts)
+            ):
+                stale = (
+                    f"statistics of {d}.{n} are not recalculated automatically (STATS_AUTO_RECALC off), so its "
+                    "size can trail the table without limit; turn auto-recalculation on (fail-closed)"
+                )
+            sizes[(d, n)] = {
+                "id": (d, n),
+                "data": int(data),
+                "index": int(index),
+                "rows": int(nrows),
+                "stale": stale,
+            }
+        meta: dict[str, dict[str, Any]] = {}
         for a in names:
             cands = []
             for db, n in aliases.get(a, {("", a)}):
@@ -400,7 +444,7 @@ class MySQLAdapter(Adapter):
                     hits = [v for (d, nn), v in sizes.items() if nn == n]
                 cands += hits
             if cands:
-                meta[a] = max(cands, key=lambda v: v[0] + v[1])
+                meta[a] = max(cands, key=lambda v: v["data"] + v["index"])
         return meta, page
 
     def execute(
