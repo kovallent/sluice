@@ -62,11 +62,14 @@ def test_sqlserver_timeout_stops_the_query_on_the_server(sqlserver_engine):
     finally:
         adapter.close()
     admin = mssql_python.connect(
-        f"Server={HOST},{port};UID=sa;PWD={MSSQL_ADMIN_PASSWORD};Database=master;Encrypt=yes;TrustServerCertificate=yes", autocommit=True
+        f"Server={HOST},{port};UID=sa;PWD={MSSQL_ADMIN_PASSWORD};Database=master;Encrypt=yes;TrustServerCertificate=yes",
+        autocommit=True,
     )
     try:
         cur = admin.cursor()
-        cur.execute("SELECT count(*) FROM sys.dm_exec_requests r JOIN sys.dm_exec_sessions s ON s.session_id = r.session_id WHERE s.login_name = 'stoplog_ro'")
+        cur.execute(
+            "SELECT count(*) FROM sys.dm_exec_requests r JOIN sys.dm_exec_sessions s ON s.session_id = r.session_id WHERE s.login_name = 'stoplog_ro'"
+        )
         assert cur.fetchone()[0] == 0  # the attention stopped the query; nothing is left running
     finally:
         admin.close()
@@ -86,7 +89,9 @@ def test_sqlserver_nests_comments_like_sqlglot_and_the_guard_blocks_hints(sqlser
     try:
         r = adapter.execute("SELECT 1 AS a /* /* */ , 2 AS b -- */", timeout_seconds=10, max_rows=1)
         assert r.columns == ["a"]  # nested: the whole tail is one comment, as sqlglot reads it
-        r = adapter.execute('SELECT "customer_id" FROM [customers] WHERE customer_id = 7', timeout_seconds=10, max_rows=1)
+        r = adapter.execute(
+            'SELECT "customer_id" FROM [customers] WHERE customer_id = 7', timeout_seconds=10, max_rows=1
+        )
         assert r.rows == [[7]]  # QUOTED_IDENTIFIER ON: "x" is a column, as sqlglot reads it
     finally:
         adapter.close()
@@ -155,9 +160,11 @@ def test_oracle_runs_queries_hidden_in_package_calls_so_the_guard_blocks_them(or
         adapter.close()
     assert "function_blocked" in _blocks(hidden[0], "oracle")
     assert _blocks(hidden[1], "oracle")  # XQuery is blocked
-    for sql in ("SELECT UTL_HTTP.REQUEST('http://example.com') FROM dual",
-                "SELECT SYS.DBMS_LOCK.SLEEP(60) FROM dual",
-                "SELECT HTTPURITYPE('http://example.com').getclob() FROM dual"):
+    for sql in (
+        "SELECT UTL_HTTP.REQUEST('http://example.com') FROM dual",
+        "SELECT SYS.DBMS_LOCK.SLEEP(60) FROM dual",
+        "SELECT HTTPURITYPE('http://example.com').getclob() FROM dual",
+    ):
         assert "function_blocked" in _blocks(sql, "oracle"), sql
     assert "remote_table" in _blocks("SELECT * FROM users_pii@loopback", "oracle")
 
@@ -220,7 +227,10 @@ def test_starrocks_ignores_read_only_settings_so_the_plan_check_refuses_writes(s
     try:
         for sql, sink in [
             ("INSERT INTO stoplog_test.scratch VALUES (1)", "OLAP TABLE SINK"),
-            ("INSERT INTO FILES('path' = 'file:///tmp/stoplog/', 'format' = 'csv') SELECT * FROM stoplog_test.customers", "TABLE FUNCTION TABLE SINK"),
+            (
+                "INSERT INTO FILES('path' = 'file:///tmp/stoplog/', 'format' = 'csv') SELECT * FROM stoplog_test.customers",
+                "TABLE FUNCTION TABLE SINK",
+            ),
         ]:
             with pytest.raises(AdapterError, match=sink):
                 adapter.execute(sql, timeout_seconds=10, max_rows=1)
@@ -357,7 +367,9 @@ def test_oracle_column_statistics_show_values_so_the_guard_blocks_them(oracle_en
     conn = oracledb.connect(user="stoplog_ro", password=RO_PASSWORD, dsn=f"{HOST}:11521/FREEPDB1")
     try:
         cur = conn.cursor()
-        cur.execute("SELECT low_value, high_value FROM all_tab_col_statistics WHERE table_name = 'USERS_PII' AND column_name = 'SSN'")
+        cur.execute(
+            "SELECT low_value, high_value FROM all_tab_col_statistics WHERE table_name = 'USERS_PII' AND column_name = 'SSN'"
+        )
         rows = cur.fetchall()
     finally:
         conn.close()

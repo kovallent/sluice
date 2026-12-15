@@ -226,7 +226,10 @@ def test_governed_path_end_to_end(engine, tmp_path):
         if held.status != "held" and engine.debug:
             print(held.estimate, "\n", engine.debug())
         assert held.status == "held" and not held.executed and held.approval_id, (
-            held.status, held.sql, (held.estimate or {}).get("details"))
+            held.status,
+            held.sql,
+            (held.estimate or {}).get("details"),
+        )
     finally:
         adapter.close()
     records = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]

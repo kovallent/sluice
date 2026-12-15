@@ -42,6 +42,8 @@ class DuckDBAdapter(Adapter):
         )
         self._lock = threading.Lock()
         row = self._conn.execute("SELECT current_database(), current_schema()").fetchone()
+        if row is None:
+            raise AdapterError("DuckDB returned no current database")
         self.default_catalog, self.default_db = row[0], row[1]
         self._stats = {
             f"{d}.{s}.{t}".lower(): (int(rows or 0), int(cols or 0))
@@ -91,7 +93,9 @@ class DuckDBAdapter(Adapter):
             },
         )
 
-    def execute(self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None) -> QueryResult:
+    def execute(
+        self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None
+    ) -> QueryResult:
         if warehouse:
             raise AdapterError("DuckDB adapter cannot route to another warehouse")
         cur = self._conn.cursor()
@@ -124,19 +128,27 @@ class DuckDBAdapter(Adapter):
         )
 
     def list_tables(self) -> list[dict]:
-        rows = self._conn.cursor().execute(
-            "SELECT database_name, schema_name, table_name, estimated_size FROM duckdb_tables() ORDER BY 1, 2, 3"
-        ).fetchall()
+        rows = (
+            self._conn.cursor()
+            .execute(
+                "SELECT database_name, schema_name, table_name, estimated_size FROM duckdb_tables() ORDER BY 1, 2, 3"
+            )
+            .fetchall()
+        )
         return [{"database": d, "schema": s, "name": t, "rows": n} for d, s, t, n in rows]
 
     def describe_table(self, table: str) -> list[dict]:
         parts = table.split(".")
         name = parts[-1]
         schema = parts[-2] if len(parts) >= 2 else self.default_db
-        rows = self._conn.cursor().execute(
-            "SELECT column_name, data_type FROM duckdb_columns() WHERE lower(schema_name)=lower(?) AND lower(table_name)=lower(?) ORDER BY column_index",
-            [schema, name],
-        ).fetchall()
+        rows = (
+            self._conn.cursor()
+            .execute(
+                "SELECT column_name, data_type FROM duckdb_columns() WHERE lower(schema_name)=lower(?) AND lower(table_name)=lower(?) ORDER BY column_index",
+                [schema, name],
+            )
+            .fetchall()
+        )
         return [{"name": c, "type": t} for c, t in rows]
 
     def close(self) -> None:

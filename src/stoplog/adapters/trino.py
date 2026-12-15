@@ -26,7 +26,8 @@ import json
 import math
 import threading
 from collections import OrderedDict
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ..cost import CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PreflightError, QueryResult, jsonable
@@ -34,7 +35,14 @@ from .base import Adapter, AdapterError, PreflightError, QueryResult, jsonable
 _ESTIMATE_CACHE = 256
 SCAN_CAP_SLACK = 16 * 1024**2
 #: Errors from a write probe that mean "this user cannot write here".
-_SAFE_PROBE_ERRORS = ("PERMISSION_DENIED", "ACCESS_DENIED", "Access Denied", "NOT_SUPPORTED", "does not support", "READ_ONLY")
+_SAFE_PROBE_ERRORS = (
+    "PERMISSION_DENIED",
+    "ACCESS_DENIED",
+    "Access Denied",
+    "NOT_SUPPORTED",
+    "does not support",
+    "READ_ONLY",
+)
 PROBE_TABLE = "stoplog_preflight_probe"
 
 
@@ -66,7 +74,7 @@ class TrinoAdapter(Adapter):
         self.default_db = conf.schema_ or ""
 
     @classmethod
-    def connect(cls, conf) -> "TrinoAdapter":
+    def connect(cls, conf) -> TrinoAdapter:
         try:
             from trino import constants
             from trino.auth import BasicAuthentication
@@ -77,16 +85,32 @@ class TrinoAdapter(Adapter):
 
         auth = BasicAuthentication(conf.user, conf.password) if conf.password else None
 
-        def run_fn(sql: str, *, properties: dict | None = None, tags: list[str] | None = None,
-                   read_only: bool = False, max_rows: int | None = None):
+        def run_fn(
+            sql: str,
+            *,
+            properties: dict | None = None,
+            tags: list[str] | None = None,
+            read_only: bool = False,
+            max_rows: int | None = None,
+        ):
             session = ClientSession(
-                user=conf.user, catalog=conf.catalog, schema=conf.schema_, source="stoplog",
-                properties=dict(properties or {}), client_tags=list(tags or []),
+                user=conf.user,
+                catalog=conf.catalog,
+                schema=conf.schema_,
+                source="stoplog",
+                properties=dict(properties or {}),
+                client_tags=list(tags or []),
             )
 
             def request() -> TrinoRequest:
-                return TrinoRequest(host=conf.host, port=conf.port, client_session=session,
-                                    http_scheme=conf.http_scheme, auth=auth, verify=conf.verify)
+                return TrinoRequest(
+                    host=conf.host,
+                    port=conf.port,
+                    client_session=session,
+                    http_scheme=conf.http_scheme,
+                    auth=auth,
+                    verify=conf.verify,
+                )
 
             req = request()
             tx = None
@@ -145,7 +169,8 @@ class TrinoAdapter(Adapter):
                 problems += self._probe_catalog(str(catalog))
             if problems:
                 raise PreflightError(
-                    f"user {user} can write (set allow_write_grants: true only if intended): " + "; ".join(problems[:10])
+                    f"user {user} can write (set allow_write_grants: true only if intended): "
+                    + "; ".join(problems[:10])
                 )
         warnings.append("Trino has no grant listing; write access was probed with EXPLAIN (TYPE VALIDATE).")
         if not self.conf.read_only:
@@ -171,12 +196,12 @@ class TrinoAdapter(Adapter):
             if any(s in str(e) for s in _SAFE_PROBE_ERRORS):
                 return []
             raise PreflightError(f"could not list schemas in {catalog} (fail-closed): {e}") from e
-        schemas = [s[0] for s in schemas if s[0] != "information_schema"]
-        if not schemas:
+        names = [str(s[0]) for s in schemas if s[0] != "information_schema"]
+        if not names:
             return []
         # A plain CREATE TABLE is not access-checked by EXPLAIN (TYPE VALIDATE); a CTAS is.
-        if self._probe(f"CREATE TABLE {_q(catalog)}.{_q(schemas[0])}.{_q(PROBE_TABLE)} AS SELECT 1 AS x WITH NO DATA"):
-            problems.append(f"CREATE TABLE in {catalog}.{schemas[0]}")
+        if self._probe(f"CREATE TABLE {_q(catalog)}.{_q(names[0])}.{_q(PROBE_TABLE)} AS SELECT 1 AS x WITH NO DATA"):
+            problems.append(f"CREATE TABLE in {catalog}.{names[0]}")
         try:
             _, tables = self._meta(
                 f"SELECT table_schema, table_name FROM {_q(catalog)}.information_schema.tables "
@@ -219,7 +244,7 @@ class TrinoAdapter(Adapter):
         # references in the SQL and scale up, so a repeated scan is never under-counted.
         refs = self._table_references(sql)
         per_table: dict[str, list[int]] = {}
-        scans = []
+        scans: list[dict[str, Any]] = []
         for info in inputs:
             t = info.get("table") or {}
             st = t.get("schemaTable") or {}
@@ -263,7 +288,9 @@ class TrinoAdapter(Adapter):
             },
         )
 
-    def execute(self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None) -> QueryResult:
+    def execute(
+        self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None
+    ) -> QueryResult:
         if warehouse:
             raise AdapterError("Trino adapter cannot route to another cluster")
         props = {
@@ -278,7 +305,9 @@ class TrinoAdapter(Adapter):
             props["query_max_scan_physical_bytes"] = f"{cap}B"
         client_tags = ["stoplog"] + [f"{k}={v}"[:100] for k, v in sorted((tags or {}).items())]
         try:
-            cols, rows, qid = self._run(sql, properties=props, tags=client_tags, read_only=self.conf.read_only, max_rows=max_rows)
+            cols, rows, qid = self._run(
+                sql, properties=props, tags=client_tags, read_only=self.conf.read_only, max_rows=max_rows
+            )
         except AdapterError:
             raise
         except Exception as e:

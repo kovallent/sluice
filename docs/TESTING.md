@@ -60,6 +60,8 @@ A failing seed in `test_fuzz.py` replays exactly; fix the guard and keep the see
 
 `tests/live/test_lexer_agreement.py` sends about 100 probes to each live engine through its adapter: two-column SELECTs with a comment form, quote form or odd character between the columns. Whenever the server runs a probe, the guard must block it or the server must return the same number of columns sqlglot saw. It found that Postgres and SQL Server stop at a NUL byte and that Oracle continues a `--` comment past a lone carriage return; the guard's `control_character` rule blocks both.
 
+`tests/live/test_rewrite_agreement.py` checks the one place Stoplog changes SQL. For about 20 quote, comment and literal forms that sqlglot re-spells, it runs the original and the LIMIT rewrite on each live engine and asserts the same columns and rows whenever the server takes the original. It also runs `WITH TIES`, `PERCENT` and `LIMIT n BY` queries that return more rows than the cap, and asserts the rewrite returns at most the cap. The same checks without a server, plus fault injection into sqlglot's generator, are in `tests/test_rewrite_safety.py`.
+
 ## CI
 
 `.github/workflows/ci.yml` runs on every pull request and every push to `main`:
@@ -69,8 +71,12 @@ A failing seed in `test_fuzz.py` replays exactly; fix the guard and keep the see
 - `scripts/ci_test_report.py` reads the JUnit report, writes the totals to the run summary with progress toward the 10,000-case launch gate, and **fails the job if any test is skipped**, failed or errored, or if no tests ran.
 - `stoplog bench` over the dangerous-SQL corpus.
 - A wheel and sdist build, then `stoplog demo` from the wheel in a clean virtualenv.
+- `lint`: `ruff check`, `ruff format --check` and `mypy` on `src/` (versions pinned in the `dev` extra), and a check that every action in every workflow is pinned by a full commit SHA.
+- `other-os`: `pytest` (without `tests/live/`, which needs Docker on Linux) and `stoplog bench` on macOS and Windows, Python 3.13.
 
-Actions are pinned by commit SHA and the workflow has read-only `contents` permission. The Postgres, ClickHouse, Trino, MySQL, MariaDB, SQL Server, Oracle, StarRocks and Dremio tests run against real servers; Snowflake and BigQuery also run live in their own workflows; Databricks is still mocked.
+`.github/workflows/latest-deps.yml` runs every Monday: the full suite, live engines included, with the newest sqlglot and mcp installed past the bounds in `pyproject.toml`. sqlglot changes its parser in minor releases, and the guard's decisions depend on it, so a change shows up there before it reaches a user. `.github/dependabot.yml` opens weekly update PRs for the actions and the Python dependencies; sqlglot and mcp each get their own PR.
+
+Actions are pinned by commit SHA and every workflow declares minimal permissions (read-only `contents`; `id-token: write` only in the jobs that publish or sign in to a cloud warehouse). The Postgres, ClickHouse, Trino, MySQL, MariaDB, SQL Server, Oracle, StarRocks and Dremio tests run against real servers; Snowflake and BigQuery also run live in their own workflows; Databricks is still mocked.
 
 | Area | File | Against |
 |---|---|---|
@@ -79,6 +85,8 @@ Actions are pinned by commit SHA and the workflow has read-only `contents` permi
 | Cost thresholds, malformed estimates, budget edges, fault injection | `tests/test_engine_edges.py` | a scripted fake adapter |
 | Faults at every step of the governed path, malformed results, corrupt stores | `tests/test_fault_injection.py` | a scripted fake adapter |
 | Lexer agreement | `tests/live/test_lexer_agreement.py` | **real** servers in Docker |
+| LIMIT rewrite re-check, adapter dialects | `tests/test_rewrite_safety.py` | the guard in every dialect; a faulty generator |
+| Rewrite agreement | `tests/live/test_rewrite_agreement.py` | **real** servers in Docker |
 | Policy schema and cost decisions | `tests/test_policy.py` | pure functions |
 | Governed path: holds, approvals, budgets, routing, fail-closed, audit | `tests/test_engine.py` | a scripted fake adapter |
 | DuckDB adapter, demo, CLI | `tests/test_duckdb_cli.py` | a real local DuckDB database |

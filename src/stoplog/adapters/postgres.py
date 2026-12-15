@@ -26,16 +26,23 @@ from __future__ import annotations
 
 import json
 import threading
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ..cost import CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult, jsonable
 
 #: Predefined roles that grant file access, program execution or blanket writes.
 DANGEROUS_ROLES = (
-    "pg_write_all_data", "pg_read_server_files", "pg_write_server_files",
-    "pg_execute_server_program", "pg_signal_backend", "pg_checkpoint",
-    "pg_create_subscription", "pg_maintain", "pg_use_reserved_connections",
+    "pg_write_all_data",
+    "pg_read_server_files",
+    "pg_write_server_files",
+    "pg_execute_server_program",
+    "pg_signal_backend",
+    "pg_checkpoint",
+    "pg_create_subscription",
+    "pg_maintain",
+    "pg_use_reserved_connections",
 )
 SYSTEM_SCHEMA_FILTER = "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp\\_%'"
 
@@ -45,6 +52,7 @@ INDEX_PROBES = {"Index Scan", "Index Only Scan", "Bitmap Index Scan"}
 #: Pages one index descent touches (root, inner levels, leaf); a B-tree over a few
 #: billion rows is about four levels deep.
 INDEX_DESCENT_PAGES = 4
+
 
 class PostgresAdapter(Adapter):
     dialect = "postgres"
@@ -63,7 +71,7 @@ class PostgresAdapter(Adapter):
         self.default_db = conf.schema_ or "public"
 
     @classmethod
-    def connect(cls, conf) -> "PostgresAdapter":
+    def connect(cls, conf) -> PostgresAdapter:
         try:
             import psycopg  # type: ignore
         except ImportError as e:  # pragma: no cover
@@ -76,9 +84,17 @@ class PostgresAdapter(Adapter):
             options.append(f"-c search_path={conf.schema_}")
 
         def connect_fn():
-            kw = dict(host=conf.host, port=conf.port, dbname=conf.dbname, user=conf.user, password=conf.password,
-                      sslmode=conf.sslmode, connect_timeout=conf.connect_timeout, application_name="stoplog",
-                      options=" ".join(options))
+            kw = dict(
+                host=conf.host,
+                port=conf.port,
+                dbname=conf.dbname,
+                user=conf.user,
+                password=conf.password,
+                sslmode=conf.sslmode,
+                connect_timeout=conf.connect_timeout,
+                application_name="stoplog",
+                options=" ".join(options),
+            )
             return psycopg.connect(**{k: v for k, v in kw.items() if v is not None}, autocommit=True)
 
         return cls(conf, connect_fn)
@@ -95,7 +111,9 @@ class PostgresAdapter(Adapter):
     def _conn(self):
         if self._conn_obj is None or getattr(self._conn_obj, "closed", False):
             self._conn_obj = self._connect_fn()
-            row = self._conn_obj.execute("SELECT current_setting('block_size')::int, current_setting('server_version_num')::int").fetchone()
+            row = self._conn_obj.execute(
+                "SELECT current_setting('block_size')::int, current_setting('server_version_num')::int"
+            ).fetchone()
             self.block_size, self.server_version = int(row[0]), int(row[1])
         return self._conn_obj
 
@@ -106,7 +124,9 @@ class PostgresAdapter(Adapter):
         with conn.transaction():
             if self.conf.read_only:
                 conn.execute("SET TRANSACTION READ ONLY")
-            conn.execute("SELECT set_config('statement_timeout', %s, true)", (f"{int(self.conf.metadata_timeout_seconds)}s",))
+            conn.execute(
+                "SELECT set_config('statement_timeout', %s, true)", (f"{int(self.conf.metadata_timeout_seconds)}s",)
+            )
             cur = conn.execute(sql, params, prepare=True)
             cols = [d.name for d in (cur.description or [])]
             return cols, list(cur.fetchall()) if cur.description else []
@@ -126,7 +146,16 @@ class PostgresAdapter(Adapter):
         user, sup, createrole, createdb, repl, bypass = rows[0]
         if sup:
             raise PreflightError(f"refusing to serve as superuser {user}; create a least-privilege read-only role.")
-        attrs = [n for n, v in (("CREATEROLE", createrole), ("CREATEDB", createdb), ("REPLICATION", repl), ("BYPASSRLS", bypass)) if v]
+        attrs = [
+            n
+            for n, v in (
+                ("CREATEROLE", createrole),
+                ("CREATEDB", createdb),
+                ("REPLICATION", repl),
+                ("BYPASSRLS", bypass),
+            )
+            if v
+        ]
         if attrs:
             raise PreflightError(f"refusing to serve as {user}: role has {', '.join(attrs)}.")
         if self.conf.allow_write_grants:
@@ -135,7 +164,8 @@ class PostgresAdapter(Adapter):
             problems = self._write_grants()
             if problems:
                 raise PreflightError(
-                    "role has write or admin grants (set allow_write_grants: true only if intended): " + "; ".join(problems[:10])
+                    "role has write or admin grants (set allow_write_grants: true only if intended): "
+                    + "; ".join(problems[:10])
                 )
         if not self.conf.read_only:
             warnings.append("read_only is off: queries do not run in a read-only transaction.")
@@ -187,9 +217,13 @@ class PostgresAdapter(Adapter):
             doc = rows[0][0] if rows else None
             if isinstance(doc, str):
                 doc = json.loads(doc)
+            if not doc:
+                raise ValueError("EXPLAIN returned no plan")
             plan = doc[0]["Plan"]
         except Exception as e:
-            return CostEstimate.failed("postgres.explain", f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}")
+            return CostEstimate.failed(
+                "postgres.explain", f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"
+            )
         try:
             total_cost = float(plan["Total Cost"])
         except (KeyError, TypeError, ValueError) as e:
@@ -209,16 +243,20 @@ class PostgresAdapter(Adapter):
             if node.get("Node Type") == "ModifyTable":
                 writes.append(str(node.get("Operation") or "WRITE").upper())
             if node.get("Relation Name"):
-                scans.append({
-                    "node": node.get("Node Type"),
-                    "relation": f"{node.get('Schema', '')}.{node['Relation Name']}".lstrip("."),
-                    "rows": node.get("Plan Rows"),
-                    "width": node.get("Plan Width"),
-                })
+                scans.append(
+                    {
+                        "node": node.get("Node Type"),
+                        "relation": f"{node.get('Schema', '')}.{node['Relation Name']}".lstrip("."),
+                        "rows": node.get("Plan Rows"),
+                        "width": node.get("Plan Width"),
+                    }
+                )
             children = node.get("Plans") or []
             for child in children:
                 inner = node.get("Node Type") == "Nested Loop" and child.get("Parent Relationship") == "Inner"
-                outer_rows = next((float(c.get("Plan Rows") or 0) for c in children if c.get("Parent Relationship") == "Outer"), 1.0)
+                outer_rows = next(
+                    (float(c.get("Plan Rows") or 0) for c in children if c.get("Parent Relationship") == "Outer"), 1.0
+                )
                 walk(child, loops * max(outer_rows, 1.0) if inner else loops)
 
         walk(plan)
@@ -242,7 +280,9 @@ class PostgresAdapter(Adapter):
             },
         )
 
-    def execute(self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None) -> QueryResult:
+    def execute(
+        self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None
+    ) -> QueryResult:
         if warehouse:
             raise AdapterError("Postgres adapter cannot route to another warehouse")
         app = "stoplog"
@@ -256,7 +296,12 @@ class PostgresAdapter(Adapter):
                 conn.execute(
                     "SELECT set_config('statement_timeout', %s, true), set_config('lock_timeout', %s, true), "
                     "set_config('idle_in_transaction_session_timeout', %s, true), set_config('application_name', %s, true)",
-                    (f"{int(timeout_seconds)}s", f"{int(self.conf.lock_timeout_ms)}ms", f"{int(timeout_seconds) + 30}s", app),
+                    (
+                        f"{int(timeout_seconds)}s",
+                        f"{int(self.conf.lock_timeout_ms)}ms",
+                        f"{int(timeout_seconds) + 30}s",
+                        app,
+                    ),
                 )
                 # prepare=True sends the extended protocol, which refuses stacked statements.
                 cur = conn.execute(sql, prepare=True)

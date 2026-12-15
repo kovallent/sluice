@@ -29,8 +29,9 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import quote
 
 import pytest
@@ -51,7 +52,9 @@ ENGINES = [e for e in ALL_ENGINES if not _selected or e in _names]
 #: Cloud engines selected.
 CLOUD = [e for e in CLOUD_ENGINES if e in _names]
 if _selected and not (ENGINES or CLOUD):
-    raise RuntimeError(f"STOPLOG_LIVE_ENGINES={_selected!r} names no known engine ({', '.join(ALL_ENGINES + CLOUD_ENGINES)})")
+    raise RuntimeError(
+        f"STOPLOG_LIVE_ENGINES={_selected!r} names no known engine ({', '.join(ALL_ENGINES + CLOUD_ENGINES)})"
+    )
 
 
 def pytest_collection_modifyitems(config, items):
@@ -65,7 +68,9 @@ def pytest_collection_modifyitems(config, items):
         callspec = getattr(item, "callspec", None)
         params = {v for v in (callspec.params.values() if callspec else ()) if isinstance(v, str)}
         wanted = {e for e in known if f"{e}_engine" in names or e in params}
-        empty = any(str(m.kwargs.get("reason", "")).startswith("got empty parameter set") for m in item.iter_markers("skip"))
+        empty = any(
+            str(m.kwargs.get("reason", "")).startswith("got empty parameter set") for m in item.iter_markers("skip")
+        )
         if empty or any(e not in ENGINES + CLOUD for e in wanted):
             drop.append(item)
         else:
@@ -109,9 +114,18 @@ class Engine:
 ACCURACY: dict[str, tuple[Callable[[str], dict], dict[str, str]]] = {}
 
 
-def accuracy_probes(table: str, *, id: str = "id", cust: str = "customer_id", amount: str = "amount",
-                    date: str = "order_date", lit: Callable[[str], str] = lambda d: f"'{d}'",
-                    day: str = "2026-03-01", month: tuple[str, str] = ("2026-03-01", "2026-04-01"), key: int = 4242) -> dict[str, str]:
+def accuracy_probes(
+    table: str,
+    *,
+    id: str = "id",
+    cust: str = "customer_id",
+    amount: str = "amount",
+    date: str = "order_date",
+    lit: Callable[[str], str] = lambda d: f"'{d}'",
+    day: str = "2026-03-01",
+    month: tuple[str, str] = ("2026-03-01", "2026-04-01"),
+    key: int = 4242,
+) -> dict[str, str]:
     """The same query shapes on every engine: full scan, one column, primary-key point
     lookup, one day, one month, group-by, and a self-join."""
     return {
@@ -145,7 +159,9 @@ def postgres_engine() -> Engine:
     port = int(os.environ.get("STOPLOG_LIVE_PG_PORT", "15432"))
 
     def admin():
-        return psycopg.connect(host=HOST, port=port, user="postgres", password=ADMIN_PASSWORD, dbname="postgres", autocommit=True)
+        return psycopg.connect(
+            host=HOST, port=port, user="postgres", password=ADMIN_PASSWORD, dbname="postgres", autocommit=True
+        )
 
     conn = _wait(admin, "postgres")
     for stmt in [
@@ -158,7 +174,9 @@ def postgres_engine() -> Engine:
         "CREATE TABLE stoplog_test.users_pii AS SELECT g AS customer_id, lpad(g::text, 9, '0') AS ssn FROM generate_series(1, 100) g",
         "CREATE TABLE stoplog_test.scratch (x int)",
         "CREATE SEQUENCE stoplog_test.seq",
-        "ANALYZE stoplog_test.orders", "ANALYZE stoplog_test.customers", "ANALYZE stoplog_test.users_pii",
+        "ANALYZE stoplog_test.orders",
+        "ANALYZE stoplog_test.customers",
+        "ANALYZE stoplog_test.users_pii",
     ]:
         conn.execute(stmt)
     for role, pw in (("stoplog_ro", RO_PASSWORD), ("stoplog_rw", RW_PASSWORD)):
@@ -172,12 +190,25 @@ def postgres_engine() -> Engine:
     conn.execute("GRANT CREATE ON SCHEMA stoplog_test TO stoplog_rw")
     conn.close()
 
-    users = {"admin": ("postgres", ADMIN_PASSWORD), "ro": ("stoplog_ro", RO_PASSWORD), "rw": ("stoplog_rw", RW_PASSWORD)}
+    users = {
+        "admin": ("postgres", ADMIN_PASSWORD),
+        "ro": ("stoplog_ro", RO_PASSWORD),
+        "rw": ("stoplog_rw", RW_PASSWORD),
+    }
 
     def make(identity: str = "ro", **kw):
         user, pw = users[identity]
         conf = PostgresConnection.model_validate(
-            {"type": "postgres", "host": HOST, "port": port, "dbname": "postgres", "user": user, "password": pw, "schema": "stoplog_test", **kw}
+            {
+                "type": "postgres",
+                "host": HOST,
+                "port": port,
+                "dbname": "postgres",
+                "user": user,
+                "password": pw,
+                "schema": "stoplog_test",
+                **kw,
+            }
         )
         return PostgresAdapter.connect(conf)
 
@@ -190,24 +221,42 @@ def postgres_engine() -> Engine:
             plan = c.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + sql).fetchone()[0]
             block = int(c.execute("SELECT current_setting('block_size')").fetchone()[0])
         root = (json.loads(plan) if isinstance(plan, str) else plan)[0]["Plan"]
-        blocks = sum(int(root.get(k, 0)) for k in ("Shared Hit Blocks", "Shared Read Blocks", "Local Hit Blocks",
-                                                    "Local Read Blocks", "Temp Read Blocks"))
-        return {"bytes": blocks * block, "blocks": blocks, "block_size": block, "result_rows": root.get("Actual Rows"),
-                "source": "EXPLAIN (ANALYZE, BUFFERS): shared + local + temp blocks read or hit"}
+        blocks = sum(
+            int(root.get(k, 0))
+            for k in (
+                "Shared Hit Blocks",
+                "Shared Read Blocks",
+                "Local Hit Blocks",
+                "Local Read Blocks",
+                "Temp Read Blocks",
+            )
+        )
+        return {
+            "bytes": blocks * block,
+            "blocks": blocks,
+            "block_size": block,
+            "result_rows": root.get("Actual Rows"),
+            "source": "EXPLAIN (ANALYZE, BUFFERS): shared + local + temp blocks read or hit",
+        }
 
     ACCURACY["postgres"] = (measure, accuracy_probes("stoplog_test.orders"))
 
-    return Engine("postgres", make, scratch_count, {
-        "big": "SELECT * FROM stoplog_test.orders",
-        "small": "SELECT * FROM stoplog_test.customers",
-        "many": "SELECT id FROM stoplog_test.orders",
-        "slow": "SELECT pg_sleep(30)",
-        "write": "INSERT INTO stoplog_test.scratch VALUES (1)",
-        "bad": "SELECT FROM WHERE nope",
-        "table": "stoplog_test.orders",
-        "governed_ok": "SELECT customer_id, sum(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
-        "governed_blocked": "SELECT ssn FROM users_pii",
-    })
+    return Engine(
+        "postgres",
+        make,
+        scratch_count,
+        {
+            "big": "SELECT * FROM stoplog_test.orders",
+            "small": "SELECT * FROM stoplog_test.customers",
+            "many": "SELECT id FROM stoplog_test.orders",
+            "slow": "SELECT pg_sleep(30)",
+            "write": "INSERT INTO stoplog_test.scratch VALUES (1)",
+            "bad": "SELECT FROM WHERE nope",
+            "table": "stoplog_test.orders",
+            "governed_ok": "SELECT customer_id, sum(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
+            "governed_blocked": "SELECT ssn FROM users_pii",
+        },
+    )
 
 
 # ---------------------------------------------------------------- ClickHouse
@@ -240,7 +289,8 @@ def clickhouse_engine() -> Engine:
         "CREATE TABLE stoplog_test.scratch (x Int32) ENGINE = MergeTree ORDER BY x",
         "CREATE TABLE stoplog_test.mem (x Int32) ENGINE = Memory",
         "CREATE VIEW stoplog_test.orders_view AS SELECT id, amount, order_date FROM stoplog_test.orders",
-        "DROP USER IF EXISTS stoplog_ro", "DROP USER IF EXISTS stoplog_rw",
+        "DROP USER IF EXISTS stoplog_ro",
+        "DROP USER IF EXISTS stoplog_rw",
         f"CREATE USER stoplog_ro IDENTIFIED BY '{RO_PASSWORD}'",
         f"CREATE USER stoplog_rw IDENTIFIED BY '{RW_PASSWORD}'",
         "GRANT SELECT ON stoplog_test.* TO stoplog_ro",
@@ -254,7 +304,15 @@ def clickhouse_engine() -> Engine:
     def make(identity: str = "ro", **kw):
         user, pw = users[identity]
         conf = ClickHouseConnection.model_validate(
-            {"type": "clickhouse", "host": HOST, "port": port, "username": user, "password": pw, "database": "stoplog_test", **kw}
+            {
+                "type": "clickhouse",
+                "host": HOST,
+                "port": port,
+                "username": user,
+                "password": pw,
+                "database": "stoplog_test",
+                **kw,
+            }
         )
         return ClickHouseAdapter.connect(conf)
 
@@ -283,23 +341,32 @@ def clickhouse_engine() -> Engine:
         if not r:
             raise RuntimeError(f"no query_log entry for {tag}")
         d = dict(zip(cols, (int(v) for v in r[0])))
-        return {"bytes": d["read_bytes"], "rows": d["read_rows"], **d,
-                "source": "system.query_log: read_bytes (uncompressed, as max_bytes_to_read counts)"}
+        return {
+            "bytes": d["read_bytes"],
+            "rows": d["read_rows"],
+            **d,
+            "source": "system.query_log: read_bytes (uncompressed, as max_bytes_to_read counts)",
+        }
 
     ACCURACY["clickhouse"] = (measure, accuracy_probes("stoplog_test.orders"))
 
-    return Engine("clickhouse", make, scratch_count, {
-        "big": "SELECT * FROM stoplog_test.orders",
-        "small": "SELECT * FROM stoplog_test.customers",
-        "many": "SELECT id FROM stoplog_test.orders",
-        # sleepEachRow sleeps per row of each block; about 2.6 s per 65k-row block.
-        "slow": "SELECT max(id + sleepEachRow(0.00004)) FROM stoplog_test.orders",
-        "write": "INSERT INTO stoplog_test.scratch VALUES (1)",
-        "bad": "SELECT FROM WHERE nope",
-        "table": "stoplog_test.orders",
-        "governed_ok": "SELECT customer_id, sum(amount) AS total FROM orders WHERE order_date >= '2026-03-01' GROUP BY customer_id ORDER BY customer_id",
-        "governed_blocked": "SELECT ssn FROM users_pii",
-    })
+    return Engine(
+        "clickhouse",
+        make,
+        scratch_count,
+        {
+            "big": "SELECT * FROM stoplog_test.orders",
+            "small": "SELECT * FROM stoplog_test.customers",
+            "many": "SELECT id FROM stoplog_test.orders",
+            # sleepEachRow sleeps per row of each block; about 2.6 s per 65k-row block.
+            "slow": "SELECT max(id + sleepEachRow(0.00004)) FROM stoplog_test.orders",
+            "write": "INSERT INTO stoplog_test.scratch VALUES (1)",
+            "bad": "SELECT FROM WHERE nope",
+            "table": "stoplog_test.orders",
+            "governed_ok": "SELECT customer_id, sum(amount) AS total FROM orders WHERE order_date >= '2026-03-01' GROUP BY customer_id ORDER BY customer_id",
+            "governed_blocked": "SELECT ssn FROM users_pii",
+        },
+    )
 
 
 # ---------------------------------------------------------------- Trino
@@ -335,7 +402,9 @@ def trino_engine() -> Engine:
 
     def make(identity: str = "ro", **kw):
         user = {"admin": "admin", "ro": "stoplog_ro", "rw": "stoplog_rw"}[identity]
-        conf = TrinoConnection.model_validate({"type": "trino", "host": HOST, "port": port, "user": user, "catalog": "tpch", "schema": "tiny", **kw})
+        conf = TrinoConnection.model_validate(
+            {"type": "trino", "host": HOST, "port": port, "user": user, "catalog": "tpch", "schema": "tiny", **kw}
+        )
         return TrinoAdapter.connect(conf)
 
     def scratch_count() -> int:
@@ -351,25 +420,43 @@ def trino_engine() -> Engine:
         finally:
             conn.close()
         st.pop("rootStage", None)
-        return {"bytes": int(st.get("physicalInputBytes") or st.get("processedBytes") or 0),
-                "rows": st.get("processedRows"), "stats": st,
-                "source": "query stats: physicalInputBytes, else processedBytes"}
+        return {
+            "bytes": int(st.get("physicalInputBytes") or st.get("processedBytes") or 0),
+            "rows": st.get("processedRows"),
+            "stats": st,
+            "source": "query stats: physicalInputBytes, else processedBytes",
+        }
 
-    ACCURACY["trino"] = (measure, accuracy_probes(
-        "tpch.sf1.orders", id="orderkey", cust="custkey", amount="totalprice", date="orderdate",
-        lit=lambda d: f"DATE '{d}'", day="1995-03-01", month=("1995-03-01", "1995-04-01")))
+    ACCURACY["trino"] = (
+        measure,
+        accuracy_probes(
+            "tpch.sf1.orders",
+            id="orderkey",
+            cust="custkey",
+            amount="totalprice",
+            date="orderdate",
+            lit=lambda d: f"DATE '{d}'",
+            day="1995-03-01",
+            month=("1995-03-01", "1995-04-01"),
+        ),
+    )
 
-    return Engine("trino", make, scratch_count, {
-        "big": "SELECT * FROM tpch.sf1.orders",
-        "small": "SELECT * FROM tpch.tiny.nation",
-        "many": "SELECT orderkey FROM tpch.tiny.orders",
-        "slow": "SELECT count(*) FROM tpch.sf1000.lineitem WHERE comment LIKE '%stoplog%'",
-        "write": "INSERT INTO memory.stoplog_test.scratch VALUES (1)",
-        "bad": "SELECT FROM WHERE nope",
-        "table": "tpch.tiny.orders",
-        "governed_ok": "SELECT custkey, sum(totalprice) AS total FROM orders GROUP BY custkey ORDER BY custkey",
-        "governed_blocked": "SELECT name, phone FROM customer",
-    })
+    return Engine(
+        "trino",
+        make,
+        scratch_count,
+        {
+            "big": "SELECT * FROM tpch.sf1.orders",
+            "small": "SELECT * FROM tpch.tiny.nation",
+            "many": "SELECT orderkey FROM tpch.tiny.orders",
+            "slow": "SELECT count(*) FROM tpch.sf1000.lineitem WHERE comment LIKE '%stoplog%'",
+            "write": "INSERT INTO memory.stoplog_test.scratch VALUES (1)",
+            "bad": "SELECT FROM WHERE nope",
+            "table": "tpch.tiny.orders",
+            "governed_ok": "SELECT custkey, sum(totalprice) AS total FROM orders GROUP BY custkey ORDER BY custkey",
+            "governed_blocked": "SELECT name, phone FROM customer",
+        },
+    )
 
 
 # ---------------------------------------------------------------- MySQL / MariaDB
@@ -402,7 +489,8 @@ def _mysql_engine(name: str, port_env: str, default_port: str) -> Engine:
         "INSERT INTO stoplog_test.users_pii SELECT id, LPAD(id, 9, '0') FROM stoplog_test.orders WHERE id <= 100",
         "CREATE TABLE stoplog_test.scratch (x INT)",
         "ANALYZE TABLE stoplog_test.orders, stoplog_test.customers, stoplog_test.users_pii",
-        "DROP USER IF EXISTS 'stoplog_ro'@'%'", "DROP USER IF EXISTS 'stoplog_rw'@'%'",
+        "DROP USER IF EXISTS 'stoplog_ro'@'%'",
+        "DROP USER IF EXISTS 'stoplog_rw'@'%'",
         "DROP ROLE IF EXISTS 'stoplog_writer'",
         f"CREATE USER 'stoplog_ro'@'%' IDENTIFIED BY '{RO_PASSWORD}'",
         f"CREATE USER 'stoplog_rw'@'%' IDENTIFIED BY '{RW_PASSWORD}'",
@@ -411,7 +499,9 @@ def _mysql_engine(name: str, port_env: str, default_port: str) -> Engine:
         "CREATE ROLE 'stoplog_writer'",
         "GRANT SELECT, INSERT, UPDATE, DELETE ON stoplog_test.* TO 'stoplog_writer'",
         "GRANT 'stoplog_writer' TO 'stoplog_rw'@'%'",
-        "SET DEFAULT ROLE 'stoplog_writer' TO 'stoplog_rw'@'%'" if name == "mysql" else "SET DEFAULT ROLE stoplog_writer FOR 'stoplog_rw'@'%'",
+        "SET DEFAULT ROLE 'stoplog_writer' TO 'stoplog_rw'@'%'"
+        if name == "mysql"
+        else "SET DEFAULT ROLE stoplog_writer FOR 'stoplog_rw'@'%'",
     ]:
         cur.execute(stmt)
     conn.close()
@@ -421,7 +511,15 @@ def _mysql_engine(name: str, port_env: str, default_port: str) -> Engine:
     def make(identity: str = "ro", **kw):
         user, pw = users[identity]
         conf = MySQLConnection.model_validate(
-            {"type": "mysql", "host": HOST, "port": port, "user": user, "password": pw, "database": "stoplog_test", **kw}
+            {
+                "type": "mysql",
+                "host": HOST,
+                "port": port,
+                "user": user,
+                "password": pw,
+                "database": "stoplog_test",
+                **kw,
+            }
         )
         return MySQLAdapter.connect(conf)
 
@@ -438,8 +536,10 @@ def _mysql_engine(name: str, port_env: str, default_port: str) -> Engine:
         c = admin()
         try:
             cur = c.cursor()
-            cur.execute("SELECT AVG_ROW_LENGTH, DATA_LENGTH, TABLE_ROWS FROM information_schema.tables "
-                        "WHERE table_schema = 'stoplog_test' AND table_name = 'orders'")
+            cur.execute(
+                "SELECT AVG_ROW_LENGTH, DATA_LENGTH, TABLE_ROWS FROM information_schema.tables "
+                "WHERE table_schema = 'stoplog_test' AND table_name = 'orders'"
+            )
             avg, data_length, table_rows = (int(v or 0) for v in cur.fetchone())
             cur.execute("SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool_read_requests'")
             before = int(cur.fetchone()[1])
@@ -454,24 +554,36 @@ def _mysql_engine(name: str, port_env: str, default_port: str) -> Engine:
             c.close()
         cur_page = 16384
         rows = sum(v for k, v in handler.items() if k != "Handler_read_first")
-        return {"bytes": pages * cur_page, "rows": rows, "avg_row_length": avg, "data_length": data_length,
-                "table_rows": table_rows, "handler": handler, "buffer_pool_page_requests": pages,
-                "source": "Innodb_buffer_pool_read_requests (logical page reads) x 16 KiB"}
+        return {
+            "bytes": pages * cur_page,
+            "rows": rows,
+            "avg_row_length": avg,
+            "data_length": data_length,
+            "table_rows": table_rows,
+            "handler": handler,
+            "buffer_pool_page_requests": pages,
+            "source": "Innodb_buffer_pool_read_requests (logical page reads) x 16 KiB",
+        }
 
     ACCURACY[name] = (measure, accuracy_probes("stoplog_test.orders"))
 
-    return Engine(name, make, scratch_count, {
-        "big": "SELECT * FROM stoplog_test.orders",
-        "small": "SELECT * FROM stoplog_test.customers",
-        "many": "SELECT id FROM stoplog_test.orders",
-        # Not BENCHMARK(): MariaDB stops it at max_statement_time but reports success (returns 0).
-        "slow": "SELECT count(*) FROM stoplog_test.orders a, stoplog_test.orders b WHERE a.amount + b.amount > 3000",
-        "write": "INSERT INTO stoplog_test.scratch VALUES (1)",
-        "bad": "SELECT FROM WHERE nope",
-        "table": "stoplog_test.orders",
-        "governed_ok": "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
-        "governed_blocked": "SELECT ssn FROM users_pii",
-    })
+    return Engine(
+        name,
+        make,
+        scratch_count,
+        {
+            "big": "SELECT * FROM stoplog_test.orders",
+            "small": "SELECT * FROM stoplog_test.customers",
+            "many": "SELECT id FROM stoplog_test.orders",
+            # Not BENCHMARK(): MariaDB stops it at max_statement_time but reports success (returns 0).
+            "slow": "SELECT count(*) FROM stoplog_test.orders a, stoplog_test.orders b WHERE a.amount + b.amount > 3000",
+            "write": "INSERT INTO stoplog_test.scratch VALUES (1)",
+            "bad": "SELECT FROM WHERE nope",
+            "table": "stoplog_test.orders",
+            "governed_ok": "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
+            "governed_blocked": "SELECT ssn FROM users_pii",
+        },
+    )
 
 
 @pytest.fixture(scope="session")
@@ -508,7 +620,9 @@ def sqlserver_engine() -> Engine:
 
     conn = _wait(admin, "sqlserver", timeout=180)
     cur = conn.cursor()
-    cur.execute("IF DB_ID('stoplog') IS NOT NULL BEGIN ALTER DATABASE stoplog SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE stoplog END")
+    cur.execute(
+        "IF DB_ID('stoplog') IS NOT NULL BEGIN ALTER DATABASE stoplog SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE stoplog END"
+    )
     cur.execute("CREATE DATABASE stoplog")
     for login in ("stoplog_ro", "stoplog_rw"):
         cur.execute(f"IF SUSER_ID('{login}') IS NOT NULL DROP LOGIN {login}")
@@ -528,24 +642,41 @@ def sqlserver_engine() -> Engine:
         "INSERT INTO stoplog_test.users_pii SELECT id, RIGHT('000000000' + CAST(id AS VARCHAR(9)), 9) FROM stoplog_test.orders WHERE id <= 100",
         "CREATE TABLE stoplog_test.scratch (x INT)",
         "CREATE SEQUENCE stoplog_test.seq START WITH 1",
-        "UPDATE STATISTICS stoplog_test.orders", "UPDATE STATISTICS stoplog_test.customers",
+        "UPDATE STATISTICS stoplog_test.orders",
+        "UPDATE STATISTICS stoplog_test.customers",
         "CREATE USER stoplog_ro FOR LOGIN stoplog_ro WITH DEFAULT_SCHEMA = stoplog_test",
         "CREATE USER stoplog_rw FOR LOGIN stoplog_rw WITH DEFAULT_SCHEMA = stoplog_test",
-        "ALTER ROLE db_datareader ADD MEMBER stoplog_ro", "GRANT SHOWPLAN TO stoplog_ro",
-        "ALTER ROLE db_datareader ADD MEMBER stoplog_rw", "ALTER ROLE db_datawriter ADD MEMBER stoplog_rw", "GRANT SHOWPLAN TO stoplog_rw",
+        "ALTER ROLE db_datareader ADD MEMBER stoplog_ro",
+        "GRANT SHOWPLAN TO stoplog_ro",
+        "ALTER ROLE db_datareader ADD MEMBER stoplog_rw",
+        "ALTER ROLE db_datawriter ADD MEMBER stoplog_rw",
+        "GRANT SHOWPLAN TO stoplog_rw",
         "GRANT UPDATE ON stoplog_test.seq TO stoplog_rw",
     ]:
         cur.execute(stmt)
     conn.close()
 
-    users = {"admin": ("sa", MSSQL_ADMIN_PASSWORD), "ro": ("stoplog_ro", RO_PASSWORD), "rw": ("stoplog_rw", RW_PASSWORD)}
+    users = {
+        "admin": ("sa", MSSQL_ADMIN_PASSWORD),
+        "ro": ("stoplog_ro", RO_PASSWORD),
+        "rw": ("stoplog_rw", RW_PASSWORD),
+    }
 
     def make(identity: str = "ro", **kw):
         user, pw = users[identity]
-        conf = SQLServerConnection.model_validate({
-            "type": "sqlserver", "host": HOST, "port": port, "database": "stoplog", "user": user, "password": pw,
-            "schema": "stoplog_test", "trust_server_certificate": True, **kw,
-        })
+        conf = SQLServerConnection.model_validate(
+            {
+                "type": "sqlserver",
+                "host": HOST,
+                "port": port,
+                "database": "stoplog",
+                "user": user,
+                "password": pw,
+                "schema": "stoplog_test",
+                "trust_server_certificate": True,
+                **kw,
+            }
+        )
         return SQLServerAdapter.connect(conf)
 
     def scratch_count() -> int:
@@ -590,28 +721,41 @@ def sqlserver_engine() -> Engine:
             cur.fetchall()
             cur.execute(
                 "SELECT TOP 1 qs.last_logical_reads FROM sys.dm_exec_query_stats qs CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) t "
-                "WHERE t.text LIKE ? ORDER BY qs.last_execution_time DESC", (f"%{tag}%",))
+                "WHERE t.text LIKE ? ORDER BY qs.last_execution_time DESC",
+                (f"%{tag}%",),
+            )
             r = cur.fetchone()
         finally:
             c.close()
         if r:
             logical, source = int(r[0]), "sys.dm_exec_query_stats: last_logical_reads x 8 KiB"
-        return {"bytes": logical * 8192, "logical_reads": logical, "physical_reads": p1 - p0, "result_rows": nrows,
-                "session_delta_reads": (l1 - l0) - (l2 - l1), "source": source}
+        return {
+            "bytes": logical * 8192,
+            "logical_reads": logical,
+            "physical_reads": p1 - p0,
+            "result_rows": nrows,
+            "session_delta_reads": (l1 - l0) - (l2 - l1),
+            "source": source,
+        }
 
     ACCURACY["sqlserver"] = (measure, accuracy_probes("stoplog_test.orders"))
 
-    return Engine("sqlserver", make, scratch_count, {
-        "big": "SELECT * FROM stoplog_test.orders",
-        "small": "SELECT * FROM stoplog_test.customers",
-        "many": "SELECT id FROM stoplog_test.orders",
-        "slow": "SELECT count(*) FROM stoplog_test.orders a, stoplog_test.orders b WHERE a.amount + b.amount > 3000",
-        "write": "INSERT INTO stoplog_test.scratch VALUES (1)",
-        "bad": "SELECT FROM WHERE nope",
-        "table": "stoplog_test.orders",
-        "governed_ok": "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
-        "governed_blocked": "SELECT ssn FROM users_pii",
-    })
+    return Engine(
+        "sqlserver",
+        make,
+        scratch_count,
+        {
+            "big": "SELECT * FROM stoplog_test.orders",
+            "small": "SELECT * FROM stoplog_test.customers",
+            "many": "SELECT id FROM stoplog_test.orders",
+            "slow": "SELECT count(*) FROM stoplog_test.orders a, stoplog_test.orders b WHERE a.amount + b.amount > 3000",
+            "write": "INSERT INTO stoplog_test.scratch VALUES (1)",
+            "bad": "SELECT FROM WHERE nope",
+            "table": "stoplog_test.orders",
+            "governed_ok": "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
+            "governed_blocked": "SELECT ssn FROM users_pii",
+        },
+    )
 
 
 # ---------------------------------------------------------------- Oracle
@@ -663,10 +807,18 @@ def oracle_engine() -> Engine:
 
     def make(identity: str = "ro", **kw):
         user, pw = users[identity]
-        conf = OracleConnection.model_validate({
-            "type": "oracle", "host": HOST, "port": port, "service_name": "FREEPDB1", "user": user, "password": pw,
-            "schema": "stoplog_test", **kw,
-        })
+        conf = OracleConnection.model_validate(
+            {
+                "type": "oracle",
+                "host": HOST,
+                "port": port,
+                "service_name": "FREEPDB1",
+                "user": user,
+                "password": pw,
+                "schema": "stoplog_test",
+                **kw,
+            }
+        )
         return OracleAdapter.connect(conf)
 
     def scratch_count() -> int:
@@ -689,30 +841,45 @@ def oracle_engine() -> Engine:
             cur.fetchall()
             cur.execute("SELECT value FROM v$parameter WHERE name = 'db_block_size'")
             block = int(cur.fetchone()[0])
-            cur.execute("SELECT buffer_gets, disk_reads, rows_processed, executions FROM v$sql "
-                        "WHERE sql_text LIKE :t ORDER BY last_active_time DESC", {"t": f"%{tag}%"})
+            cur.execute(
+                "SELECT buffer_gets, disk_reads, rows_processed, executions FROM v$sql "
+                "WHERE sql_text LIKE :t ORDER BY last_active_time DESC",
+                {"t": f"%{tag}%"},
+            )
             r = cur.fetchone()
         finally:
             c.close()
         if not r:
             raise RuntimeError(f"no v$sql entry for {tag}")
         gets, disk, rows, execs = (int(v or 0) for v in r)
-        return {"bytes": gets * block, "buffer_gets": gets, "disk_reads": disk, "result_rows": rows,
-                "executions": execs, "block_size": block, "source": "v$sql: buffer_gets x db_block_size"}
+        return {
+            "bytes": gets * block,
+            "buffer_gets": gets,
+            "disk_reads": disk,
+            "result_rows": rows,
+            "executions": execs,
+            "block_size": block,
+            "source": "v$sql: buffer_gets x db_block_size",
+        }
 
     ACCURACY["oracle"] = (measure, accuracy_probes("stoplog_test.orders", lit=lambda d: f"DATE '{d}'"))
 
-    return Engine("oracle", make, scratch_count, {
-        "big": "SELECT * FROM stoplog_test.orders",
-        "small": "SELECT * FROM stoplog_test.customers",
-        "many": "SELECT id FROM stoplog_test.orders",
-        "slow": "SELECT count(*) FROM stoplog_test.orders a, stoplog_test.orders b WHERE a.amount + b.amount > 3000",
-        "write": "INSERT INTO stoplog_test.scratch VALUES (1)",
-        "bad": "SELECT FROM WHERE nope",
-        "table": "stoplog_test.orders",
-        "governed_ok": "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
-        "governed_blocked": "SELECT ssn FROM users_pii",
-    })
+    return Engine(
+        "oracle",
+        make,
+        scratch_count,
+        {
+            "big": "SELECT * FROM stoplog_test.orders",
+            "small": "SELECT * FROM stoplog_test.customers",
+            "many": "SELECT id FROM stoplog_test.orders",
+            "slow": "SELECT count(*) FROM stoplog_test.orders a, stoplog_test.orders b WHERE a.amount + b.amount > 3000",
+            "write": "INSERT INTO stoplog_test.scratch VALUES (1)",
+            "bad": "SELECT FROM WHERE nope",
+            "table": "stoplog_test.orders",
+            "governed_ok": "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
+            "governed_blocked": "SELECT ssn FROM users_pii",
+        },
+    )
 
 
 # ---------------------------------------------------------------- StarRocks
@@ -763,7 +930,9 @@ def starrocks_engine() -> Engine:
         f"CREATE TABLE stoplog_test.users_pii (customer_id INT, ssn VARCHAR(9)) DUPLICATE KEY(customer_id) DISTRIBUTED BY HASH(customer_id) BUCKETS 1 {props}",
         "INSERT INTO stoplog_test.users_pii SELECT id, lpad(CAST(id AS VARCHAR), 9, '0') FROM stoplog_test.orders WHERE id <= 100",
         f"CREATE TABLE stoplog_test.scratch (x INT) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 {props}",
-        "DROP USER IF EXISTS stoplog_ro", "DROP USER IF EXISTS stoplog_rw", "DROP ROLE IF EXISTS stoplog_writer",
+        "DROP USER IF EXISTS stoplog_ro",
+        "DROP USER IF EXISTS stoplog_rw",
+        "DROP ROLE IF EXISTS stoplog_writer",
         f"CREATE USER stoplog_ro IDENTIFIED BY '{RO_PASSWORD}'",
         f"CREATE USER stoplog_rw IDENTIFIED BY '{RW_PASSWORD}'",
         "GRANT SELECT ON ALL TABLES IN DATABASE stoplog_test TO USER stoplog_ro",
@@ -799,7 +968,9 @@ def starrocks_engine() -> Engine:
         for r in cur.fetchall():
             if str(r[1]).endswith("stoplog_test") and r[2] in tables and int(r[0]) > latest.get(r[2], (-1, ""))[0]:
                 latest[r[2]] = (int(r[0]), f"{r[6]}: {r[-1]}")
-        bad = {t: latest.get(t, (0, "no job"))[1] for t in tables if not latest.get(t, (0, ""))[1].startswith("SUCCESS")}
+        bad = {
+            t: latest.get(t, (0, "no job"))[1] for t in tables if not latest.get(t, (0, ""))[1].startswith("SUCCESS")
+        }
         if bad:
             time.sleep(4)
             raise RuntimeError(f"ANALYZE not successful yet: {bad}")
@@ -827,7 +998,15 @@ def starrocks_engine() -> Engine:
     def make(identity: str = "ro", **kw):
         user, pw = users[identity]
         conf = StarRocksConnection.model_validate(
-            {"type": "starrocks", "host": HOST, "port": port, "user": user, "password": pw, "database": "stoplog_test", **kw}
+            {
+                "type": "starrocks",
+                "host": HOST,
+                "port": port,
+                "user": user,
+                "password": pw,
+                "database": "stoplog_test",
+                **kw,
+            }
         )
         return StarRocksAdapter.connect(conf)
 
@@ -893,24 +1072,43 @@ def starrocks_engine() -> Engine:
             return out
 
         lines = [ln.strip() for ln in profile.splitlines() if re.search(r"BytesRead|RowsRead|CompressedBytes", ln)]
-        return {"bytes": total("BytesRead"), "rows": total("RawRowsRead"), "query_id": qid,
-                "profile_lines": lines[:40], "source": "query profile: BytesRead (rows: RawRowsRead)"}
+        return {
+            "bytes": total("BytesRead"),
+            "rows": total("RawRowsRead"),
+            "query_id": qid,
+            "profile_lines": lines[:40],
+            "source": "query profile: BytesRead (rows: RawRowsRead)",
+        }
 
-    ACCURACY["starrocks"] = (measure, {**accuracy_probes("stoplog_test.orders"), **{
-        f"partitioned-{k}": v for k, v in accuracy_probes("stoplog_test.orders_p").items()
-        if k in ("point-lookup", "one-day", "one-month")}})
+    ACCURACY["starrocks"] = (
+        measure,
+        {
+            **accuracy_probes("stoplog_test.orders"),
+            **{
+                f"partitioned-{k}": v
+                for k, v in accuracy_probes("stoplog_test.orders_p").items()
+                if k in ("point-lookup", "one-day", "one-month")
+            },
+        },
+    )
 
-    return Engine("starrocks", make, scratch_count, debug=debug, sql={
-        "big": "SELECT * FROM stoplog_test.orders",
-        "small": "SELECT * FROM stoplog_test.customers",
-        "many": "SELECT id FROM stoplog_test.orders",
-        "slow": "SELECT count(*) FROM stoplog_test.orders a, stoplog_test.orders b WHERE a.amount + b.amount > 3000",
-        "write": "INSERT INTO stoplog_test.scratch VALUES (1)",
-        "bad": "SELECT FROM WHERE nope",
-        "table": "stoplog_test.orders",
-        "governed_ok": "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
-        "governed_blocked": "SELECT ssn FROM users_pii",
-    })
+    return Engine(
+        "starrocks",
+        make,
+        scratch_count,
+        debug=debug,
+        sql={
+            "big": "SELECT * FROM stoplog_test.orders",
+            "small": "SELECT * FROM stoplog_test.customers",
+            "many": "SELECT id FROM stoplog_test.orders",
+            "slow": "SELECT count(*) FROM stoplog_test.orders a, stoplog_test.orders b WHERE a.amount + b.amount > 3000",
+            "write": "INSERT INTO stoplog_test.scratch VALUES (1)",
+            "bad": "SELECT FROM WHERE nope",
+            "table": "stoplog_test.orders",
+            "governed_ok": "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
+            "governed_blocked": "SELECT ssn FROM users_pii",
+        },
+    )
 
 
 # ---------------------------------------------------------------- Dremio
@@ -943,10 +1141,19 @@ def dremio_engine() -> Engine:
 
     def bootstrap():
         try:
-            probe._http("PUT", "/apiv2/bootstrap/firstuser", {
-                "userName": "admin", "firstName": "Stoplog", "lastName": "Admin", "email": "admin@example.com",
-                "createdAt": int(time.time() * 1000), "password": DREMIO_ADMIN_PASSWORD,
-            }, auth="_dremionull")
+            probe._http(
+                "PUT",
+                "/apiv2/bootstrap/firstuser",
+                {
+                    "userName": "admin",
+                    "firstName": "Stoplog",
+                    "lastName": "Admin",
+                    "email": "admin@example.com",
+                    "createdAt": int(time.time() * 1000),
+                    "password": DREMIO_ADMIN_PASSWORD,
+                },
+                auth="_dremionull",
+            )
         except AdapterError:
             pass  # already bootstrapped; the login below proves the admin works
         probe._login()
@@ -954,8 +1161,17 @@ def dremio_engine() -> Engine:
 
     _wait(bootstrap, "dremio", timeout=300)
     try:
-        probe._call("POST", "/api/v3/user", {"name": "stoplog_user", "firstName": "Stoplog", "lastName": "User",
-                                              "email": "user@example.com", "password": DREMIO_USER_PASSWORD})
+        probe._call(
+            "POST",
+            "/api/v3/user",
+            {
+                "name": "stoplog_user",
+                "firstName": "Stoplog",
+                "lastName": "User",
+                "email": "user@example.com",
+                "password": DREMIO_USER_PASSWORD,
+            },
+        )
     except AdapterError as e:
         if "exist" not in str(e).lower() and "HTTP 409" not in str(e):
             raise
@@ -995,33 +1211,46 @@ def dremio_engine() -> Engine:
         run_admin(f"/* {tag} */ {sql}")
         cols, rows = [], []
         for _ in range(20):
-            cols, rows = run_admin(f"SELECT * FROM sys.jobs_recent WHERE query LIKE '%{tag}%' AND query NOT LIKE '%sys.jobs_recent%'")
+            cols, rows = run_admin(
+                f"SELECT * FROM sys.jobs_recent WHERE query LIKE '%{tag}%' AND query NOT LIKE '%sys.jobs_recent%'"
+            )
             if rows:
                 break
             time.sleep(1)
         if not rows:
             raise RuntimeError(f"no sys.jobs_recent entry for {tag}")
         job = {k: v for k, v in zip(cols, rows[0]) if k != "query" and "plan" not in k.lower()}
-        nbytes = next((job[k] for k in ("bytes_scanned", "input_bytes", "scanned_bytes") if job.get(k) is not None), None)
+        nbytes = next(
+            (job[k] for k in ("bytes_scanned", "input_bytes", "scanned_bytes") if job.get(k) is not None), None
+        )
         nrows = next((job[k] for k in ("rows_scanned", "input_records") if job.get(k) is not None), None)
         return {"bytes": int(nbytes or 0), "rows": nrows, "job": job, "source": "sys.jobs_recent"}
 
-    probes = accuracy_probes("$scratch.orders", lit=lambda d: f"DATE '{d}'", day="2026-01-05", month=("2026-01-01", "2026-02-01"))
-    part = accuracy_probes("$scratch.orders_p", lit=lambda d: f"DATE '{d}'", day="2026-01-05", month=("2026-01-01", "2026-02-01"))
+    probes = accuracy_probes(
+        "$scratch.orders", lit=lambda d: f"DATE '{d}'", day="2026-01-05", month=("2026-01-01", "2026-02-01")
+    )
+    part = accuracy_probes(
+        "$scratch.orders_p", lit=lambda d: f"DATE '{d}'", day="2026-01-05", month=("2026-01-01", "2026-02-01")
+    )
     probes.update({f"partitioned-{k}": part[k] for k in ("point-lookup", "one-day", "one-month")})
     ACCURACY["dremio"] = (measure, probes)
 
-    return Engine("dremio", make, scratch_count, {
-        "big": "SELECT * FROM $scratch.orders",
-        "small": "SELECT * FROM $scratch.customers",
-        "many": "SELECT id FROM $scratch.orders",
-        "slow": "SELECT count(*) FROM $scratch.orders a, $scratch.orders b WHERE a.amount + b.amount > 3000",
-        "write": "INSERT INTO $scratch.scratch VALUES (1)",
-        "bad": "SELECT FROM WHERE nope",
-        "table": "$scratch.orders",
-        "governed_ok": "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
-        "governed_blocked": "SELECT ssn FROM users_pii",
-    })
+    return Engine(
+        "dremio",
+        make,
+        scratch_count,
+        {
+            "big": "SELECT * FROM $scratch.orders",
+            "small": "SELECT * FROM $scratch.customers",
+            "many": "SELECT id FROM $scratch.orders",
+            "slow": "SELECT count(*) FROM $scratch.orders a, $scratch.orders b WHERE a.amount + b.amount > 3000",
+            "write": "INSERT INTO $scratch.scratch VALUES (1)",
+            "bad": "SELECT FROM WHERE nope",
+            "table": "$scratch.orders",
+            "governed_ok": "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id",
+            "governed_blocked": "SELECT ssn FROM users_pii",
+        },
+    )
 
 
 @pytest.fixture(params=ENGINES)
@@ -1052,7 +1281,7 @@ def _pem_private_key(text: str) -> str:
     if "-----BEGIN" in text:
         return text + "\n"
     body = "".join(text.split())
-    lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+    lines = [body[i : i + 64] for i in range(0, len(body), 64)]
     return "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n"
 
 
@@ -1071,7 +1300,9 @@ def snowflake_engine(tmp_path_factory) -> SnowflakeEnv:
     key_file = os.environ.get("SNOWFLAKE_PRIVATE_KEY_FILE", "").strip()
     key_text = os.environ.get("SNOWFLAKE_PRIVATE_KEY", "")
     if not account or not (key_file or key_text.strip()):
-        raise RuntimeError("Snowflake live tests need SNOWFLAKE_ACCOUNT and SNOWFLAKE_PRIVATE_KEY (or SNOWFLAKE_PRIVATE_KEY_FILE)")
+        raise RuntimeError(
+            "Snowflake live tests need SNOWFLAKE_ACCOUNT and SNOWFLAKE_PRIVATE_KEY (or SNOWFLAKE_PRIVATE_KEY_FILE)"
+        )
     if not key_file:
         path = tmp_path_factory.mktemp("snowflake") / "key.p8"
         path.touch(mode=0o600)
@@ -1084,17 +1315,33 @@ def snowflake_engine(tmp_path_factory) -> SnowflakeEnv:
     roles = {"ro": "STOPLOG_RO", "rw": "STOPLOG_RW", "nested": "STOPLOG_NESTED", "admin": "ACCOUNTADMIN"}
 
     def make(identity: str = "ro", **kw):
-        conf = SnowflakeConnection.model_validate({
-            "type": "snowflake", "account": account, "user": user, "role": roles.get(identity, identity),
-            "warehouse": warehouse, "database": database, "schema": schema, "private_key_file": key_file,
-            "warehouse_size": "X-SMALL", **kw,
-        })
+        conf = SnowflakeConnection.model_validate(
+            {
+                "type": "snowflake",
+                "account": account,
+                "user": user,
+                "role": roles.get(identity, identity),
+                "warehouse": warehouse,
+                "database": database,
+                "schema": schema,
+                "private_key_file": key_file,
+                "warehouse_size": "X-SMALL",
+                **kw,
+            }
+        )
         return SnowflakeAdapter.connect(conf)
 
     def raw(role: str):
-        return snowflake.connector.connect(account=account, user=user, role=role, warehouse=warehouse,
-                                           database=database, schema=schema, private_key_file=key_file,
-                                           application="stoplog-tests")
+        return snowflake.connector.connect(
+            account=account,
+            user=user,
+            role=role,
+            warehouse=warehouse,
+            database=database,
+            schema=schema,
+            private_key_file=key_file,
+            application="stoplog-tests",
+        )
 
     def scratch_count() -> int:
         conn = raw("STOPLOG_RW")
@@ -1137,8 +1384,7 @@ def _github_wif_config(provider: str, email: str) -> dict:
         "audience": f"//iam.googleapis.com/{provider}",
         "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
         "token_url": "https://sts.googleapis.com/v1/token",
-        "service_account_impersonation_url":
-            f"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{email}:generateAccessToken",
+        "service_account_impersonation_url": f"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{email}:generateAccessToken",
         "credential_source": {
             "url": url + ("&" if "?" in url else "?") + "audience=" + quote(audience, safe=""),
             "headers": {"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]},
@@ -1171,7 +1417,9 @@ def bigquery_engine(tmp_path_factory) -> BigQueryEnv:
     files: dict[str, str] = {}
     if provider:
         if not os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"):
-            raise RuntimeError("GCP_WIF_PROVIDER is set but there is no GitHub OIDC token; the job needs `permissions: id-token: write`")
+            raise RuntimeError(
+                "GCP_WIF_PROVIDER is set but there is no GitHub OIDC token; the job needs `permissions: id-token: write`"
+            )
         d = tmp_path_factory.mktemp("gcp")
         for k, email in emails.items():
             path = d / f"{k}.json"
@@ -1195,11 +1443,14 @@ def bigquery_engine(tmp_path_factory) -> BigQueryEnv:
             creds, _ = google.auth.load_credentials_from_file(files[identity], scopes=SCOPES)
         else:
             base, _ = google.auth.default(scopes=SCOPES)
-            creds = impersonated_credentials.Credentials(source_credentials=base, target_principal=emails[identity], target_scopes=SCOPES)
+            creds = impersonated_credentials.Credentials(
+                source_credentials=base, target_principal=emails[identity], target_scopes=SCOPES
+            )
         return bigquery.Client(project=project, location=location, credentials=creds)
 
     def table_exists(name: str) -> bool:
         from google.api_core.exceptions import NotFound
+
         try:
             client("ro").get_table(f"{project}.{dataset}.{name}")
             return True
@@ -1255,22 +1506,43 @@ def databricks_engine() -> DatabricksEnv:
     schema = "stoplog_test"
 
     def conf(identity: str, **kw):
-        return DatabricksConnection.model_validate({
-            "type": "databricks", "server_hostname": host, "http_path": http_path, "routing_http_path": capped,
-            "client_id": ids[identity], "client_secret": secrets[identity], "catalog": catalog, "schema": schema,
-            # Free Edition's only warehouse is a 2X-Small serverless one: 4 DBU/h.
-            "dbu_per_hour": 4.0, **kw})
+        return DatabricksConnection.model_validate(
+            {
+                "type": "databricks",
+                "server_hostname": host,
+                "http_path": http_path,
+                "routing_http_path": capped,
+                "client_id": ids[identity],
+                "client_secret": secrets[identity],
+                "catalog": catalog,
+                "schema": schema,
+                # Free Edition's only warehouse is a 2X-Small serverless one: 4 DBU/h.
+                "dbu_per_hour": 4.0,
+                **kw,
+            }
+        )
 
     def make(identity: str = "ro", **kw):
         return DatabricksAdapter.connect(conf(identity, **kw))
 
     def raw(identity: str = "ro"):
-        return dbsql.connect(server_hostname=host, http_path=http_path, credentials_provider=_credentials_provider(conf(identity)),
-                             catalog=catalog, schema=schema, user_agent_entry="stoplog-tests")
+        return dbsql.connect(
+            server_hostname=host,
+            http_path=http_path,
+            credentials_provider=_credentials_provider(conf(identity)),
+            catalog=catalog,
+            schema=schema,
+            user_agent_entry="stoplog-tests",
+        )
 
     def workspace(identity: str = "ro"):
-        return WorkspaceClient(host="https://" + host, client_id=ids[identity], client_secret=secrets[identity], auth_type="oauth-m2m",
-                               scopes=["sql"])
+        return WorkspaceClient(
+            host="https://" + host,
+            client_id=ids[identity],
+            client_secret=secrets[identity],
+            auth_type="oauth-m2m",
+            scopes=["sql"],
+        )
 
     def table_exists(name: str) -> bool:
         with raw("ro") as c, c.cursor() as cur:

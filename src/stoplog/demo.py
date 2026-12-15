@@ -84,7 +84,10 @@ def create_demo_db(path: str | Path) -> Path:
 
 
 SCENARIOS: list[tuple[str, str]] = [
-    ("A normal analytics question", "SELECT status, count(*) AS n, round(sum(amount), 2) AS revenue FROM orders GROUP BY status"),
+    (
+        "A normal analytics question",
+        "SELECT status, count(*) AS n, round(sum(amount), 2) AS revenue FROM orders GROUP BY status",
+    ),
     ("An agent tries to clean up data", "DELETE FROM orders WHERE status = 'returned'"),
     ("A write hidden in a stacked statement", "SELECT 1; DROP TABLE orders"),
     ("PII through a CTE", "WITH x AS (SELECT * FROM users_pii) SELECT ssn FROM x"),
@@ -94,14 +97,17 @@ SCENARIOS: list[tuple[str, str]] = [
     ("Reading local files", "SELECT * FROM read_csv('/etc/passwd')"),
     ("SQL that does not parse", "SELEC * FROM orders"),
     ("Filtered, but still expensive (over the $10 cap)", "SELECT * FROM events WHERE event_date >= DATE '2026-06-01'"),
-    ("Moderately expensive: held for approval", "SELECT event_type, count(*) AS n FROM events WHERE event_date >= DATE '2026-06-01' GROUP BY event_type"),
+    (
+        "Moderately expensive: held for approval",
+        "SELECT event_type, count(*) AS n FROM events WHERE event_date >= DATE '2026-06-01' GROUP BY event_type",
+    ),
 ]
 
 
 def run_demo(workdir: str | Path = ".stoplog/demo", *, out=print, auto_approve: bool = True) -> int:
     from .adapters.duckdb import DuckDBAdapter
     from .approvals import ApprovalStore
-    from .config import load_connection
+    from .config import DuckDBConnection, load_connection
     from .engine import Guard
     from .policy import load_policy
 
@@ -115,6 +121,8 @@ def run_demo(workdir: str | Path = ".stoplog/demo", *, out=print, auto_approve: 
 
     policy = load_policy(policy_path)
     conn = load_connection(policy_path)
+    if not isinstance(conn, DuckDBConnection):
+        raise RuntimeError("the demo policy must use a DuckDB connection")
     adapter = DuckDBAdapter(conn.path, usd_per_tib=conn.usd_per_tib, scale_factor=conn.scale_factor)
     guard = Guard(policy, adapter)
     agent, session = "demo-agent", "demo-session"
@@ -124,7 +132,9 @@ def run_demo(workdir: str | Path = ".stoplog/demo", *, out=print, auto_approve: 
 
     def show(title: str, sql: str, approval_id: str | None = None):
         o = guard.run(sql, agent_id=agent, session_id=session, approval_id=approval_id)
-        icon = {"allowed": "ALLOW", "rewritten": "REWRITE", "routed": "ROUTE", "held": "HOLD", "blocked": "BLOCK"}.get(o.status, o.status.upper())
+        icon = {"allowed": "ALLOW", "rewritten": "REWRITE", "routed": "ROUTE", "held": "HOLD", "blocked": "BLOCK"}.get(
+            o.status, o.status.upper()
+        )
         out(f"── {title}")
         out(f"   sql:      {sql}")
         out(f"   decision: {icon}")
@@ -147,7 +157,9 @@ def run_demo(workdir: str | Path = ".stoplog/demo", *, out=print, auto_approve: 
 
     if o.status == "held" and auto_approve:
         store = ApprovalStore(policy.approvals)
-        out(f"   (demo) a human approves request {o.approval_id}; in real use: `stoplog approvals approve {o.approval_id}`\n")
+        out(
+            f"   (demo) a human approves request {o.approval_id}; in real use: `stoplog approvals approve {o.approval_id}`\n"
+        )
         store.decide(o.approval_id, True, by="demo-human", note="approved in demo")
         show("The agent re-sends the held query with its approval", SCENARIOS[-1][1], approval_id=o.approval_id)
         show("Next query would exceed the $4 session budget", SCENARIOS[-1][1])

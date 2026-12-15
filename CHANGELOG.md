@@ -4,7 +4,14 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Security
+- The LIMIT rewrite is checked before it runs. Stoplog still runs the agent's SQL verbatim when the cap needs no change; when it does, the SQL that sqlglot generates has its comments dropped, must parse back to the same text, must pass every guard rule again and must already carry the cap, or the query is blocked. A generator bug can no longer turn a checked query into an unchecked one.
+- New rule `unicode_escape`: `U&'...'` strings and `U&"..."` names are blocked wherever sqlglot does not decode them (everywhere but Postgres, and Trino strings). Servers that decode them read `U&"\0065mail"` as the column `email`, while sqlglot read a column `U` AND-ed with another, so the column rules never saw `email`. Found when Dremio rejected the rewrite of a `U&'...'` string that it ran unchanged.
+- `TOP n PERCENT`, `FETCH FIRST n PERCENT ROWS`, DuckDB `LIMIT n%`, `WITH TIES` and ClickHouse `LIMIT n BY` no longer count as a row cap; the query gets an outer `LIMIT`. They used to run unchanged when `n` was below `max_rows` (the engine still truncated the result it returned).
+
 ### Added
+- CI: a `lint` job (`ruff check`, `ruff format --check`, `mypy`, and a check that every action is pinned by commit SHA), `pytest` on macOS and Windows, a weekly `Latest dependencies` workflow that runs the suite on the newest sqlglot and mcp, and Dependabot for actions and Python dependencies.
+- `tests/test_rewrite_safety.py`: the LIMIT rewrite of every allowed corpus query in every dialect, re-spelled quote, comment and literal forms, faults injected into sqlglot's generator, and a check that each adapter parses with its own engine's dialect. `tests/live/test_rewrite_agreement.py` runs original and rewrite on each real server and compares the rows.
 - `tests/test_fault_injection.py`: every step of the governed path (parse, static decision, LIMIT rewrite, approval check and claim, estimate, cost decision, budget check, reserve, settle and snapshot, approval creation and webhook, execution, and the audit record for each event) made to raise, time out, return nothing or return garbage, in four scenarios, checking that `run()` never raises, nothing runs after a fault, refusals carry no rows, every request is audited, unrun queries cost nothing and every slot is released. Also malformed warehouse results, corrupt budget and approval stores, and failing schema tools.
 - `docs/THREAT_MODEL.md` and `SECURITY.md` (private reporting through GitHub security advisories).
 - Live BigQuery tests (`tests/live/test_bigquery.py`, the lexer probes, and an estimate-accuracy report) against a BigQuery sandbox project prepared by `tests/live/bigquery/setup.sh`, run by a new `Live BigQuery` workflow. Keyless: the job's GitHub OIDC token is exchanged through workload identity federation, which trusts only this repository in the `bigquery-live` environment.
@@ -25,6 +32,8 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 - StarRocks: a scan of a table with no statistics fails the estimate instead of being priced as one row.
 
 ### Changed
+- `sqlglot` is bounded to `>=30.40,<31`, the range CI verifies; the guard's decisions depend on how sqlglot parses.
+- The code is formatted with `ruff format` (line length 120); `.git-blame-ignore-revs` lists the formatting commit.
 - Snowflake: an estimate on a warehouse that is not `STANDARD` now fails, so with cost rules, budgets or routing on, queries on adaptive warehouses (the default in new accounts) are blocked instead of priced with a model that does not fit them. Adaptive warehouses bill per query at an unpublished rate, so no estimate could be shown to stay above the bill. Every estimate reads the warehouse with `SHOW WAREHOUSES` and prices the larger of the configured and the real size, generation 2 (and unknown generation) at the new `gen2_credit_multiplier` (default 1.35), and the Query Acceleration Service at 1 + its maximum scale factor (unlimited fails). Routed queries are re-priced for the routing warehouse and checked again. **Migration:** point `warehouse` (and `routing.warehouse`) at a `STANDARD` warehouse; on generation 2, set `gen2_credit_multiplier` to your rate.
 - BigQuery estimates price the 10 MB minimum per referenced table (`details.billed_bytes_upper`); the byte backstop starts from it, so a join of small tables is no longer failed by its own cap. Estimates on clustered tables or views are `upper_bound` and on external tables `heuristic`, no longer `exact`. The backstop applies to `upper_bound` estimates too.
 - BigQuery: a client-side timeout cancels the job; errors name the job id.

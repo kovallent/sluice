@@ -70,8 +70,12 @@ def test_postgres_estimate_reports_data_modifying_cte(postgres_engine):
 def test_postgres_tags_the_session_with_the_query_id(postgres_engine):
     adapter = postgres_engine.make("ro")
     try:
-        r = adapter.execute("SELECT current_setting('application_name')", timeout_seconds=10, max_rows=1,
-                            tags={"stoplog_query_id": "abc123"})
+        r = adapter.execute(
+            "SELECT current_setting('application_name')",
+            timeout_seconds=10,
+            max_rows=1,
+            tags={"stoplog_query_id": "abc123"},
+        )
     finally:
         adapter.close()
     assert r.rows == [["stoplog:abc123"]]
@@ -148,10 +152,14 @@ def test_clickhouse_query_log_carries_the_query_id(clickhouse_engine):
         adapter.execute("SELECT 42", timeout_seconds=10, max_rows=1, tags={"stoplog_query_id": "chq-77"})
     finally:
         adapter.close()
-    admin = clickhouse_connect.get_client(host=HOST, port=adapter.conf.port, username="default", password=ADMIN_PASSWORD)
+    admin = clickhouse_connect.get_client(
+        host=HOST, port=adapter.conf.port, username="default", password=ADMIN_PASSWORD
+    )
     try:
         admin.command("SYSTEM FLUSH LOGS")
-        n = admin.query("SELECT count() FROM system.query_log WHERE log_comment LIKE '%chq-77%' AND user = 'stoplog_ro'").result_rows[0][0]
+        n = admin.query(
+            "SELECT count() FROM system.query_log WHERE log_comment LIKE '%chq-77%' AND user = 'stoplog_ro'"
+        ).result_rows[0][0]
     finally:
         admin.close()
     assert n >= 1
@@ -175,7 +183,8 @@ def test_trino_scan_cap_is_enforced_by_the_server(trino_engine):
     # so tpch scans are never capped). Trino checks the limit periodically, so the
     # query must run for a few seconds: 40 scans of about 36 MB each.
     scans = " UNION ALL ".join(
-        f"SELECT max(regexp_replace(comment, '[aeiou]+', 'x{i}')) AS m FROM memory.stoplog_test.mem_orders" for i in range(40)
+        f"SELECT max(regexp_replace(comment, '[aeiou]+', 'x{i}')) AS m FROM memory.stoplog_test.mem_orders"
+        for i in range(40)
     )
     sql = f"SELECT max(m) FROM ({scans}) AS u"
     short = "SELECT max(comment) FROM memory.stoplog_test.mem_orders"
@@ -197,7 +206,9 @@ def test_trino_read_only_transaction_refuses_ddl(trino_engine):
     adapter = trino_engine.make("rw", allow_write_grants=True)
     try:
         with pytest.raises(AdapterError):
-            adapter.execute("CREATE TABLE memory.stoplog_test.should_not_exist (x integer)", timeout_seconds=30, max_rows=1)
+            adapter.execute(
+                "CREATE TABLE memory.stoplog_test.should_not_exist (x integer)", timeout_seconds=30, max_rows=1
+            )
     finally:
         adapter.close()
     admin = trino_engine.make("admin", read_only=False)
@@ -240,7 +251,9 @@ def test_mysql_and_sqlglot_agree_on_quotes_and_backslashes(my_engine):
 
     from tests.live.conftest import ADMIN_PASSWORD, HOST
 
-    admin = pymysql.connect(host=HOST, port=my_engine.make("ro").conf.port, user="root", password=ADMIN_PASSWORD, autocommit=True)
+    admin = pymysql.connect(
+        host=HOST, port=my_engine.make("ro").conf.port, user="root", password=ADMIN_PASSWORD, autocommit=True
+    )
     cur = admin.cursor()
     cur.execute("SELECT @@GLOBAL.sql_mode")
     original = cur.fetchone()[0]
@@ -303,7 +316,9 @@ def test_mariadb_column_stats_shows_min_max_values_so_the_guard_blocks_it(mariad
         cur = admin.cursor()
         cur.execute("ANALYZE TABLE stoplog_test.users_pii PERSISTENT FOR ALL")
         cur.fetchall()
-        cur.execute("SELECT min_value, max_value FROM mysql.column_stats WHERE table_name = 'users_pii' AND column_name = 'ssn'")
+        cur.execute(
+            "SELECT min_value, max_value FROM mysql.column_stats WHERE table_name = 'users_pii' AND column_name = 'ssn'"
+        )
         rows = cur.fetchall()
     finally:
         admin.close()

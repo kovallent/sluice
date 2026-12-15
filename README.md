@@ -80,7 +80,7 @@ Everything is on by default. Leaving a section out of the policy keeps the stric
 | Cartesian joins | blocked | `CROSS JOIN` and comma joins without a qualified join predicate. `UNNEST`/`LATERAL FLATTEN` and single-row aggregate subqueries are fine. |
 | Recursive CTEs | blocked | They can run until the timeout. |
 | Required filters | per table | e.g. `events` must filter on `event_date`, checked in the same scope. |
-| Row cap | `LIMIT 1000` | Outer `LIMIT` injected or lowered; inner CTE/subquery limits untouched. Unchanged SQL runs verbatim. |
+| Row cap | `LIMIT 1000` | Outer `LIMIT` injected or lowered; inner CTE/subquery limits untouched. `PERCENT`, `WITH TIES` and `LIMIT n BY` get an outer `LIMIT`. Unchanged SQL runs verbatim; a rewrite is re-checked by every rule before it runs. |
 | Per-query cost | hold above $1, block above $10 | Approval can never override the hard cap. Bytes caps too. |
 | Missing estimate | blocked | If any cost rule is on and the warehouse cannot estimate, the query does not run. |
 | Budgets | $25 per session, $100 per agent per 24 h | Reserved before a query runs, settled to the actual cost when the warehouse reports one. Persisted across restarts. |

@@ -33,7 +33,8 @@ from __future__ import annotations
 import math
 import threading
 import xml.etree.ElementTree as ET
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ..cost import CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult, jsonable
@@ -50,10 +51,18 @@ INDEX_OVERHEAD_PAGES = 4
 READ_STATEMENTS = {"SELECT", "SELECT WITHOUT QUERY"}
 SAFE_SERVER_PERMISSIONS = {"CONNECT SQL", "VIEW ANY DATABASE"}
 SAFE_DATABASE_PERMISSIONS = {
-    "CONNECT", "SELECT", "SHOWPLAN", "VIEW DEFINITION", "VIEW DATABASE STATE",
-    "VIEW DATABASE PERFORMANCE STATE", "VIEW DATABASE SECURITY STATE", "VIEW SECURITY DEFINITION",
-    "VIEW PERFORMANCE DEFINITION", "VIEW CRYPTOGRAPHICALLY SECURED DEFINITION",
-    "VIEW ANY COLUMN ENCRYPTION KEY DEFINITION", "VIEW ANY COLUMN MASTER KEY DEFINITION",
+    "CONNECT",
+    "SELECT",
+    "SHOWPLAN",
+    "VIEW DEFINITION",
+    "VIEW DATABASE STATE",
+    "VIEW DATABASE PERFORMANCE STATE",
+    "VIEW DATABASE SECURITY STATE",
+    "VIEW SECURITY DEFINITION",
+    "VIEW PERFORMANCE DEFINITION",
+    "VIEW CRYPTOGRAPHICALLY SECURED DEFINITION",
+    "VIEW ANY COLUMN ENCRYPTION KEY DEFINITION",
+    "VIEW ANY COLUMN MASTER KEY DEFINITION",
 }
 OBJECT_WRITE_PERMISSIONS = ("INSERT", "UPDATE", "DELETE", "ALTER", "CONTROL", "TAKE OWNERSHIP")
 
@@ -80,20 +89,27 @@ def parse_showplan(xml_docs: list[str]) -> list[dict]:
                 b = int(pages * PAGE * runs)
                 nbytes += b
                 obj = op.find(f".//{NS}Object")
-                scans.append({
-                    "op": op.get("PhysicalOp"),
-                    "object": ".".join(obj.get(k, "").strip("[]") for k in ("Schema", "Table") if obj is not None and obj.get(k)) or None,
-                    "rows": float(op.get("EstimateRows", "0") or 0),
-                    "bytes": b,
-                })
+                scans.append(
+                    {
+                        "op": op.get("PhysicalOp"),
+                        "object": ".".join(
+                            obj.get(k, "").strip("[]") for k in ("Schema", "Table") if obj is not None and obj.get(k)
+                        )
+                        or None,
+                        "rows": float(op.get("EstimateRows", "0") or 0),
+                        "bytes": b,
+                    }
+                )
             seq = any(i.get("FunctionName", "").lower() == "getsequencenext" for i in el.iter(NS + "Intrinsic"))
-            out.append({
-                "sequence": seq,
-                "type": el.get("StatementType", "").upper(),
-                "cost": float(el.get("StatementSubTreeCost", "0") or 0),
-                "bytes": nbytes,
-                "scans": scans,
-            })
+            out.append(
+                {
+                    "sequence": seq,
+                    "type": el.get("StatementType", "").upper(),
+                    "cost": float(el.get("StatementSubTreeCost", "0") or 0),
+                    "bytes": nbytes,
+                    "scans": scans,
+                }
+            )
     return out
 
 
@@ -111,7 +127,7 @@ class SQLServerAdapter(Adapter):
         self.default_db = conf.schema_ or "dbo"
 
     @classmethod
-    def connect(cls, conf) -> "SQLServerAdapter":
+    def connect(cls, conf) -> SQLServerAdapter:
         try:
             import mssql_python  # type: ignore
         except ImportError as e:  # pragma: no cover
@@ -188,8 +204,12 @@ class SQLServerAdapter(Adapter):
                 cur.execute(sql)
                 while True:
                     if cur.description:
-                        if not str(cur.description[0][0]).startswith("Microsoft SQL Server") or "Showplan" not in str(cur.description[0][0]):
-                            raise AdapterError(f"expected a showplan, got column {cur.description[0][0]!r} (fail-closed)")
+                        if not str(cur.description[0][0]).startswith("Microsoft SQL Server") or "Showplan" not in str(
+                            cur.description[0][0]
+                        ):
+                            raise AdapterError(
+                                f"expected a showplan, got column {cur.description[0][0]!r} (fail-closed)"
+                            )
                         docs += [str(r[0]) for r in cur.fetchall()]
                     if not cur.nextset():
                         break
@@ -214,7 +234,9 @@ class SQLServerAdapter(Adapter):
     def preflight(self) -> list[str]:
         warnings: list[str] = []
         try:
-            _, who = self._query("SELECT SUSER_SNAME(), USER_NAME(), IS_SRVROLEMEMBER('sysadmin'), IS_MEMBER('db_owner')")
+            _, who = self._query(
+                "SELECT SUSER_SNAME(), USER_NAME(), IS_SRVROLEMEMBER('sysadmin'), IS_MEMBER('db_owner')"
+            )
             _, server = self._query("SELECT permission_name FROM sys.fn_my_permissions(NULL, 'SERVER')")
             _, db = self._query("SELECT permission_name FROM sys.fn_my_permissions(NULL, 'DATABASE')")
         except Exception as e:
@@ -232,20 +254,27 @@ class SQLServerAdapter(Adapter):
                 f"set schema: {sch[0][0]}, or ALTER USER {user} WITH DEFAULT_SCHEMA = {self.default_db}."
             )
         if sysadmin == 1:
-            raise PreflightError(f"refusing to serve as {login}: member of sysadmin. Use a login with db_datareader and SHOWPLAN only.")
+            raise PreflightError(
+                f"refusing to serve as {login}: member of sysadmin. Use a login with db_datareader and SHOWPLAN only."
+            )
         if dbo == 1 or str(user).lower() == "dbo":
-            raise PreflightError(f"refusing to serve as {login}: database owner (db_owner). Use a login with db_datareader and SHOWPLAN only.")
+            raise PreflightError(
+                f"refusing to serve as {login}: database owner (db_owner). Use a login with db_datareader and SHOWPLAN only."
+            )
         db_perms = {str(r[0]).upper() for r in db}
         if "SHOWPLAN" not in db_perms:
             raise PreflightError(f"{login} lacks SHOWPLAN, so no query can be estimated: GRANT SHOWPLAN TO {user}.")
         if self.conf.allow_write_grants:
             warnings.append("allow_write_grants is on: the login's write permissions were not checked.")
         else:
-            problems = [f"server permission {p}" for p in sorted({str(r[0]).upper() for r in server} - SAFE_SERVER_PERMISSIONS)]
+            problems = [
+                f"server permission {p}" for p in sorted({str(r[0]).upper() for r in server} - SAFE_SERVER_PERMISSIONS)
+            ]
             problems += [f"database permission {p}" for p in sorted(db_perms - SAFE_DATABASE_PERMISSIONS)]
             try:
                 checks = " OR ".join(
-                    f"HAS_PERMS_BY_NAME(QUOTENAME(s.name) + '.' + QUOTENAME(o.name), 'OBJECT', '{p}') = 1" for p in OBJECT_WRITE_PERMISSIONS
+                    f"HAS_PERMS_BY_NAME(QUOTENAME(s.name) + '.' + QUOTENAME(o.name), 'OBJECT', '{p}') = 1"
+                    for p in OBJECT_WRITE_PERMISSIONS
                 )
                 _, objs = self._query(
                     "SELECT TOP 20 s.name, o.name, o.type FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id "
@@ -255,7 +284,10 @@ class SQLServerAdapter(Adapter):
                 )
             except Exception as e:
                 raise PreflightError(f"could not read object permissions (fail-closed): {e}") from e
-            problems += [f"{'EXECUTE on procedure' if str(t).strip() in ('P', 'PC', 'X') else 'write access to'} {s}.{n}" for s, n, t in objs]
+            problems += [
+                f"{'EXECUTE on procedure' if str(t).strip() in ('P', 'PC', 'X') else 'write access to'} {s}.{n}"
+                for s, n, t in objs
+            ]
             if problems:
                 raise PreflightError(
                     f"login {login} has write or admin permissions (set allow_write_grants: true only if intended): "
@@ -263,7 +295,9 @@ class SQLServerAdapter(Adapter):
                 )
         if not self.conf.read_only:
             warnings.append("read_only is off: the plan check and the rollback are skipped.")
-        warnings.append("SQL Server has no read-only session: Stoplog checks the server's plan and rolls every query back.")
+        warnings.append(
+            "SQL Server has no read-only session: Stoplog checks the server's plan and rolls every query back."
+        )
         return warnings
 
     # ------------------------------------------------------------------
@@ -273,7 +307,9 @@ class SQLServerAdapter(Adapter):
         except Exception as e:
             return CostEstimate.failed("sqlserver.showplan", f"{type(e).__name__}: {str(e)[:300]}")
         if len(stmts) != 1:
-            return CostEstimate.failed("sqlserver.showplan", f"the batch plans as {len(stmts)} statements; send one statement")
+            return CostEstimate.failed(
+                "sqlserver.showplan", f"the batch plans as {len(stmts)} statements; send one statement"
+            )
         st = stmts[0]
         return CostEstimate(
             bytes=st["bytes"],
@@ -289,7 +325,9 @@ class SQLServerAdapter(Adapter):
             },
         )
 
-    def execute(self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None) -> QueryResult:
+    def execute(
+        self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None
+    ) -> QueryResult:
         if warehouse:
             raise AdapterError("SQL Server adapter cannot route to another warehouse")
         cap = None
@@ -301,9 +339,13 @@ class SQLServerAdapter(Adapter):
             if self.conf.read_only:
                 types = [s["type"] for s in stmts]
                 if len(stmts) != 1 or types[0] not in READ_STATEMENTS:
-                    raise AdapterError(f"read-only: SQL Server plans this batch as {', '.join(types) or 'nothing'}, not one SELECT; refused")
+                    raise AdapterError(
+                        f"read-only: SQL Server plans this batch as {', '.join(types) or 'nothing'}, not one SELECT; refused"
+                    )
                 if stmts[0]["sequence"]:
-                    raise AdapterError("read-only: the plan advances a sequence (NEXT VALUE FOR), which no rollback undoes; refused")
+                    raise AdapterError(
+                        "read-only: the plan advances a sequence (NEXT VALUE FOR), which no rollback undoes; refused"
+                    )
             if max_bytes_billed is not None and sum(s["bytes"] for s in stmts) > max_bytes_billed:
                 raise AdapterError("the plan now reads more than the checked estimate; refused")
             if self.conf.hard_cost_cap:

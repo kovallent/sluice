@@ -83,12 +83,16 @@ def test_mysql_grant_parsing(line, bad):
 
 
 def test_mysql_role_grants_are_followed():
-    problems, roles = my_grant_problems(["GRANT USAGE ON *.* TO `agent`@`%`", "GRANT `writer`@`%`,`reader`@`%` TO `agent`@`%`"])
+    problems, roles = my_grant_problems(
+        ["GRANT USAGE ON *.* TO `agent`@`%`", "GRANT `writer`@`%`,`reader`@`%` TO `agent`@`%`"]
+    )
     assert problems == []
     assert roles == ["`writer`@`%`", "`reader`@`%`"]
 
 
-@pytest.mark.parametrize("v, n", [(123, 123), ("13K", 13 * 1024), ("1.5G", int(1.5 * 1024**3)), ("2M", 2 * 1024**2), (" 7 ", 7)])
+@pytest.mark.parametrize(
+    "v, n", [(123, 123), ("13K", 13 * 1024), ("1.5G", int(1.5 * 1024**3)), ("2M", 2 * 1024**2), (" 7 ", 7)]
+)
 def test_mysql_explain_sizes(v, n):
     assert parse_size(v) == n
 
@@ -128,16 +132,18 @@ def test_clickhouse_grant_parsing(line, bad):
 
 
 def _io(tables: list[tuple[str, float | str]]) -> str:
-    return json.dumps({
-        "inputTableColumnInfos": [
-            {
-                "table": {"catalog": "hive", "schemaTable": {"schema": "sales", "table": t}},
-                "estimate": {"outputRowCount": 10.0, "outputSizeInBytes": b},
-            }
-            for t, b in tables
-        ],
-        "estimate": {"outputRowCount": 1.0},
-    })
+    return json.dumps(
+        {
+            "inputTableColumnInfos": [
+                {
+                    "table": {"catalog": "hive", "schemaTable": {"schema": "sales", "table": t}},
+                    "estimate": {"outputRowCount": 10.0, "outputSizeInBytes": b},
+                }
+                for t, b in tables
+            ],
+            "estimate": {"outputRowCount": 1.0},
+        }
+    )
 
 
 def _trino(doc: str) -> TrinoAdapter:

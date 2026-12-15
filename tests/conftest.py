@@ -13,7 +13,17 @@ class FakeAdapter(Adapter):
     dialect = "duckdb"
     name = "fake"
 
-    def __init__(self, usd=0.01, nbytes=1000, accuracy="exact", error=None, statement_type=None, routing=False, actual_usd=None, fail_execute=False):
+    def __init__(
+        self,
+        usd=0.01,
+        nbytes=1000,
+        accuracy="exact",
+        error=None,
+        statement_type=None,
+        routing=False,
+        actual_usd=None,
+        fail_execute=False,
+    ):
         self.usd, self.nbytes, self.accuracy, self.error = usd, nbytes, accuracy, error
         self.statement_type = statement_type
         self.supports_routing = routing
@@ -26,10 +36,14 @@ class FakeAdapter(Adapter):
         self.estimated.append(sql)
         if self.error:
             return CostEstimate.failed("fake", self.error)
-        return CostEstimate(bytes=self.nbytes, usd=self.usd, accuracy=self.accuracy, source="fake", statement_type=self.statement_type)
+        return CostEstimate(
+            bytes=self.nbytes, usd=self.usd, accuracy=self.accuracy, source="fake", statement_type=self.statement_type
+        )
 
     def execute(self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None):
-        self.executed.append(dict(sql=sql, timeout=timeout_seconds, warehouse=warehouse, tags=tags, max_bytes_billed=max_bytes_billed))
+        self.executed.append(
+            dict(sql=sql, timeout=timeout_seconds, warehouse=warehouse, tags=tags, max_bytes_billed=max_bytes_billed)
+        )
         if self.fail_execute:
             raise RuntimeError("warehouse exploded")
         return QueryResult(columns=["x"], rows=[[1], [2]], actual_usd=self.actual_usd)

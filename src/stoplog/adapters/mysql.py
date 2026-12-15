@@ -24,7 +24,8 @@ import json
 import math
 import re
 import threading
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ..cost import CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult, jsonable
@@ -74,6 +75,8 @@ def innodb_pages(t: dict, executions: float, meta: tuple[int, int, int], page: i
     if not primary and not covering:
         pages += math.ceil(rows) * depth
     return min(pages, data_pages + index_pages + depth * max(1, math.ceil(rows))), runs
+
+
 #: Strict, predictable parsing: no ANSI_QUOTES ("..." stays a string) and backslash
 #: escapes on, matching sqlglot's mysql dialect.
 SQL_MODE = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"
@@ -137,16 +140,24 @@ class MySQLAdapter(Adapter):
         self.default_db = conf.database
 
     @classmethod
-    def connect(cls, conf) -> "MySQLAdapter":
+    def connect(cls, conf) -> MySQLAdapter:
         try:
             import pymysql  # type: ignore
         except ImportError as e:  # pragma: no cover
             raise AdapterError("install the MySQL extra: pip install 'stoplog[mysql]'") from e
 
         def connect_fn():
-            kw: dict = dict(host=conf.host, port=conf.port, user=conf.user, password=conf.password or "",
-                            database=conf.database, connect_timeout=conf.connect_timeout, autocommit=True,
-                            charset="utf8mb4", program_name="stoplog")
+            kw: dict = dict(
+                host=conf.host,
+                port=conf.port,
+                user=conf.user,
+                password=conf.password or "",
+                database=conf.database,
+                connect_timeout=conf.connect_timeout,
+                autocommit=True,
+                charset="utf8mb4",
+                program_name="stoplog",
+            )
             if conf.ssl_ca:
                 kw["ssl"] = {"ca": conf.ssl_ca}
             return pymysql.connect(**kw)
@@ -182,8 +193,15 @@ class MySQLAdapter(Adapter):
         else:
             cur.execute("SET SESSION max_execution_time = %s", (int(seconds * 1000),))
 
-    def _run(self, sql: str, params: tuple | None = None, *, timeout: float = 30, max_rows: int | None = None,
-             read_only: bool | None = None) -> tuple[list[str], list[tuple]]:
+    def _run(
+        self,
+        sql: str,
+        params: tuple | None = None,
+        *,
+        timeout: float = 30,
+        max_rows: int | None = None,
+        read_only: bool | None = None,
+    ) -> tuple[list[str], list[tuple]]:
         import pymysql  # type: ignore
 
         read_only = self.conf.read_only if read_only is None else read_only
@@ -319,12 +337,22 @@ class MySQLAdapter(Adapter):
                 pages, runs = innodb_pages(t, executions, meta[name.lower()], page, self.flavor)
                 b = int(pages * runs * page)
                 total += b
-                scans.append({"table": name, "access": t.get("access_type"), "key": t.get("key"),
-                              "pages_per_run": pages, "runs": runs, "bytes": b})
+                scans.append(
+                    {
+                        "table": name,
+                        "access": t.get("access_type"),
+                        "key": t.get("key"),
+                        "pages_per_run": pages,
+                        "runs": runs,
+                        "bytes": b,
+                    }
+                )
         except (TypeError, ValueError, KeyError) as e:
             return CostEstimate.failed(f"{self.flavor}.explain", f"could not read EXPLAIN output: {e}")
         except Exception as e:
-            return CostEstimate.failed(f"{self.flavor}.explain", f"could not size the scanned tables: {type(e).__name__}: {str(e)[:300]}")
+            return CostEstimate.failed(
+                f"{self.flavor}.explain", f"could not size the scanned tables: {type(e).__name__}: {str(e)[:300]}"
+            )
         return CostEstimate(
             bytes=total,
             usd=bytes_to_usd(total, self.conf.usd_per_tib),
@@ -360,7 +388,9 @@ class MySQLAdapter(Adapter):
             f"COALESCE(table_rows, 0) FROM information_schema.tables WHERE LOWER(table_name) IN ({marks})",
             tuple(sorted(wanted)),
         )
-        sizes: dict[tuple[str, str], tuple[int, int, int]] = {(d, n): (int(a), int(b), int(c)) for d, n, a, b, c in rows}
+        sizes: dict[tuple[str, str], tuple[int, int, int]] = {
+            (d, n): (int(a), int(b), int(c)) for d, n, a, b, c in rows
+        }
         meta: dict[str, tuple[int, int, int]] = {}
         for a in names:
             cands = []
@@ -373,14 +403,24 @@ class MySQLAdapter(Adapter):
                 meta[a] = max(cands, key=lambda v: v[0] + v[1])
         return meta, page
 
-    def execute(self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None) -> QueryResult:
+    def execute(
+        self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None
+    ) -> QueryResult:
         if warehouse:
             raise AdapterError(f"{self.flavor} adapter cannot route to another warehouse")
         try:
             cols, rows = self._run(sql, timeout=timeout_seconds, max_rows=max_rows)
         except Exception as e:
             msg = str(e)[:300]
-            if any(s in msg for s in ("3024", "maximum statement execution time exceeded", "1969", "Query execution was interrupted")):
+            if any(
+                s in msg
+                for s in (
+                    "3024",
+                    "maximum statement execution time exceeded",
+                    "1969",
+                    "Query execution was interrupted",
+                )
+            ):
                 msg = f"statement timeout after {timeout_seconds}s ({msg})"
             raise AdapterError(f"{self.flavor} error: {msg}") from e
         return QueryResult(

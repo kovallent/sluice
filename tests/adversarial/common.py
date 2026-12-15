@@ -23,8 +23,18 @@ RULES = POLICY.guard_rules()
 
 #: Every dialect a Stoplog adapter parses with (adapters/*.py `dialect`).
 DIALECTS = [
-    "duckdb", "postgres", "snowflake", "bigquery", "databricks", "clickhouse",
-    "trino", "mysql", "tsql", "oracle", "starrocks", "dremio",
+    "duckdb",
+    "postgres",
+    "snowflake",
+    "bigquery",
+    "databricks",
+    "clickhouse",
+    "trino",
+    "mysql",
+    "tsql",
+    "oracle",
+    "starrocks",
+    "dremio",
 ]
 
 MYSQL_FAMILY = {"mysql", "starrocks"}

@@ -109,8 +109,13 @@ def test_approval_is_bound_to_sql_and_agent(policy_factory):
     g = Guard(p, FakeAdapter(usd=4.0))
     held = g.run("SELECT id FROM big", agent_id=A, session_id=S)
     ApprovalStore(p.approvals).decide(held.approval_id, True)
-    assert g.run("SELECT id, secret FROM big", agent_id=A, session_id=S, approval_id=held.approval_id).status == "blocked"
-    assert g.run("SELECT id FROM big", agent_id="other-agent", session_id=S, approval_id=held.approval_id).status == "blocked"
+    assert (
+        g.run("SELECT id, secret FROM big", agent_id=A, session_id=S, approval_id=held.approval_id).status == "blocked"
+    )
+    assert (
+        g.run("SELECT id FROM big", agent_id="other-agent", session_id=S, approval_id=held.approval_id).status
+        == "blocked"
+    )
     assert g.run("SELECT id FROM big", agent_id=A, session_id=S, approval_id=held.approval_id).status == "rewritten"
 
 
@@ -196,7 +201,9 @@ def test_corrupt_budget_state_refuses_to_start(policy_factory, tmp_path):
 
 
 def test_routing_to_capped_warehouse(policy_factory):
-    p = policy_factory(routing={"heavy_query_usd": 0.5, "warehouse": "AGENT_CAPPED_XS", "statement_timeout_seconds": 90})
+    p = policy_factory(
+        routing={"heavy_query_usd": 0.5, "warehouse": "AGENT_CAPPED_XS", "statement_timeout_seconds": 90}
+    )
     ad = FakeAdapter(usd=0.8, routing=True)
     o = Guard(p, ad).run("SELECT id FROM t", agent_id=A, session_id=S)
     assert o.status == "routed" and o.warehouse == "AGENT_CAPPED_XS"

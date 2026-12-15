@@ -53,16 +53,22 @@ def build_server(guard: Guard, *, agent_id: str | None = None, name: str = "stop
     def dump(obj: Any) -> str:
         return json.dumps(obj, default=str, indent=1)
 
-    @server.tool(description="Run one SQL query under Stoplog policy. Read-only by default; large or risky queries are blocked or held for human approval. Pass approval_id only after a person approved a held query.")
+    @server.tool(
+        description="Run one SQL query under Stoplog policy. Read-only by default; large or risky queries are blocked or held for human approval. Pass approval_id only after a person approved a held query."
+    )
     async def query_warehouse(sql: str, approval_id: str | None = None, ctx: Context = None) -> str:  # type: ignore[assignment]
         sid = session_of(ctx)
-        o = await anyio.to_thread.run_sync(lambda: guard.run(sql, agent_id=agent, session_id=sid, approval_id=approval_id, tool="query_warehouse"))
+        o = await anyio.to_thread.run_sync(
+            lambda: guard.run(sql, agent_id=agent, session_id=sid, approval_id=approval_id, tool="query_warehouse")
+        )
         return dump(o.to_dict())
 
     @server.tool(description="Show the policy decision and pre-flight cost estimate for a query without running it.")
     async def explain_query(sql: str, ctx: Context = None) -> str:  # type: ignore[assignment]
         sid = session_of(ctx)
-        o = await anyio.to_thread.run_sync(lambda: guard.run(sql, agent_id=agent, session_id=sid, execute=False, tool="explain_query"))
+        o = await anyio.to_thread.run_sync(
+            lambda: guard.run(sql, agent_id=agent, session_id=sid, execute=False, tool="explain_query")
+        )
         d = o.to_dict(include_rows=False)
         if guard.policy.budgets.active:
             d["budget"] = guard.budgets.snapshot(agent, sid)
@@ -84,7 +90,9 @@ def build_server(guard: Guard, *, agent_id: str | None = None, name: str = "stop
     async def describe_table(table: str, ctx: Context = None) -> str:  # type: ignore[assignment]
         sid = session_of(ctx)
         try:
-            return dump(await anyio.to_thread.run_sync(lambda: guard.describe_table(table, agent_id=agent, session_id=sid)))
+            return dump(
+                await anyio.to_thread.run_sync(lambda: guard.describe_table(table, agent_id=agent, session_id=sid))
+            )
         except Exception as e:
             return refused(e)
 
@@ -100,7 +108,14 @@ def build_server(guard: Guard, *, agent_id: str | None = None, name: str = "stop
         except Exception as e:  # unknown, malformed or unreadable approvals all refuse
             status, answer = "error", {"error": str(e) or type(e).__name__}
         try:
-            guard.audit.write("check_approval", tool="check_approval", agent_id=agent, session_id=sid, approval_id=approval_id, status=status)
+            guard.audit.write(
+                "check_approval",
+                tool="check_approval",
+                agent_id=agent,
+                session_id=sid,
+                approval_id=approval_id,
+                status=status,
+            )
         except Exception as e:
             return refused(e)
         return dump(answer)
@@ -166,15 +181,17 @@ class BearerAuth:
                 break
         if not hmac.compare_digest(got, self._expected):
             body = b'{"error": "unauthorized"}'
-            await send({
-                "type": "http.response.start",
-                "status": 401,
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"www-authenticate", b'Bearer realm="stoplog"'),
-                    (b"content-length", str(len(body)).encode()),
-                ],
-            })
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"www-authenticate", b'Bearer realm="stoplog"'),
+                        (b"content-length", str(len(body)).encode()),
+                    ],
+                }
+            )
             await send({"type": "http.response.body", "body": body})
             return
         return await self.app(scope, receive, send)
@@ -192,7 +209,12 @@ def build_http_app(server, *, host: str, environ: dict | None = None):
     from mcp.server.transport_security import TransportSecuritySettings
 
     bound = host.strip().lower()
-    names = {"127.0.0.1", "localhost", "[::1]", bound if not (":" in bound and not bound.startswith("[")) else f"[{bound}]"}
+    names = {
+        "127.0.0.1",
+        "localhost",
+        "[::1]",
+        bound if not (":" in bound and not bound.startswith("[")) else f"[{bound}]",
+    }
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=sorted(f"{n}:*" for n in names),
@@ -201,7 +223,14 @@ def build_http_app(server, *, host: str, environ: dict | None = None):
     return server.streamable_http_app(host=host, transport_security=security)
 
 
-def serve(policy_path: str | None, *, transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765, agent_id: str | None = None) -> None:
+def serve(
+    policy_path: str | None,
+    *,
+    transport: str = "stdio",
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    agent_id: str | None = None,
+) -> None:
     from .config import build_adapter, load_connection
     from .policy import load_policy
 

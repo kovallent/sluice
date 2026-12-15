@@ -38,7 +38,10 @@ class AuditLog:
         return uuid.uuid4().hex
 
     def write(self, event: str, **fields: Any) -> dict:
-        record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + f".{int(time.time() * 1000) % 1000:03d}Z", "event": event}
+        record = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + f".{int(time.time() * 1000) % 1000:03d}Z",
+            "event": event,
+        }
         record.update({k: v for k, v in fields.items() if v is not None})
         try:
             line = json.dumps(record, default=str, sort_keys=False)

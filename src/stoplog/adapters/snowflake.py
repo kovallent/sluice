@@ -35,23 +35,40 @@ import json
 import math
 import re
 import threading
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ..cost import SNOWFLAKE_CREDITS_PER_HOUR, CostEstimate, snowflake_usd
 from .base import Adapter, AdapterError, PerThread, PreflightError, QueryResult
 
 ADMIN_ROLES = {"ACCOUNTADMIN", "SYSADMIN", "SECURITYADMIN", "USERADMIN", "ORGADMIN", "GLOBALORGADMIN"}
 WRITE_PRIVILEGES = {
-    "INSERT", "UPDATE", "DELETE", "TRUNCATE", "OWNERSHIP", "ALL", "ALL PRIVILEGES", "REFERENCES",
-    "MANAGE GRANTS", "APPLY MASKING POLICY", "APPLY ROW ACCESS POLICY", "EXECUTE TASK",
-    "MODIFY", "APPLYBUDGET",
-    "WRITE", "REBUILD", "EVOLVE SCHEMA", "ADD SEARCH OPTIMIZATION",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "OWNERSHIP",
+    "ALL",
+    "ALL PRIVILEGES",
+    "REFERENCES",
+    "MANAGE GRANTS",
+    "APPLY MASKING POLICY",
+    "APPLY ROW ACCESS POLICY",
+    "EXECUTE TASK",
+    "MODIFY",
+    "APPLYBUDGET",
+    "WRITE",
+    "REBUILD",
+    "EVOLVE SCHEMA",
+    "ADD SEARCH OPTIMIZATION",
 }
 WRITE_PREFIXES = ("CREATE ", "APPLY ", "MANAGE ", "EXECUTE ", "IMPORT ", "ATTACH ", "OVERRIDE ")
 #: Account features Snowflake grants to PUBLIC in every account (Snowsight artifact
 #: sharing, agent tasks, data metric functions). They do not let a role change data,
 #: so preflight reports them as warnings. Anything else unknown-but-write-like refuses.
-FEATURE_PRIVILEGES = re.compile(r"^(EXECUTE AGENT TASK|EXECUTE DATA METRIC FUNCTION|MANAGE ACCESS ON [A-Z ]+ ARTIFACTS)$")
+FEATURE_PRIVILEGES = re.compile(
+    r"^(EXECUTE AGENT TASK|EXECUTE DATA METRIC FUNCTION|MANAGE ACCESS ON [A-Z ]+ ARTIFACTS)$"
+)
 #: Grants of these kinds pass on every privilege of the named role.
 ROLE_KINDS = {"ROLE": "ROLE", "DATABASE_ROLE": "DATABASE ROLE", "APPLICATION_ROLE": "APPLICATION ROLE"}
 
@@ -87,7 +104,9 @@ def _no_secondary_roles(value) -> bool:
         data = json.loads(value) if isinstance(value, str) else value
     except (TypeError, ValueError):
         return False
-    return isinstance(data, dict) and not str(data.get("roles", "x")).strip() and not str(data.get("value", "x")).strip()
+    return (
+        isinstance(data, dict) and not str(data.get("roles", "x")).strip() and not str(data.get("value", "x")).strip()
+    )
 
 
 #: Values of SHOW WAREHOUSES ``resource_constraint`` billed at the generation 1 rate.
@@ -123,15 +142,22 @@ class SnowflakeAdapter(Adapter):
         self.default_db = conf.schema_ or ""
 
     @classmethod
-    def connect(cls, conf) -> "SnowflakeAdapter":
+    def connect(cls, conf) -> SnowflakeAdapter:
         try:
             import snowflake.connector  # type: ignore
         except ImportError as e:  # pragma: no cover
             raise AdapterError("install the Snowflake extra: pip install 'stoplog[snowflake]'") from e
 
         def connect_fn(warehouse: str | None):
-            kw = dict(account=conf.account, user=conf.user, role=conf.role, warehouse=warehouse or conf.warehouse,
-                      database=conf.database, schema=conf.schema_, application="stoplog")
+            kw = dict(
+                account=conf.account,
+                user=conf.user,
+                role=conf.role,
+                warehouse=warehouse or conf.warehouse,
+                database=conf.database,
+                schema=conf.schema_,
+                application="stoplog",
+            )
             if conf.password:
                 kw["password"] = conf.password
             if conf.private_key_file:
@@ -178,11 +204,17 @@ class SnowflakeAdapter(Adapter):
             raise AdapterError("could not read the Snowflake session's roles (fail-closed)")
         secondary, current = rows[0][0], str(rows[0][1] or "").upper()
         if not _no_secondary_roles(secondary):
-            raise AdapterError(f"Snowflake secondary roles are still active ({secondary}); refusing to run (fail-closed)")
+            raise AdapterError(
+                f"Snowflake secondary roles are still active ({secondary}); refusing to run (fail-closed)"
+            )
         if current != self.conf.role.upper().strip('"'):
-            raise AdapterError(f"Snowflake session runs as role {current or '(none)'}, not {self.conf.role} (fail-closed)")
+            raise AdapterError(
+                f"Snowflake session runs as role {current or '(none)'}, not {self.conf.role} (fail-closed)"
+            )
 
-    def _query(self, sql: str, params: tuple | None = None, warehouse: str | None = None) -> tuple[list[str], list[tuple]]:
+    def _query(
+        self, sql: str, params: tuple | None = None, warehouse: str | None = None
+    ) -> tuple[list[str], list[tuple]]:
         conn = self._conn(warehouse)
         cur = conn.cursor()
         try:
@@ -206,7 +238,9 @@ class SnowflakeAdapter(Adapter):
             raise PreflightError(f"could not verify the Snowflake session (fail-closed): {e}") from e
         current = str(rows[0][0] or "").upper() if rows else ""
         if current in ADMIN_ROLES:
-            raise PreflightError(f"refusing to serve with admin role {current}; create a least-privilege read-only role.")
+            raise PreflightError(
+                f"refusing to serve with admin role {current}; create a least-privilege read-only role."
+            )
         warnings.extend(self._warehouse_type_warnings())
         if self.conf.allow_write_grants:
             warnings.append("allow_write_grants is on: the role's write grants were not checked.")
@@ -219,11 +253,16 @@ class SnowflakeAdapter(Adapter):
         if problems:
             hint = ""
             if any("PUBLIC" in p or "LEARNING" in p for p in problems):
-                hint = (" Every role inherits PUBLIC: revoke the grant from PUBLIC (on trial accounts, "
-                        "REVOKE ROLE SNOWFLAKE_LEARNING_ROLE FROM ROLE PUBLIC).")
+                hint = (
+                    " Every role inherits PUBLIC: revoke the grant from PUBLIC (on trial accounts, "
+                    "REVOKE ROLE SNOWFLAKE_LEARNING_ROLE FROM ROLE PUBLIC)."
+                )
             raise PreflightError(
                 "role has write or admin grants (set allow_write_grants: true only if intended): "
-                + "; ".join(problems[:10]) + (f" (and {len(problems) - 10} more)" if len(problems) > 10 else "") + "." + hint
+                + "; ".join(problems[:10])
+                + (f" (and {len(problems) - 10} more)" if len(problems) > 10 else "")
+                + "."
+                + hint
             )
         if features:
             warnings.append("account feature privileges (not data writes): " + "; ".join(sorted(set(features))[:10]))
@@ -253,7 +292,9 @@ class SnowflakeAdapter(Adapter):
         found = [dict(zip(keys, r)) for r in rows]
         found = [r for r in found if str(r.get("name", "")) == exact]
         if len(found) != 1:
-            raise AdapterError(f"warehouse {warehouse} not found, or not visible to role {self.conf.role} (fail-closed)")
+            raise AdapterError(
+                f"warehouse {warehouse} not found, or not visible to role {self.conf.role} (fail-closed)"
+            )
         return found[0]
 
     def _warehouse_pricing(self, warehouse: str, configured_size: str) -> dict:
@@ -270,7 +311,9 @@ class SnowflakeAdapter(Adapter):
             )
         conf_cph = _credits_per_hour(configured_size)
         if conf_cph is None:
-            raise WarehouseNotPriceable(f"unknown Snowflake warehouse size '{configured_size}' in the connection config")
+            raise WarehouseNotPriceable(
+                f"unknown Snowflake warehouse size '{configured_size}' in the connection config"
+            )
         actual_size = str(row.get("size") or "")
         actual_cph = _credits_per_hour(actual_size)
         if actual_cph is None:
@@ -289,7 +332,7 @@ class SnowflakeAdapter(Adapter):
         qas = 1.0
         if _truthy(row.get("enable_query_acceleration")):
             try:
-                scale = float(row.get("query_acceleration_max_scale_factor"))
+                scale = float(row.get("query_acceleration_max_scale_factor"))  # type: ignore[arg-type]  # None raises: fails closed below
             except (TypeError, ValueError):
                 scale = 0.0
             if not math.isfinite(scale) or scale <= 0:
@@ -321,7 +364,9 @@ class SnowflakeAdapter(Adapter):
         details.update(pricing)
         return usd, details
 
-    def _write_grants(self, kind: str, role: str, seen: set[str], depth: int = 0, features: list[str] | None = None) -> list[str]:
+    def _write_grants(
+        self, kind: str, role: str, seen: set[str], depth: int = 0, features: list[str] | None = None
+    ) -> list[str]:
         key = f"{kind}:{role.upper()}"
         if key in seen or depth > 10:
             return []
@@ -379,11 +424,13 @@ class SnowflakeAdapter(Adapter):
             pruned_scan_factor=factor,
             scan_overhead_factor=self.conf.scan_overhead_factor,
             bytes_accuracy="planner_estimate",
-            note=("bytes = bytesAssigned (micro-partitions left after compile-time pruning, all columns) times "
-                  "scan_overhead_factor (and pruned_scan_factor, default 1, when pruning skipped partitions); live, "
-                  "every TableScan read only assigned partitions and at most 0.22% over bytesAssigned. "
-                  "Credits are a heuristic from warehouse size, times the generation 2 and query acceleration "
-                  "multipliers when they apply."),
+            note=(
+                "bytes = bytesAssigned (micro-partitions left after compile-time pruning, all columns) times "
+                "scan_overhead_factor (and pruned_scan_factor, default 1, when pruning skipped partitions); live, "
+                "every TableScan read only assigned partitions and at most 0.22% over bytesAssigned. "
+                "Credits are a heuristic from warehouse size, times the generation 2 and query acceleration "
+                "multipliers when they apply."
+            ),
         )
         return CostEstimate(bytes=nbytes, usd=usd, accuracy="heuristic", source="snowflake.explain", details=details)
 
@@ -400,10 +447,18 @@ class SnowflakeAdapter(Adapter):
         except (TypeError, ValueError) as e:
             return CostEstimate.failed("snowflake.warehouse", f"{type(e).__name__}: {str(e)[:300]}")
         details = dict(estimate.details, routed=routed)
-        return CostEstimate(bytes=estimate.bytes, usd=max(usd, estimate.usd or 0.0), accuracy=estimate.accuracy,
-                            source=estimate.source, details=details, statement_type=estimate.statement_type)
+        return CostEstimate(
+            bytes=estimate.bytes,
+            usd=max(usd, estimate.usd or 0.0),
+            accuracy=estimate.accuracy,
+            source=estimate.source,
+            details=details,
+            statement_type=estimate.statement_type,
+        )
 
-    def execute(self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None) -> QueryResult:
+    def execute(
+        self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None
+    ) -> QueryResult:
         try:
             conn = self._conn(warehouse)
         except AdapterError:

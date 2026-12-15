@@ -5,8 +5,8 @@ tests/live/ (STOPLOG_LIVE=1); these tests need no server.
 
 from __future__ import annotations
 
-import math
 import json
+import math
 
 import pytest
 
@@ -52,10 +52,15 @@ def test_connection_configs_load_with_strict_defaults(tmp_path, monkeypatch, raw
         assert conn.allow_admin is False
 
 
-@pytest.mark.parametrize("kind, base", [
-    ("sqlserver", {"database": "d"}), ("oracle", {"service_name": "s", "user": "u"}),
-    ("starrocks", {"user": "u", "database": "d"}), ("dremio", {"user": "u"}),
-])
+@pytest.mark.parametrize(
+    "kind, base",
+    [
+        ("sqlserver", {"database": "d"}),
+        ("oracle", {"service_name": "s", "user": "u"}),
+        ("starrocks", {"user": "u", "database": "d"}),
+        ("dremio", {"user": "u"}),
+    ],
+)
 def test_unknown_connection_keys_are_errors(kind, base):
     with pytest.raises(ConfigError):
         load_connection(None, {"type": kind, **base, "readonly": False})
@@ -143,11 +148,14 @@ def test_starrocks_explain_costs_sees_write_sinks_and_missing_estimates():
 
 
 def test_starrocks_grants_use_the_mysql_format():
-    problems, roles = grant_problems([
-        "GRANT SELECT ON ALL TABLES IN DATABASE shop TO USER 'agent'@'%'",
-        "GRANT USAGE ON CATALOG hive TO USER 'agent'@'%'",
-        "GRANT 'analyst', 'db_admin' TO 'agent'@'%'",
-    ], SR_SAFE)
+    problems, roles = grant_problems(
+        [
+            "GRANT SELECT ON ALL TABLES IN DATABASE shop TO USER 'agent'@'%'",
+            "GRANT USAGE ON CATALOG hive TO USER 'agent'@'%'",
+            "GRANT 'analyst', 'db_admin' TO 'agent'@'%'",
+        ],
+        SR_SAFE,
+    )
     assert problems == [] and roles == ["'analyst'", "'db_admin'"]
     problems, _ = grant_problems(["GRANT DELETE, INSERT, SELECT ON ALL TABLES IN DATABASE shop TO ROLE 'w'"], SR_SAFE)
     assert problems == ["DELETE on ALL TABLES IN DATABASE shop", "INSERT on ALL TABLES IN DATABASE shop"]
@@ -160,9 +168,9 @@ DREMIO_PLAN = (
     "00-01      WriterCommitter(final=[/opt/dremio/data/pdfs/results/x]) : rowType = RecordType(VARCHAR(65536) Fragment): rowcount = 100000.0, cumulative cost = {1 rows}, id = 2\n"
     "00-02        Writer : rowType = RecordType(VARCHAR(65536) Fragment): rowcount = 100000.0, cumulative cost = {1 rows}, id = 3\n"
     "00-03          TableFunction(filters=[[Filter on `amount`: greater_than(`amount`, 5i) ]], columns=[`id`, `amount`], "
-    "Table Function Type=[DATA_FILE_SCAN], table=[\"$scratch\".orders]) : rowType = RecordType(INTEGER id, DECIMAL(10, 2) amount): "
+    'Table Function Type=[DATA_FILE_SCAN], table=["$scratch".orders]) : rowType = RecordType(INTEGER id, DECIMAL(10, 2) amount): '
     "rowcount = 100000.0, cumulative cost = {1 rows}, id = 4\n"
-    "00-04            IcebergManifestList(table=[\"$scratch\".orders]) : rowType = RecordType(VARBINARY(65536) splits): rowcount = 1.0, cumulative cost = {1 rows}, id = 5\n"
+    '00-04            IcebergManifestList(table=["$scratch".orders]) : rowType = RecordType(VARBINARY(65536) splits): rowcount = 1.0, cumulative cost = {1 rows}, id = 5\n'
 )
 
 
@@ -176,8 +184,10 @@ def test_dremio_plan_parsing_finds_scans_and_widths():
 
 
 def test_dremio_unknown_leaf_fails_closed():
-    plan = "00-00    Screen : rowType = RecordType(INTEGER a): rowcount = 1.0, cumulative cost = {1 rows}, id = 1\n" \
-           "00-01      MysteryReader(x=[1]) : rowType = RecordType(INTEGER a): rowcount = 1.0, cumulative cost = {1 rows}, id = 2\n"
+    plan = (
+        "00-00    Screen : rowType = RecordType(INTEGER a): rowcount = 1.0, cumulative cost = {1 rows}, id = 1\n"
+        "00-01      MysteryReader(x=[1]) : rowType = RecordType(INTEGER a): rowcount = 1.0, cumulative cost = {1 rows}, id = 2\n"
+    )
     with pytest.raises(ValueError, match="fail-closed"):
         scans_of(parse_plan(plan))
 
@@ -217,8 +227,9 @@ def test_dremio_preflight_refuses_admins_unless_allowed():
 
 
 def test_dremio_execute_refuses_a_plan_that_writes():
-    plan = DREMIO_PLAN.replace("WriterCommitter(final=[/x])", "WriterCommitter(final=[/x], iceberg_operation=[INSERT])").replace(
-        "final=[/opt/dremio/data/pdfs/results/x]", "final=[/x], iceberg_operation=[INSERT]")
+    plan = DREMIO_PLAN.replace(
+        "WriterCommitter(final=[/x])", "WriterCommitter(final=[/x], iceberg_operation=[INSERT])"
+    ).replace("final=[/opt/dremio/data/pdfs/results/x]", "final=[/x], iceberg_operation=[INSERT]")
     fake = FakeDremio(admin=True, plan=plan)
     with pytest.raises(AdapterError, match="table write"):
         _dremio(fake, allow_admin=True).execute("INSERT INTO t VALUES (1)", timeout_seconds=5, max_rows=1)
@@ -227,12 +238,16 @@ def test_dremio_execute_refuses_a_plan_that_writes():
 
 def test_dremio_estimate_resizes_filtered_scans():
     unfiltered = DREMIO_PLAN.replace("filters=[[Filter on `amount`: greater_than(`amount`, 5i) ]], ", "").replace(
-        "rowcount = 100000.0, cumulative cost = {1 rows}, id = 4", "rowcount = 200000.0, cumulative cost = {1 rows}, id = 4")
+        "rowcount = 100000.0, cumulative cost = {1 rows}, id = 4",
+        "rowcount = 200000.0, cumulative cost = {1 rows}, id = 4",
+    )
 
     class Replan(FakeDremio):
         def __call__(self, method, path, body=None, **kw):
             if path == "/api/v3/sql":
-                self.plan = unfiltered if body["sql"].startswith('EXPLAIN PLAN FOR SELECT "id", "amount" FROM') else DREMIO_PLAN
+                self.plan = (
+                    unfiltered if body["sql"].startswith('EXPLAIN PLAN FOR SELECT "id", "amount" FROM') else DREMIO_PLAN
+                )
             return super().__call__(method, path, body, **kw)
 
     e = _dremio(Replan(admin=True), allow_admin=True).estimate("SELECT id FROM orders WHERE amount > 5")
@@ -266,7 +281,9 @@ def test_starrocks_scan_without_statistics_fails_closed():
     est = a.estimate("SELECT customer_id, sum(amount) FROM orders GROUP BY customer_id")
     assert not est.ok and "no statistics" in est.error and "fail-closed" in est.error
 
-    analyzed = parse_explain_costs(_SR_NOSTATS.replace("UNKNOWN", "ESTIMATE").replace("cardinality: 1\n", "cardinality: 200000\n"))
+    analyzed = parse_explain_costs(
+        _SR_NOSTATS.replace("UNKNOWN", "ESTIMATE").replace("cardinality: 1\n", "cardinality: 200000\n")
+    )
     assert analyzed["scans"][0]["no_stats"] is False
     a._explain = lambda sql: analyzed
     est = a.estimate("SELECT customer_id, sum(amount) FROM orders GROUP BY customer_id")
@@ -275,7 +292,9 @@ def test_starrocks_scan_without_statistics_fails_closed():
 
     # A filtered scan's cardinality is after its predicates; StarRocks reads the whole
     # table's predicate columns, so the scan is sized at the unfiltered row count.
-    filtered = parse_explain_costs(_SR_NOSTATS.replace("UNKNOWN", "ESTIMATE").replace("cardinality: 1\n", "cardinality: 37\n"))
+    filtered = parse_explain_costs(
+        _SR_NOSTATS.replace("UNKNOWN", "ESTIMATE").replace("cardinality: 1\n", "cardinality: 37\n")
+    )
     seen = []
 
     def explain(sql):
@@ -299,7 +318,9 @@ def test_starrocks_bounds_pruned_scans_by_largest_tablets_or_partitions():
 
     def run(sql):
         if sql.startswith("SHOW TABLET"):
-            return ["TabletId", "ReplicaId", "RowCount"], [(t, 1, n) for t, n in tablets] + [(t, 2, n) for t, n in tablets]
+            return ["TabletId", "ReplicaId", "RowCount"], [(t, 1, n) for t, n in tablets] + [
+                (t, 2, n) for t, n in tablets
+            ]
         return ["PartitionName", "RowCount"], partitions
 
     a._run = lambda sql, *args, **kw: run(sql)
@@ -322,6 +343,11 @@ def test_starrocks_bounds_pruned_scans_by_largest_tablets_or_partitions():
 
 
 def test_starrocks_parses_pruning_ratios():
-    plan = parse_explain_costs(SR_PLAN.replace("table: orders, rollup: orders\n     actualRows",
-                                               "table: orders, rollup: orders\n     partitionsRatio=1/10, tabletsRatio=4/4\n     actualRows", 1))
+    plan = parse_explain_costs(
+        SR_PLAN.replace(
+            "table: orders, rollup: orders\n     actualRows",
+            "table: orders, rollup: orders\n     partitionsRatio=1/10, tabletsRatio=4/4\n     actualRows",
+            1,
+        )
+    )
     assert plan["scans"][0]["partitions"] == (1, 10) and plan["scans"][0]["tablets"] == (4, 4)

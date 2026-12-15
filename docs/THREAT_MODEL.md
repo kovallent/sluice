@@ -24,7 +24,7 @@ Stoplog sits between an AI agent and a data warehouse. It protects:
 ### Assumptions
 
 - **Stoplog is the agent's only path to the warehouse.** An agent with other credentials (a warehouse password in its environment, another MCP server, a notebook) bypasses Stoplog entirely. This is the largest residual risk and is up to the deployment.
-- **The agent cannot write to Stoplog's files.** Anyone who can write the policy, the approval store, the budget state file or the audit log can change decisions or the record. Run Stoplog as its own OS user, and do not give the agent a shell as that user. Approval files are created owner-only (`0700` directory, `0600` files).
+- **The agent cannot write to Stoplog's files.** Anyone who can write the policy, the approval store, the budget state file or the audit log can change decisions or the record. Run Stoplog as its own OS user, and do not give the agent a shell as that user. Approval files are created owner-only (`0700` directory, `0600` files). Windows has no POSIX mode bits, so there the store inherits its directory's ACL: keep `approvals.store_dir` under the Stoplog user's profile, or set an ACL that only that user can read.
 - **The warehouse identity is least-privilege.** Adapters refuse admin roles and write grants at startup, and most adapters also run in a read-only session; the AST guard is not the only layer.
 
 ## Threats
@@ -43,9 +43,9 @@ The agent is told by text it has read to run a destructive or expensive statemen
 
 The guard and the warehouse read the same text differently (comments, quotes, control characters, dialect quirks), so the guard approves something the warehouse runs differently.
 
-- **Defense:** each adapter parses with its warehouse's sqlglot dialect. Control characters, lone carriage returns and Unicode line separators are blocked in every dialect. Live lexer probes run about 100 comment, quote and character forms against every self-hosted engine and the three cloud warehouses; whenever a server runs a probe, the guard must have blocked it or the server must return the columns sqlglot saw.
-- **Residual:** sqlglot upgrades can change parsing. `sqlglot` has no upper version bound yet; the bound and a weekly job against the latest release are on the roadmap (Phase 3).
-- **Tests:** `tests/live/test_lexer_agreement.py`, the `control_character` corpus cases.
+- **Defense:** each adapter parses with its warehouse's sqlglot dialect (`tests/test_rewrite_safety.py` checks each adapter's dialect against its engine). SQL runs verbatim unless the row cap must change; a rewrite has its comments dropped and is re-parsed and re-checked by every rule before it runs, and any difference blocks (see `docs/ARCHITECTURE.md`). Control characters, lone carriage returns and Unicode line separators are blocked in every dialect, and so are `U&` Unicode-escape strings and names wherever sqlglot does not decode them. Live lexer probes run about 100 comment, quote and character forms against every self-hosted engine and the three cloud warehouses; whenever a server runs a probe, the guard must have blocked it or the server must return the columns sqlglot saw.
+- **Residual:** sqlglot upgrades can change parsing. `sqlglot` is bounded to the verified major (`>=30.40,<31`), and the weekly `Latest dependencies` workflow runs the whole suite on the newest release; a minor release inside the bound can still change parsing before that run.
+- **Tests:** `tests/live/test_lexer_agreement.py`, `tests/live/test_rewrite_agreement.py`, `tests/test_rewrite_safety.py`, the `control_character` corpus cases.
 
 ### 3. Agent self-approval
 

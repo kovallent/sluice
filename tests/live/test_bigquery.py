@@ -35,8 +35,10 @@ from stoplog.engine import Guard
 from tests.conftest import make_policy
 
 #: Burns slots without reading a table (free: 0 bytes billed), for timeouts.
-SLOW = ("SELECT COUNT(DISTINCT FARM_FINGERPRINT(CONCAT(CAST(a AS STRING), '-', CAST(b AS STRING)))) AS n "
-        "FROM UNNEST(GENERATE_ARRAY(1, 200000)) AS a, UNNEST(GENERATE_ARRAY(1, 50000)) AS b")
+SLOW = (
+    "SELECT COUNT(DISTINCT FARM_FINGERPRINT(CONCAT(CAST(a AS STRING), '-', CAST(b AS STRING)))) AS n "
+    "FROM UNNEST(GENERATE_ARRAY(1, 200000)) AS a, UNNEST(GENERATE_ARRAY(1, 50000)) AS b"
+)
 GIB = 1024**3
 
 
@@ -73,12 +75,15 @@ def test_preflight_accepts_read_only_identity(ro):
     assert not any("can write" in w for w in warnings), warnings
 
 
-@pytest.mark.parametrize("identity, expect", [
-    # Dataset WRITER: found by testing a table's permissions (dataset grants are inherited)
-    # or by reading the dataset's access list.
-    ("rw", r"(table stoplog_test\.\w+|dataset \S+stoplog_test): .*(updateData|WRITER)"),
-    ("proj", r"project \S+: .*bigquery\.(datasets\.create|tables\.create)"),
-])
+@pytest.mark.parametrize(
+    "identity, expect",
+    [
+        # Dataset WRITER: found by testing a table's permissions (dataset grants are inherited)
+        # or by reading the dataset's access list.
+        ("rw", r"(table stoplog_test\.\w+|dataset \S+stoplog_test): .*(updateData|WRITER)"),
+        ("proj", r"project \S+: .*bigquery\.(datasets\.create|tables\.create)"),
+    ],
+)
 def test_preflight_refuses_write_capable_identities(bigquery_engine, identity, expect):
     with pytest.raises(PreflightError) as e:
         bigquery_engine.make(identity).preflight()
@@ -148,8 +153,10 @@ def test_estimate_on_a_clustered_table_is_an_upper_bound(ro, T):
 
 
 def test_estimate_counts_every_referenced_table_minimum(ro, T):
-    e = ro.estimate(f"SELECT COUNT(*) AS n FROM {tbl(T, 'customers')} c JOIN {tbl(T, 'regions')} r ON r.region_id = c.region_id "
-                    f"LEFT JOIN {tbl(T, 'scratch')} s ON s.x = c.customer_id")
+    e = ro.estimate(
+        f"SELECT COUNT(*) AS n FROM {tbl(T, 'customers')} c JOIN {tbl(T, 'regions')} r ON r.region_id = c.region_id "
+        f"LEFT JOIN {tbl(T, 'scratch')} s ON s.x = c.customer_id"
+    )
     assert e.ok and e.details["referenced_tables"] == 3
     assert e.details["billed_bytes_upper"] >= 30 * 1024**2
 
@@ -162,8 +169,14 @@ def test_dry_run_reports_routines(ro, T):
     assert e.details.get("routines") == 1, e.details
 
 
-@pytest.mark.parametrize("sql", ["SELECT FROM WHERE nope", "SELECT * FROM `stoplog_test.no_such_table`",
-                                 "SELECT no_such_column FROM `stoplog_test.orders`"])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT FROM WHERE nope",
+        "SELECT * FROM `stoplog_test.no_such_table`",
+        "SELECT no_such_column FROM `stoplog_test.orders`",
+    ],
+)
 def test_estimate_errors_are_returned_not_raised(ro, sql):
     e = ro.estimate(sql)
     assert not e.ok and e.error and e.source == "bigquery.dry_run"
@@ -182,8 +195,12 @@ def test_estimate_never_executes(bigquery_engine, T):
 
 
 def test_execute_caps_rows_and_labels_reach_the_job(bigquery_engine, ro, T):
-    r = ro.execute(f"SELECT id FROM {tbl(T, 'orders')} WHERE order_date = '2027-01-02' ORDER BY id LIMIT 50",
-                   timeout_seconds=60, max_rows=10, tags={"agent_id": "Live Agent", "session_id": "s-1"})
+    r = ro.execute(
+        f"SELECT id FROM {tbl(T, 'orders')} WHERE order_date = '2027-01-02' ORDER BY id LIMIT 50",
+        timeout_seconds=60,
+        max_rows=10,
+        tags={"agent_id": "Live Agent", "session_id": "s-1"},
+    )
     assert len(r.rows) == 10 and r.truncated and r.columns == ["id"]
     job = bigquery_engine.client("ro").get_job(r.query_id, location=bigquery_engine.location)
     assert job.labels == {"app": "stoplog", "agent_id": "live_agent", "session_id": "s-1"}, job.labels
@@ -193,7 +210,9 @@ def test_execute_caps_rows_and_labels_reach_the_job(bigquery_engine, ro, T):
 
 def test_maximum_bytes_billed_stops_an_over_cap_job(bigquery_engine, ro, T):
     with pytest.raises(AdapterError, match="(?i)bytes billed|bytesBilledLimitExceeded|maximum bytes"):
-        ro.execute(f"SELECT SUM(amount) FROM {tbl(T, 'orders')}", timeout_seconds=60, max_rows=1, max_bytes_billed=10 * 1024**2)
+        ro.execute(
+            f"SELECT SUM(amount) FROM {tbl(T, 'orders')}", timeout_seconds=60, max_rows=1, max_bytes_billed=10 * 1024**2
+        )
 
 
 def test_statement_timeout_stops_the_job_on_the_server(bigquery_engine, ro):
@@ -250,40 +269,63 @@ def test_list_and_describe_tables(ro):
 def test_governed_path_end_to_end(bigquery_engine, tmp_path):
     adapter = bigquery_engine.make("ro")
     adapter.preflight()
-    policy = make_policy(tmp_path, tables={"block": ["users_pii"]}, limits={"max_rows": 5},
-                         cost={"approval_usd": 1.0, "max_usd": 10.0})
+    policy = make_policy(
+        tmp_path, tables={"block": ["users_pii"]}, limits={"max_rows": 5}, cost={"approval_usd": 1.0, "max_usd": 10.0}
+    )
     guard = Guard(policy, adapter)
     P = bigquery_engine.project
-    ok = guard.run("SELECT customer_id, SUM(amount) AS total FROM orders WHERE order_date BETWEEN '2027-02-01' AND '2027-02-07' "
-                   "GROUP BY customer_id ORDER BY customer_id", agent_id="a", session_id="s")
+    ok = guard.run(
+        "SELECT customer_id, SUM(amount) AS total FROM orders WHERE order_date BETWEEN '2027-02-01' AND '2027-02-07' "
+        "GROUP BY customer_id ORDER BY customer_id",
+        agent_id="a",
+        session_id="s",
+    )
     assert ok.status in ("allowed", "rewritten"), ok.reasons
     assert ok.executed and len(ok.result.rows) == 5
     assert ok.estimate and ok.estimate["accuracy"] == "exact" and ok.estimate["source"] == "bigquery.dry_run"
     assert ok.result.actual_bytes is not None and ok.result.actual_bytes <= ok.estimate["details"]["billed_bytes_upper"]
 
     # Three tiny tables bill 10 MB each: the byte backstop must leave room for that.
-    tiny = guard.run("SELECT COUNT(*) AS n FROM customers c JOIN regions r ON r.region_id = c.region_id "
-                     "LEFT JOIN scratch s ON s.x = c.customer_id", agent_id="a", session_id="s")
+    tiny = guard.run(
+        "SELECT COUNT(*) AS n FROM customers c JOIN regions r ON r.region_id = c.region_id "
+        "LEFT JOIN scratch s ON s.x = c.customer_id",
+        agent_id="a",
+        session_id="s",
+    )
     assert tiny.executed, (tiny.status, tiny.reasons)
-    meta = guard.run("SELECT table_name FROM stoplog_test.INFORMATION_SCHEMA.TABLES ORDER BY table_name",
-                     agent_id="a", session_id="s")
+    meta = guard.run(
+        "SELECT table_name FROM stoplog_test.INFORMATION_SCHEMA.TABLES ORDER BY table_name",
+        agent_id="a",
+        session_id="s",
+    )
     assert meta.executed, (meta.status, meta.reasons)
 
-    for sql in ("SELECT ssn FROM users_pii", f"SELECT * FROM `{P}.stoplog_test.users_pii`",
-                "INSERT INTO scratch VALUES (1)", "SELECT 1 AS a; SELECT 2 AS b",
-                "SELECT AI.GENERATE('hello') AS x", "CREATE TEMP FUNCTION f() AS (1); SELECT f() AS x",
-                "EXPORT DATA OPTIONS(uri='gs://stoplog-nope/*.csv', format='CSV') AS SELECT 1 AS x",
-                "SELECT * FROM EXTERNAL_QUERY('us.nope', 'SELECT 1')"):
+    for sql in (
+        "SELECT ssn FROM users_pii",
+        f"SELECT * FROM `{P}.stoplog_test.users_pii`",
+        "INSERT INTO scratch VALUES (1)",
+        "SELECT 1 AS a; SELECT 2 AS b",
+        "SELECT AI.GENERATE('hello') AS x",
+        "CREATE TEMP FUNCTION f() AS (1); SELECT f() AS x",
+        "EXPORT DATA OPTIONS(uri='gs://stoplog-nope/*.csv', format='CSV') AS SELECT 1 AS x",
+        "SELECT * FROM EXTERNAL_QUERY('us.nope', 'SELECT 1')",
+    ):
         blocked = guard.run(sql, agent_id="a", session_id="s")
         assert blocked.status == "blocked" and not blocked.executed, (sql, blocked.status)
 
     held = Guard(make_policy(tmp_path / "hold", cost={"approval_usd": 0.0, "max_usd": 10.0}), adapter).run(
-        "SELECT COUNT(*) AS n FROM orders", agent_id="a", session_id="s")
+        "SELECT COUNT(*) AS n FROM orders", agent_id="a", session_id="s"
+    )
     assert held.status == "held" and not held.executed and held.approval_id
 
-    routed = Guard(make_policy(tmp_path / "route", cost={"approval_usd": 5.0, "max_usd": 10.0},
-                               routing={"heavy_query_usd": 0.0, "warehouse": "capped"}), adapter).run(
-        "SELECT COUNT(*) AS n FROM customers", agent_id="a", session_id="s")
+    routed = Guard(
+        make_policy(
+            tmp_path / "route",
+            cost={"approval_usd": 5.0, "max_usd": 10.0},
+            routing={"heavy_query_usd": 0.0, "warehouse": "capped"},
+        ),
+        adapter,
+    ).run("SELECT COUNT(*) AS n FROM customers", agent_id="a", session_id="s")
     assert routed.status == "blocked" and not routed.executed  # BigQuery cannot route
 
     records = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
@@ -314,7 +356,7 @@ def _accuracy_queries(T: str) -> dict[str, str]:
         "clustered-day-and-customer": f"SELECT SUM(amount) FROM {oc} WHERE order_date = '2027-03-01' AND customer_id = 7",
         "tiny-one-table": f"SELECT COUNT(*) FROM {c}",
         "tiny-three-tables": f"SELECT COUNT(*) FROM {c} c JOIN {tbl(T, 'regions')} r ON r.region_id = c.region_id "
-                             f"LEFT JOIN {tbl(T, 'scratch')} s ON s.x = c.customer_id",
+        f"LEFT JOIN {tbl(T, 'scratch')} s ON s.x = c.customer_id",
         "information-schema": f"SELECT table_name FROM {T}.INFORMATION_SCHEMA.TABLES`",
         "literal-only": "SELECT 1 AS x",
         "public-shakespeare": "SELECT word, SUM(word_count) AS n FROM `bigquery-public-data.samples.shakespeare` GROUP BY 1 ORDER BY 2 DESC LIMIT 10",
@@ -335,35 +377,53 @@ def test_cost_estimate_accuracy(bigquery_engine, ro, T):
     for name, sql in _accuracy_queries(T).items():
         est = ro.estimate(sql)
         assert est.ok, (name, est.error)
-        job = client.query(sql, job_config=bigquery.QueryJobConfig(use_query_cache=False, maximum_bytes_billed=2 * GIB,
-                                                                   labels={"app": "stoplog-tests", "accuracy": name[:63]}))
+        job = client.query(
+            sql,
+            job_config=bigquery.QueryJobConfig(
+                use_query_cache=False,
+                maximum_bytes_billed=2 * GIB,
+                labels={"app": "stoplog-tests", "accuracy": name[:63]},
+            ),
+        )
         job.result()
         processed, billed = int(job.total_bytes_processed or 0), int(job.total_bytes_billed or 0)
-        rows.append({
-            "name": name,
-            "accuracy": est.accuracy,
-            "estimated_bytes": est.bytes,
-            "estimated_billed_upper": est.details.get("billed_bytes_upper"),
-            "referenced_tables": est.details.get("referenced_tables"),
-            "processed_bytes": processed,
-            "billed_bytes": billed,
-            "processed_over_estimate": round(processed / est.bytes, 4) if est.bytes else None,
-            "billed_over_upper": round(billed / est.details["billed_bytes_upper"], 4) if est.details.get("billed_bytes_upper") else None,
-            "estimated_usd": est.usd,
-            "actual_usd": round(billed / 1024**4 * ro.conf.usd_per_tib, 8),
-            "cache_hit": job.cache_hit,
-            "billing_tier": job.billing_tier,
-            "slot_ms": job.slot_millis,
-        })
+        rows.append(
+            {
+                "name": name,
+                "accuracy": est.accuracy,
+                "estimated_bytes": est.bytes,
+                "estimated_billed_upper": est.details.get("billed_bytes_upper"),
+                "referenced_tables": est.details.get("referenced_tables"),
+                "processed_bytes": processed,
+                "billed_bytes": billed,
+                "processed_over_estimate": round(processed / est.bytes, 4) if est.bytes else None,
+                "billed_over_upper": round(billed / est.details["billed_bytes_upper"], 4)
+                if est.details.get("billed_bytes_upper")
+                else None,
+                "estimated_usd": est.usd,
+                "actual_usd": round(billed / 1024**4 * ro.conf.usd_per_tib, 8),
+                "cache_hit": job.cache_hit,
+                "billing_tier": job.billing_tier,
+                "slot_ms": job.slot_millis,
+            }
+        )
     summary = {
         "queries": len(rows),
         "exact_tier": sum(1 for x in rows if x["accuracy"] == "exact"),
-        "exact_tier_bytes_match": sum(1 for x in rows if x["accuracy"] == "exact" and x["processed_bytes"] == x["estimated_bytes"]),
+        "exact_tier_bytes_match": sum(
+            1 for x in rows if x["accuracy"] == "exact" and x["processed_bytes"] == x["estimated_bytes"]
+        ),
         "billed_within_upper": sum(1 for x in rows if x["billed_bytes"] <= x["estimated_billed_upper"]),
         "usd_at_least_actual": sum(1 for x in rows if x["estimated_usd"] >= x["actual_usd"]),
         "max_billed_over_upper": max(x["billed_over_upper"] or 0 for x in rows),
-        "min_processed_over_estimate_clustered": min((x["processed_over_estimate"] for x in rows
-                                                      if x["accuracy"] == "upper_bound" and x["processed_over_estimate"] is not None), default=None),
+        "min_processed_over_estimate_clustered": min(
+            (
+                x["processed_over_estimate"]
+                for x in rows
+                if x["accuracy"] == "upper_bound" and x["processed_over_estimate"] is not None
+            ),
+            default=None,
+        ),
     }
     report = {"summary": summary, "queries": rows}
     out = Path(os.environ.get("STOPLOG_LIVE_REPORT_DIR", ".")) / "bigquery-accuracy.json"
@@ -371,10 +431,14 @@ def test_cost_estimate_accuracy(bigquery_engine, ro, T):
     out.write_text(json.dumps(report, indent=2, default=str))
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-            f.write("### BigQuery estimate accuracy\n\n| query | tier | est MB | processed MB | billed MB | billed upper MB | est $ | actual $ |\n|---|---|---|---|---|---|---|---|\n")
+            f.write(
+                "### BigQuery estimate accuracy\n\n| query | tier | est MB | processed MB | billed MB | billed upper MB | est $ | actual $ |\n|---|---|---|---|---|---|---|---|\n"
+            )
             for x in rows:
-                f.write(f"| {x['name']} | {x['accuracy']} | {x['estimated_bytes'] / 1e6:.2f} | {x['processed_bytes'] / 1e6:.2f} | "
-                        f"{x['billed_bytes'] / 1e6:.2f} | {x['estimated_billed_upper'] / 1e6:.2f} | {x['estimated_usd']:.6f} | {x['actual_usd']:.6f} |\n")
+                f.write(
+                    f"| {x['name']} | {x['accuracy']} | {x['estimated_bytes'] / 1e6:.2f} | {x['processed_bytes'] / 1e6:.2f} | "
+                    f"{x['billed_bytes'] / 1e6:.2f} | {x['estimated_billed_upper'] / 1e6:.2f} | {x['estimated_usd']:.6f} | {x['actual_usd']:.6f} |\n"
+                )
             f.write(f"\n```json\n{json.dumps(summary, indent=2)}\n```\n")
     print(json.dumps(summary, indent=2))
     for x in rows:

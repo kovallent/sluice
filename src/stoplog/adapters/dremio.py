@@ -37,17 +37,23 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ..cost import CostEstimate, bytes_to_usd
 from .base import Adapter, AdapterError, PreflightError, QueryResult, jsonable
 
 _NODE = re.compile(r"^(\d\d-\d\d)(\s+)(\w+)(\(.*?)?\s*:\s*rowType = RecordType\((.*)\): rowcount = ([0-9.Ee+-]+)")
-_WRITE_MARKERS = re.compile(r"iceberg_operation=|\bTableModify\b|\bIcebergManifestWriter\b|\bDeltaLakeWriter\b|\bCopyInto\w*\b")
+_WRITE_MARKERS = re.compile(
+    r"iceberg_operation=|\bTableModify\b|\bIcebergManifestWriter\b|\bDeltaLakeWriter\b|\bCopyInto\w*\b"
+)
 _TYPE_WIDTH = [
-    (re.compile(r"^(TINYINT|BOOLEAN)"), 1), (re.compile(r"^SMALLINT"), 2), (re.compile(r"^(INTEGER|INT|FLOAT|REAL|TIME\b)"), 4),
+    (re.compile(r"^(TINYINT|BOOLEAN)"), 1),
+    (re.compile(r"^SMALLINT"), 2),
+    (re.compile(r"^(INTEGER|INT|FLOAT|REAL|TIME\b)"), 4),
     # Dremio holds DATE as Arrow DateMilli (8 bytes); measured live against sys.jobs_recent.
-    (re.compile(r"^(BIGINT|DOUBLE|TIMESTAMP|DATE)"), 8), (re.compile(r"^DECIMAL"), 16),
+    (re.compile(r"^(BIGINT|DOUBLE|TIMESTAMP|DATE)"), 8),
+    (re.compile(r"^DECIMAL"), 16),
     (re.compile(r"^(VARCHAR|CHAR|VARBINARY|BINARY)"), 32),
 ]
 #: Leaves that read no table data.
@@ -90,14 +96,16 @@ def parse_plan(text: str) -> list[dict]:
     for line in text.splitlines():
         m = _NODE.match(line)
         if m:
-            nodes.append({
-                "id": m.group(1),
-                "op": m.group(3),
-                "args": m.group(4) or "",
-                "rows": float(m.group(6)),
-                "width": _row_width(m.group(5)),
-                "depth": len(m.group(2)),
-            })
+            nodes.append(
+                {
+                    "id": m.group(1),
+                    "op": m.group(3),
+                    "args": m.group(4) or "",
+                    "rows": float(m.group(6)),
+                    "width": _row_width(m.group(5)),
+                    "depth": len(m.group(2)),
+                }
+            )
     return nodes
 
 
@@ -107,7 +115,10 @@ def scans_of(nodes: list[dict]) -> list[dict]:
     for i, n in enumerate(nodes):
         is_leaf = i + 1 >= len(nodes) or nodes[i + 1]["depth"] <= n["depth"]
         if n["op"] == "TableFunction":
-            if "Table Function Type=[DATA_FILE_SCAN]" in n["args"] or "Table Function Type=[EASY_DATA_FILE_SCAN]" in n["args"]:
+            if (
+                "Table Function Type=[DATA_FILE_SCAN]" in n["args"]
+                or "Table Function Type=[EASY_DATA_FILE_SCAN]" in n["args"]
+            ):
                 out.append(n)
             continue
         if n["op"].endswith("Scan") or n["op"].endswith("ScanPrel") or n["op"] in ("JdbcPrel",):
@@ -135,7 +146,7 @@ class DremioAdapter(Adapter):
         self.default_db = ".".join(conf.context or [])
 
     @classmethod
-    def connect(cls, conf) -> "DremioAdapter":
+    def connect(cls, conf) -> DremioAdapter:
         return cls(conf)
 
     # ------------------------------------------------------------------ HTTP
@@ -144,7 +155,9 @@ class DremioAdapter(Adapter):
         headers = {"Content-Type": "application/json", "User-Agent": "stoplog"}
         if auth:
             headers["Authorization"] = auth
-        req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None, headers=headers, method=method)
+        req = urllib.request.Request(
+            url, data=json.dumps(body).encode() if body is not None else None, headers=headers, method=method
+        )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read()
@@ -160,8 +173,12 @@ class DremioAdapter(Adapter):
     def _login(self) -> str:
         with self._lock:
             if self._token is None:
-                r = self._transport("POST", "/apiv2/login", {"userName": self.conf.user, "password": self.conf.password or ""},
-                                    timeout=self.conf.connect_timeout)
+                r = self._transport(
+                    "POST",
+                    "/apiv2/login",
+                    {"userName": self.conf.user, "password": self.conf.password or ""},
+                    timeout=self.conf.connect_timeout,
+                )
                 self._token = "_dremio" + str(r["token"])
                 self._is_admin = bool(r.get("admin"))
             return self._token
@@ -190,7 +207,9 @@ class DremioAdapter(Adapter):
             if state == "COMPLETED":
                 return job_id
             if state in ("FAILED", "CANCELED", "CANCELLED"):
-                raise AdapterError(f"Dremio job {state.lower()}: {str(st.get('errorMessage') or st.get('cancellationReason') or '')[:300]}")
+                raise AdapterError(
+                    f"Dremio job {state.lower()}: {str(st.get('errorMessage') or st.get('cancellationReason') or '')[:300]}"
+                )
             if time.monotonic() >= deadline:
                 try:
                     self._call("POST", f"/api/v3/job/{job_id}/cancel")
@@ -205,7 +224,9 @@ class DremioAdapter(Adapter):
         rows: list[list] = []
         offset = 0
         while len(rows) < limit:
-            page = self._call("GET", f"/api/v3/job/{job_id}/results?offset={offset}&limit={min(500, limit - len(rows))}")
+            page = self._call(
+                "GET", f"/api/v3/job/{job_id}/results?offset={offset}&limit={min(500, limit - len(rows))}"
+            )
             if not cols:
                 cols = [c["name"] for c in page.get("schema", [])]
             batch = page.get("rows", [])
@@ -259,7 +280,9 @@ class DremioAdapter(Adapter):
         cols = re.search(r"columns=\[(.*?)\]", node["args"])
         if not table or not cols:
             raise ValueError(f"cannot size filtered scan {node['id']} (fail-closed)")
-        col_list = ", ".join('"' + c.strip().strip("`").replace('"', '""') + '"' for c in cols.group(1).split(",") if c.strip())
+        col_list = ", ".join(
+            '"' + c.strip().strip("`").replace('"', '""') + '"' for c in cols.group(1).split(",") if c.strip()
+        )
         sql = f"SELECT {col_list or '1'} FROM {table.group(1)}"
         now = time.monotonic()
         hit = self._full_scan_cache.get(sql)
@@ -293,7 +316,9 @@ class DremioAdapter(Adapter):
                     b = int(n["rows"] * n["width"])
                 total += b
                 t = re.search(r"table=\[(.+?)\]", n["args"])
-                scans.append({"node": n["id"], "op": n["op"], "table": t.group(1) if t else None, "rows": n["rows"], "bytes": b})
+                scans.append(
+                    {"node": n["id"], "op": n["op"], "table": t.group(1) if t else None, "rows": n["rows"], "bytes": b}
+                )
         except Exception as e:
             return CostEstimate.failed("dremio.explain", f"{type(e).__name__}: {str(e)[:300]}")
         writes = bool(_WRITE_MARKERS.search(text))
@@ -310,7 +335,9 @@ class DremioAdapter(Adapter):
             },
         )
 
-    def execute(self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None) -> QueryResult:
+    def execute(
+        self, sql, *, timeout_seconds, max_rows, warehouse=None, tags=None, max_bytes_billed=None
+    ) -> QueryResult:
         if warehouse:
             raise AdapterError("Dremio adapter cannot route to another warehouse")
         if self.conf.read_only:

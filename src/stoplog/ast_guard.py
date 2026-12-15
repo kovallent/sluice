@@ -15,13 +15,14 @@ from __future__ import annotations
 import fnmatch
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Iterable
 
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.scope import Scope, traverse_scope
+from sqlglot.tokens import TokenType
 
 # sqlglot logs a warning and falls back to exp.Command for syntax it does not
 # understand. We block Command, so silence the noise rather than the behaviour.
@@ -45,11 +46,11 @@ WRITE_KINDS = {
 }
 
 # Root expression types that are read queries.
-_QUERY_ROOTS: tuple[type[exp.Expression], ...] = (exp.Select, exp.SetOperation, exp.Subquery)
+_QUERY_ROOTS: tuple[type[exp.Query], ...] = (exp.Select, exp.SetOperation, exp.Subquery)
 
 # Node type -> statement kind, for anything that writes, changes state or runs
 # something we cannot inspect. Checked at EVERY depth of the tree.
-_STATEMENT_NODES: list[tuple[type[exp.Expression], str]] = [
+_STATEMENT_NODES: list[tuple[type[exp.Expr], str]] = [
     (exp.Insert, "insert"),
     (exp.Update, "update"),
     (exp.Delete, "delete"),
@@ -63,7 +64,7 @@ _STATEMENT_NODES: list[tuple[type[exp.Expression], str]] = [
     (exp.Copy, "copy"),
     (exp.Into, "select_into"),
 ]
-_OPAQUE_NODES: list[tuple[type[exp.Expression], str]] = [
+_OPAQUE_NODES: list[tuple[type[exp.Expr], str]] = [
     (exp.Command, "command"),
     (exp.Attach, "attach"),
     (exp.Detach, "detach"),
@@ -139,17 +140,34 @@ _UNSAFE_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029\ufe
 #: already blocked as opaque statements or table functions.
 CATALOG_STATISTICS = [
     # Postgres
-    "pg_stats", "pg_stats_ext", "pg_stats_ext_exprs", "pg_statistic", "pg_statistic_ext", "pg_statistic_ext_data",
+    "pg_stats",
+    "pg_stats_ext",
+    "pg_stats_ext_exprs",
+    "pg_statistic",
+    "pg_statistic_ext",
+    "pg_statistic_ext_data",
     # MySQL histograms; MariaDB engine-independent statistics
-    "information_schema.column_statistics", "mysql.column_stats", "mysql.column_stats*",
+    "information_schema.column_statistics",
+    "mysql.column_stats",
+    "mysql.column_stats*",
     # Oracle (ALL_, DBA_, USER_ and CDB_ prefixes): low/high values and histogram endpoints
-    "*_tab_col_statistics", "*_tab_histograms", "*_part_col_statistics", "*_part_histograms",
-    "*_subpart_col_statistics", "*_subpart_histograms", "*_tab_columns", "*_histograms",
-    "*_tab_cols", "*_tab_cols_v$", "*_stat_extensions",
+    "*_tab_col_statistics",
+    "*_tab_histograms",
+    "*_part_col_statistics",
+    "*_part_histograms",
+    "*_subpart_col_statistics",
+    "*_subpart_histograms",
+    "*_tab_columns",
+    "*_histograms",
+    "*_tab_cols",
+    "*_tab_cols_v$",
+    "*_stat_extensions",
     # StarRocks statistics database (named tables: a `_statistics_.*` pattern would also
     # match every unqualified table, whose schema is unknown)
-    "_statistics_.column_statistics", "_statistics_.histogram_statistics",
-    "_statistics_.external_column_statistics", "_statistics_.external_histogram_statistics",
+    "_statistics_.column_statistics",
+    "_statistics_.histogram_statistics",
+    "_statistics_.external_column_statistics",
+    "_statistics_.external_histogram_statistics",
 ]
 
 #: SQL Server table hints that only relax locking. Every other table hint (UPDLOCK,
@@ -188,13 +206,15 @@ class Finding:
 class Analysis:
     sql: str
     dialect: str
-    parsed: exp.Expression | None = None
+    parsed: exp.Expr | None = None
     statement_count: int = 0
     kinds: set[str] = field(default_factory=set)
     tables: list[TableRef] = field(default_factory=list)
     functions: set[str] = field(default_factory=set)
     has_star: bool = False
     findings: list[Finding] = field(default_factory=list)
+    #: The rules this analysis ran with, so a rewrite can be checked against the same ones.
+    rules: GuardRules | None = field(default=None, repr=False, compare=False)
 
     @property
     def is_read_only(self) -> bool:
@@ -249,7 +269,7 @@ def table_matches(ref: TableRef, pattern: str, rules: GuardRules, *, unknown_mat
     """
     pparts = [_norm(p) for p in pattern.split(".")]
     rparts = [_norm(ref.catalog or rules.default_catalog), _norm(ref.db or rules.default_db), _norm(ref.name)]
-    rparts = rparts[-len(pparts):] if len(pparts) <= 3 else rparts
+    rparts = rparts[-len(pparts) :] if len(pparts) <= 3 else rparts
     if len(pparts) > 3:
         return False
     unknown = False
@@ -282,10 +302,17 @@ def _table_ref(t: exp.Table) -> TableRef:
             fname = str(this.this)
         return TableRef(name=_norm(fname), is_function=True)
     name = t.name
-    is_path = isinstance(this, exp.Identifier) and this.quoted and any(c in name for c in "/\\") or (
+    is_path = (
         isinstance(this, exp.Identifier)
         and this.quoted
-        and name.lower().endswith((".csv", ".parquet", ".json", ".jsonl", ".ndjson", ".tsv", ".txt", ".db", ".duckdb"))
+        and any(c in name for c in "/\\")
+        or (
+            isinstance(this, exp.Identifier)
+            and this.quoted
+            and name.lower().endswith(
+                (".csv", ".parquet", ".json", ".jsonl", ".ndjson", ".tsv", ".txt", ".db", ".duckdb")
+            )
+        )
     )
     return TableRef(name=name, db=t.db, catalog=t.catalog, is_path=bool(is_path))
 
@@ -308,7 +335,7 @@ def _qualified_function_name(f: exp.Func) -> str | None:
     return None
 
 
-def _statement_kind(root: exp.Expression) -> str:
+def _statement_kind(root: exp.Expr) -> str:
     if isinstance(root, _QUERY_ROOTS):
         return "select"
     for typ, kind in _STATEMENT_NODES + _OPAQUE_NODES:
@@ -317,14 +344,14 @@ def _statement_kind(root: exp.Expression) -> str:
     return "unknown"
 
 
-def _scopes(root: exp.Expression) -> list[Scope] | None:
+def _scopes(root: exp.Expr) -> list[Scope] | None:
     try:
         return list(traverse_scope(root))
     except Exception:  # sqlglot raises several error types for odd trees
         return None
 
 
-def _is_single_row_subquery(node: exp.Expression) -> bool:
+def _is_single_row_subquery(node: exp.Expr) -> bool:
     """A CROSS JOIN against an un-grouped aggregate subquery returns one row: not cartesian."""
     if not isinstance(node, exp.Subquery):
         return False
@@ -338,7 +365,7 @@ def _join_alias(join: exp.Join) -> str:
     return _norm(join.this.alias_or_name)
 
 
-def _links_join(where: exp.Expression | None, alias: str) -> bool:
+def _links_join(where: exp.Expr | None, alias: str) -> bool:
     """Does WHERE contain `alias.col = other.col` for an explicitly qualified other side?"""
     if where is None:
         return False
@@ -380,7 +407,7 @@ def _check_cartesian(select: exp.Select, analysis: Analysis) -> None:
 _RESTRICTING_COMPARISONS = (exp.EQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Like, exp.ILike)
 
 
-def _refs_column(node: exp.Expression | None, alias: str, column: str) -> bool:
+def _refs_column(node: exp.Expr | None, alias: str, column: str) -> bool:
     """Does `node` reference alias.column in this scope (not inside a nested query)?"""
     if node is None:
         return False
@@ -397,7 +424,7 @@ def _refs_column(node: exp.Expression | None, alias: str, column: str) -> bool:
     return False
 
 
-def _restricts(node: exp.Expression, alias: str, column: str) -> bool:
+def _restricts(node: exp.Expr, alias: str, column: str) -> bool:
     """Is `node` a predicate that, whenever it is true, limits rows by `column`?
 
     A conjunct (``AND``) restricts if any part restricts. A disjunction (``OR``)
@@ -440,7 +467,7 @@ def _restricts(node: exp.Expression, alias: str, column: str) -> bool:
     return False
 
 
-def _constant(node: exp.Expression | None) -> tuple[str, object] | None:
+def _constant(node: exp.Expr | None) -> tuple[str, object] | None:
     """A comparable constant: a number, or a string (dates written as ISO strings, or
     DATE '...' / CAST('...' AS DATE), order correctly as strings)."""
     while isinstance(node, (exp.Paren, exp.Cast)):
@@ -458,7 +485,7 @@ def _constant(node: exp.Expression | None) -> tuple[str, object] | None:
     return None
 
 
-def _interval(node: exp.Expression, alias: str, column: str) -> tuple[str, object, object] | None:
+def _interval(node: exp.Expr, alias: str, column: str) -> tuple[str, object, object] | None:
     """The values of `column` a simple comparison keeps, as (kind, low, high) with None
     for an open end, or None when the branch is not `column <op> constant`."""
     while isinstance(node, exp.Paren):
@@ -486,13 +513,13 @@ def _interval(node: exp.Expression, alias: str, column: str) -> tuple[str, objec
     return None
 
 
-def _is_the_column(node: exp.Expression, alias: str, column: str) -> bool:
+def _is_the_column(node: exp.Expr, alias: str, column: str) -> bool:
     while isinstance(node, (exp.Paren, exp.Cast)):
         node = node.this
     return isinstance(node, exp.Column) and _norm(node.name) == _norm(column) and _norm(node.table) in ("", alias)
 
 
-def _covers_every_value(branches: list[exp.Expression], alias: str, column: str) -> bool:
+def _covers_every_value(branches: list[exp.Expr], alias: str, column: str) -> bool:
     """True when OR-ed comparisons of `column` with constants keep every value (or all
     but single points, as ``x < c OR x > c`` does): a tautology that prunes nothing.
     ``IS NULL`` branches only add the nulls. Branches of any other shape make the
@@ -536,10 +563,37 @@ def _describe_char(c: str) -> str:
     return f"the control character U+{ord(c[0]):04X}"
 
 
+def _unicode_escape(sql: str, dialect: str) -> bool:
+    """A Unicode-escape string or name (``U&'...'``, ``U&"..."``) that sqlglot does not decode.
+
+    Postgres, Trino and Dremio (Calcite) read ``U&"\\0073sn"`` as the name ``ssn``. Outside
+    Postgres, sqlglot reads it as a column ``U`` AND-ed with a column ``\\0073sn``, so the
+    column rules never see ``ssn``. sqlglot's tokenizer splits such text into ``U``, ``&``
+    and a quoted token with nothing between them; a tokenizer error is left to the parser.
+    """
+    if "&" not in sql:
+        return False
+    try:
+        tokens = sqlglot.Dialect.get_or_raise(dialect).tokenize(sql)
+    except Exception:
+        return False
+    for u, amp, quoted in zip(tokens, tokens[1:], tokens[2:]):
+        if (
+            u.token_type == TokenType.VAR
+            and u.text.upper() == "U"
+            and amp.token_type == TokenType.AMP
+            and quoted.token_type in (TokenType.STRING, TokenType.IDENTIFIER)
+            and u.end + 1 == amp.start
+            and amp.end + 1 == quoted.start
+        ):
+            return True
+    return False
+
+
 def analyze(sql: str, dialect: str, rules: GuardRules | None = None) -> Analysis:
     """Parse and inspect `sql`. Never raises for bad SQL: problems become findings."""
     rules = rules or GuardRules()
-    a = Analysis(sql=sql, dialect=dialect)
+    a = Analysis(sql=sql, dialect=dialect, rules=rules)
 
     if not sql or not sql.strip():
         a.block("parse_error", "Empty SQL.")
@@ -559,6 +613,12 @@ def analyze(sql: str, dialect: str, rules: GuardRules | None = None) -> Analysis
             "nested_comment",
             "A block comment opens another comment before it closes. Engines disagree on where such a comment "
             "ends, so the server could run text the guard read as a comment; not allowed.",
+        )
+    if _unicode_escape(sql, dialect):
+        a.block(
+            "unicode_escape",
+            "U&'...' and U&\"...\" Unicode-escape strings and names are not read the same way by the guard and "
+            "the server (an escaped name can spell a blocked column); write the characters themselves.",
         )
     try:
         statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
@@ -584,7 +644,7 @@ def analyze(sql: str, dialect: str, rules: GuardRules | None = None) -> Analysis
     return a
 
 
-def _analyze_statement(root: exp.Expression, a: Analysis, rules: GuardRules) -> None:
+def _analyze_statement(root: exp.Expr, a: Analysis, rules: GuardRules) -> None:
     root_kind = _statement_kind(root)
     a.kinds.add(root_kind)
 
@@ -610,9 +670,14 @@ def _analyze_statement(root: exp.Expression, a: Analysis, rules: GuardRules) -> 
         # SQL Server OPTION (...) query hints (MAXDOP, QUERYTRACEON, USE HINT, ...) change how
         # the server runs the query, beyond what the estimate planned.
         if isinstance(node, exp.Query) and node.args.get("options"):
-            a.block("query_hint", "OPTION (...) query hints are not allowed; they change how the server runs the query.")
+            a.block(
+                "query_hint", "OPTION (...) query hints are not allowed; they change how the server runs the query."
+            )
         if isinstance(node, exp.WithTableHint):
-            names = {_norm(e.name if isinstance(e, (exp.Var, exp.Identifier, exp.Column)) else e.sql()) for e in node.expressions}
+            names = {
+                _norm(e.name if isinstance(e, (exp.Var, exp.Identifier, exp.Column)) else e.sql())
+                for e in node.expressions
+            }
             unsafe = sorted(n for n in names if n not in _SAFE_TABLE_HINTS)
             if unsafe:
                 a.block("table_hint", f"Table hints {', '.join(unsafe)} take locks or force plans; not allowed.")
@@ -726,7 +791,7 @@ def _analyze_statement(root: exp.Expression, a: Analysis, rules: GuardRules) -> 
                 _check_cartesian(sel, a)
 
 
-def _is_cte_reference(t: exp.Table, root: exp.Expression) -> bool:
+def _is_cte_reference(t: exp.Table, root: exp.Expr) -> bool:
     if t.db or t.catalog:
         return False
     names = {_norm(c.alias) for c in root.find_all(exp.CTE)}
@@ -749,7 +814,7 @@ def _blocked_columns_for(ref: TableRef, rules: GuardRules) -> list[str]:
 _EXPANDING_NODES = tuple(getattr(exp, n) for n in ("Columns", "PositionalColumn") if hasattr(exp, n))
 
 
-def _is_star(node: exp.Expression) -> str | None:
+def _is_star(node: exp.Expr) -> str | None:
     """'' for `*`, the qualifier for `t.*`, None for anything else."""
     if isinstance(node, exp.Star):
         return ""
@@ -758,7 +823,7 @@ def _is_star(node: exp.Expression) -> str | None:
     return None
 
 
-def _own_nodes(expr: exp.Expression):
+def _own_nodes(expr: exp.Expr):
     """Every node of a SELECT that belongs to its own scope: nested queries are skipped
     (they are scopes of their own and are checked separately)."""
     stack = list(expr.iter_expressions())
@@ -837,13 +902,19 @@ def _check_columns(scope: Scope, expr: exp.Select, table_sources: dict, a: Analy
                 report(col.name, alias)
         for alias, cols in outer.items():
             if hit(col.name, cols):
-                a.block("column_blocked", f"Column '{col.name}' may resolve to a blocked column of '{alias}' in an enclosing query.")
+                a.block(
+                    "column_blocked",
+                    f"Column '{col.name}' may resolve to a blocked column of '{alias}' in an enclosing query.",
+                )
         # A bare table name or alias is the whole row in Postgres, DuckDB and BigQuery
         # (`SELECT c FROM customers c`, `row_to_json(c)`, `(c).email`).
         if _norm(col.name) in with_blocked:
             expose(f"The whole-row reference '{col.name}'", _norm(col.name), with_blocked[_norm(col.name)])
         if _norm(col.name) in outer:
-            a.block("column_blocked", f"The whole-row reference '{col.name}' would expose blocked columns of an enclosing query.")
+            a.block(
+                "column_blocked",
+                f"The whole-row reference '{col.name}' would expose blocked columns of an enclosing query.",
+            )
 
     if not with_blocked:
         return
@@ -883,7 +954,10 @@ def _check_scope(scope: Scope, a: Analysis, rules: GuardRules) -> None:
     if rules.column_block and table_sources:
         _check_columns(scope, expr, table_sources, a, rules)
 
-    if any(isinstance(p, exp.Star) or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star)) for p in expr.expressions):
+    if any(
+        isinstance(p, exp.Star) or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star))
+        for p in expr.expressions
+    ):
         a.has_star = True
 
     if rules.block_cartesian_joins:
@@ -914,12 +988,98 @@ class Rewrite:
     error: str | None = None
 
 
-def enforce_limit(analysis: Analysis, max_rows: int) -> Rewrite:
+def _limit_bounds_rows(limit: exp.Expr) -> bool:
+    """Whether a LIMIT/FETCH/TOP clause caps the number of rows returned.
+
+    A percentage (`TOP 10 PERCENT`, `FETCH FIRST 10 PERCENT ROWS`, DuckDB `LIMIT 10%`)
+    scales with the table, `WITH TIES` returns every row that ties with the last one
+    (all of them, if the sort key is constant), and ClickHouse `LIMIT n BY col` caps rows
+    per group, not in total. None of them is a row cap, so the query gets an outer LIMIT.
+    """
+    opts = limit.args.get("limit_options")
+    if opts is not None and (opts.args.get("percent") or opts.args.get("with_ties")):
+        return False
+    return not limit.args.get("expressions")  # LIMIT n BY ...
+
+
+def _wrap_with_limit(root: exp.Query, max_rows: int) -> exp.Expr:
+    return exp.select("*").from_(root.copy().subquery("stoplog_limited")).limit(max_rows)
+
+
+def _render(analysis: Analysis, tree: exp.Expr, max_rows: int, notes: list[str]) -> Rewrite:
+    """Generate the rewritten SQL and check it before anything runs it.
+
+    Decision (2026-12-15): Stoplog sends the warehouse the SQL it checked. It runs the
+    agent's text verbatim when no rewrite is needed. When it must rewrite (the LIMIT), it
+    runs the SQL that sqlglot generates, because that is the only way to change the
+    query, and then treats that text as new input: comments are dropped (they are the
+    main place engines and sqlglot read text differently, and sqlglot re-wraps `--`
+    comments as `/* */`), and the generated text must parse back to a query that
+    generates the same text, pass
+    every guard rule again, and already carry the row cap. Any difference blocks, so a
+    sqlglot generator bug cannot turn a checked query into an unchecked one.
+    """
+    dialect = analysis.dialect
+    try:
+        sql = tree.sql(dialect=dialect, comments=False)
+    except Exception as e:  # generator failure: block, never fall back to the original
+        return Rewrite(
+            analysis.sql, False, error=f"Could not generate the LIMIT rewrite ({type(e).__name__}); blocked."
+        )
+    problem = _check_rewrite(sql, dialect, analysis.rules, max_rows)
+    if problem:
+        return Rewrite(
+            analysis.sql,
+            False,
+            error=f"The LIMIT rewrite did not survive re-checking ({problem}); blocked (fail-closed).",
+        )
+    return Rewrite(sql, True, notes)
+
+
+#: Nodes that sqlglot re-spells with a different meaning on the server, found by running
+#: original and rewrite side by side (tests/live/test_rewrite_agreement.py). A rewrite
+#: of a query that contains one is blocked; the same query under the cap runs verbatim.
+#: Trino reads ``0x41`` as the integer 65, but sqlglot reads a hex string and writes
+#: ``X'41'``, which Trino reads as varbinary.
+_REWRITE_HAZARDS: dict[str, tuple[type[exp.Expr], ...]] = {
+    "trino": (exp.HexString,),
+}
+
+
+def _check_rewrite(sql: str, dialect: str, rules: GuardRules | None, max_rows: int) -> str | None:
+    again = analyze(sql, dialect, rules)
+    if again.blocked:
+        return "rule " + ", ".join(sorted({f.rule for f in again.findings if f.severity == "block"}))
+    if again.statement_count != 1 or not again.is_read_only or again.parsed is None:
+        return "not a single read query"
+    if any(node.comments for node in again.parsed.walk()):
+        return "a comment appeared in the generated SQL"
+    hazards = _REWRITE_HAZARDS.get(_norm(dialect))
+    hazard = again.parsed.find(*hazards) if hazards else None
+    if hazard is not None:
+        return f"{hazard.key} literals are re-spelled with another meaning in {dialect}"
+    # The generated text must parse back to a tree that generates the same text. Trees are
+    # not compared directly, because sqlglot parses some forms into a different but
+    # equivalent node (a LIMIT it printed as FETCH FIRST, a $$ string it printed quoted).
+    try:
+        regenerated = again.parsed.sql(dialect=dialect, comments=False)
+    except Exception as e:
+        return f"could not regenerate ({type(e).__name__})"
+    if regenerated != sql:
+        return "parses back to a different query"
+    second = enforce_limit(again, max_rows, _check=False)
+    if second.error or second.changed:
+        return "row cap not in place"
+    return None
+
+
+def enforce_limit(analysis: Analysis, max_rows: int, *, _check: bool = True) -> Rewrite:
     """Inject or clamp the OUTERMOST LIMIT of a read query.
 
     Only the outer query is touched, so CTEs, subqueries and aggregations keep their
     meaning; the result is the same rows, truncated. The original SQL is returned
     verbatim when no change is needed, so sqlglot never regenerates SQL unnecessarily.
+    A rewrite is re-checked before it is returned (see `_render`).
     """
     root = analysis.parsed
     if root is None or not isinstance(root, _QUERY_ROOTS):
@@ -927,18 +1087,28 @@ def enforce_limit(analysis: Analysis, max_rows: int) -> Rewrite:
     if max_rows <= 0:
         return Rewrite(analysis.sql, False)
 
+    def done(tree: exp.Expr, note: str) -> Rewrite:
+        if not _check:
+            return Rewrite(analysis.sql, True, [note])
+        return _render(analysis, tree, max_rows, [note])
+
     target = root
     while isinstance(target, exp.Subquery) and not target.args.get("limit"):
         target = target.this  # (SELECT ...) -> SELECT ...
 
     existing = target.args.get("limit")
     if existing is None:
-        new = target.copy() if target is root else root.copy()
+        new: exp.Expr
         if target is root:
-            new = new.limit(max_rows)
+            new = root.copy().limit(max_rows)
         else:
-            new = exp.select("*").from_(root.copy().subquery("stoplog_limited")).limit(max_rows)
-        return Rewrite(new.sql(dialect=analysis.dialect), True, [f"Added LIMIT {max_rows}."])
+            new = _wrap_with_limit(root, max_rows)
+        return done(new, f"Added LIMIT {max_rows}.")
+
+    if not _limit_bounds_rows(existing):
+        return done(
+            _wrap_with_limit(root, max_rows), f"Added LIMIT {max_rows} around a LIMIT that does not cap total rows."
+        )
 
     if isinstance(existing, exp.Fetch):
         count = existing.args.get("count")
@@ -958,4 +1128,4 @@ def enforce_limit(analysis: Analysis, max_rows: int) -> Rewrite:
         lim.set("count", exp.Literal.number(max_rows))
     else:
         lim.set("expression", exp.Literal.number(max_rows))
-    return Rewrite(new.sql(dialect=analysis.dialect), True, [f"Lowered LIMIT {n} to {max_rows}."])
+    return done(new, f"Lowered LIMIT {n} to {max_rows}.")
