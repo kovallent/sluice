@@ -11,6 +11,12 @@ A fail-closed MCP gateway that puts cost and safety guardrails between AI agents
 
 Stoplog sits between an agent (Claude Code, Claude Desktop, any MCP client) and Snowflake, BigQuery, Databricks, Postgres, ClickHouse, Trino, MySQL, MariaDB, SQL Server, Oracle, StarRocks, Dremio or DuckDB. Before a query runs, it parses the SQL, checks it against one policy file, asks the warehouse what the query will cost, and then allows it, rewrites it, routes it to a capped warehouse, holds it for a human, or blocks it. Every decision goes to a JSON audit log.
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/kovallent/stoplog/main/docs/assets/demo.gif" alt="Terminal demo: an agent query is allowed and priced, SELECT * on a table with a blocked column is blocked, a query estimated at $13.64 is blocked by the $10 cap, and the audit log shows a record for each decision" width="100%">
+</p>
+
+<sub>Recorded with asciinema on the local DuckDB demo (costs simulated). Play the [cast](https://github.com/kovallent/stoplog/blob/main/docs/assets/demo.cast) with `asciinema play docs/assets/demo.cast`, or re-record it with [`scripts/record-demo.sh`](https://github.com/kovallent/stoplog/blob/main/scripts/record-demo.sh).</sub>
+
 ```
 agent ──MCP──▶ Stoplog ──▶ warehouse
                1. parse the SQL (sqlglot), walk the whole tree
@@ -23,6 +29,15 @@ agent ──MCP──▶ Stoplog ──▶ warehouse
 ```
 
 Status: **v0.1, alpha.** Licensed under [Apache 2.0](https://github.com/kovallent/stoplog/blob/main/LICENSE).
+
+## Recent work
+
+- **Tighter Snowflake estimates.** Filtered queries are now estimated about 4x lower (one month of a date-partitioned table: 432 MB to 109 MB), from the partitions `EXPLAIN` assigns plus 1%. On 21 of 21 live accuracy queries the estimate stayed above the bytes the scan actually read. The live accuracy tests on self-hosted engines now fail on any under-estimate wherever the engine reports what it read.
+- **Snowflake warehouse costs.** Adaptive warehouses bill per query at a rate Snowflake does not publish, so Stoplog blocks them while cost rules, budgets or routing are on. Generation 2, resized and routed warehouses are now priced from the warehouse that actually runs the query.
+- **Parser-mismatch defense.** The agent's SQL runs verbatim unless the row cap must change. A rewritten query is treated as new input: it must parse back to itself and pass every rule again, or it is blocked. This closed row-cap gaps with `TOP n PERCENT`, `WITH TIES` and ClickHouse `LIMIT n BY`, a Trino hex-literal mismatch, comment handling and `U&` Unicode-escape names that hid blocked columns.
+- **Fail-closed hardening.** 358 fault-injection tests make each step raise, time out or return malformed data, and check that nothing runs unaudited and no spend is lost. See [`docs/THREAT_MODEL.md`](https://github.com/kovallent/stoplog/blob/main/docs/THREAT_MODEL.md) and [`SECURITY.md`](https://github.com/kovallent/stoplog/blob/main/SECURITY.md).
+- **Release hardening.** Every CI action pinned by SHA, `ruff` and `mypy` in CI, tests on Linux, macOS and Windows, Dependabot, `sqlglot` bounded to one major version with a weekly run on the newest release.
+- **More than 21,000 tests** pass locally with every extra installed; CI runs the suite on every pull request and fails on any skip.
 
 ## Quickstart (30 seconds, no credentials)
 
@@ -101,7 +116,7 @@ Every estimate carries an accuracy tier, shown to the agent, the approver and th
 | Warehouse | Source | Tier | Hard backstop at run time |
 |---|---|---|---|
 | BigQuery | dry-run job `total_bytes_processed`, billed with the 10 MB minimum per referenced table | `exact` for plain tables, `upper_bound` with clustered tables or views, `heuristic` with external tables (on-demand pricing) | `maximum_bytes_billed` set just above the billed upper bound; dry-run statement type must be `SELECT` before any job runs |
-| Snowflake | `EXPLAIN USING JSON` `bytesAssigned`, credits from the warehouse's real size and generation; adaptive warehouses blocked while cost rules are on | `heuristic` (bytes are a planner estimate; prefer USD caps) | `STATEMENT_TIMEOUT_IN_SECONDS`, optional capped routing warehouse |
+| Snowflake | `EXPLAIN USING JSON` `bytesAssigned` + 1% (live scans read at most 0.22% more), credits from the warehouse's real size and generation; adaptive warehouses blocked while cost rules are on | `heuristic` (bytes are a planner estimate; prefer USD caps) | `STATEMENT_TIMEOUT_IN_SECONDS`, optional capped routing warehouse |
 | Databricks | `EXPLAIN COST` `sizeInBytes`, DBUs from throughput | `heuristic` | `STATEMENT_TIMEOUT`, optional capped routing warehouse |
 | Postgres | `EXPLAIN (FORMAT JSON)` total cost × block size (page-equivalents) | `heuristic` | `statement_timeout`, `lock_timeout`, read-only transaction |
 | ClickHouse | `EXPLAIN ESTIMATE` rows after index pruning × stored bytes per row | `heuristic` | `max_execution_time`, `max_rows_to_read` set just above the estimate, `readonly=1` |
@@ -166,9 +181,9 @@ The self-hosted adapters run in CI against real servers started from [`tests/liv
 
 ## Dangerous-SQL benchmark
 
-`stoplog bench` runs 266 cases: agent failures (destructive writes, writes hidden in CTEs, stacked statements, opaque commands, file and stage reads, secret and side-effect functions, generative AI calls inside SQL, dynamic identifiers, PII through CTEs, unions and subqueries, cartesian joins, recursive CTEs, missing partition filters, unparseable SQL, and per-dialect attacks such as MySQL `/*! */` comments, nested comments that Dremio ends early, ClickHouse `SETTINGS` overrides, Trino pass-through queries, Postgres `query_to_xml`, Oracle `DBMS_XMLGEN` and database links, and T-SQL lock hints) and valid complex queries in every dialect that must pass. The corpus is [`src/stoplog/data/dangerous_sql.yaml`](https://github.com/kovallent/stoplog/blob/main/src/stoplog/data/dangerous_sql.yaml), plain YAML that other tools can run too. AST and policy checks take well under a millisecond per query at p50.
+`stoplog bench` runs 271 cases: agent failures (destructive writes, writes hidden in CTEs, stacked statements, opaque commands, file and stage reads, secret and side-effect functions, generative AI calls inside SQL, dynamic identifiers, PII through CTEs, unions and subqueries, cartesian joins, recursive CTEs, missing partition filters, unparseable SQL, and per-dialect attacks such as MySQL `/*! */` comments, nested comments that Dremio ends early, ClickHouse `SETTINGS` overrides, Trino pass-through queries, Postgres `query_to_xml`, Oracle `DBMS_XMLGEN` and database links, and T-SQL lock hints) and valid complex queries in every dialect that must pass. The corpus is [`src/stoplog/data/dangerous_sql.yaml`](https://github.com/kovallent/stoplog/blob/main/src/stoplog/data/dangerous_sql.yaml), plain YAML that other tools can run too. AST and policy checks take well under a millisecond per query at p50.
 
-The test suite adds about 19,000 generated cases on top of the corpus (`tests/adversarial/`): every attack hidden in every position, spelling and dialect, token-level mutations of each corpus case, seeded random queries with a known answer, and a differential run against a read-only DuckDB database. Live tests also send lexer probes to each real engine to check it reads comments and quotes where the guard does. CI counts every passing case toward the 10,000-case launch gate and fails on any skip.
+The test suite adds about 19,000 generated cases on top of the corpus (`tests/adversarial/`): every attack hidden in every position, spelling and dialect, token-level mutations of each corpus case, seeded random queries with a known answer, and a differential run against a read-only DuckDB database. Live tests also send lexer probes to each real engine to check it reads comments and quotes where the guard does. Each rewrite is checked again on its own (`tests/test_rewrite_safety.py`, about 720 cases in all 12 dialects), and live tests run the original and the rewrite on each real server and compare the rows. CI counts every passing case toward the 10,000-case launch gate and fails on any skip.
 
 ## Development
 

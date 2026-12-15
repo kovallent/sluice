@@ -4,6 +4,7 @@ carry it, and every budget reservation settles its own entry."""
 from __future__ import annotations
 
 import json
+import os
 import threading
 
 import pytest
@@ -155,3 +156,44 @@ def test_budget_state_without_reservation_ids_still_counts(policy_factory, tmp_p
     assert b.snapshot(A, "s")["agent_spent_usd"] == pytest.approx(0.8)
     saved = json.loads(state.read_text())["agents"][A]
     assert saved[0] == [1e12, 0.75] and saved[1][2] == res.id
+
+
+def test_sharing_violation_on_replace_is_retried(policy_factory, monkeypatch):
+    # Windows: os.replace raises PermissionError while another thread holds the target open.
+    import stoplog.approvals as approvals_mod
+
+    store = ApprovalStore(policy_factory().approvals)
+    req, sql = _approved(store)
+    real_replace, calls = os.replace, {"n": 0}
+
+    def flaky_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] <= 3:
+            raise PermissionError(13, "The process cannot access the file")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(approvals_mod.os, "replace", flaky_replace)
+    monkeypatch.setattr(approvals_mod, "_SHARING_DELAY_S", 0)
+    assert store.consume(req.id, sql=sql, agent_id=A).status == "used"
+    assert calls["n"] == 4
+    assert json.loads((store.dir / f"{req.id}.json").read_text())["status"] == "used"
+
+
+def test_failed_status_rewrite_after_claim_keeps_single_use(policy_factory, monkeypatch):
+    # The claim succeeded but the JSON rewrite keeps failing: the caller that claimed
+    # gets its approval, and the marker still refuses every later use.
+    import stoplog.approvals as approvals_mod
+
+    store = ApprovalStore(policy_factory().approvals)
+    req, sql = _approved(store)
+
+    def always_locked(src, dst):
+        raise PermissionError(13, "The process cannot access the file")
+
+    monkeypatch.setattr(approvals_mod.os, "replace", always_locked)
+    monkeypatch.setattr(approvals_mod, "_SHARING_DELAY_S", 0)
+    assert store.consume(req.id, sql=sql, agent_id=A).status == "used"
+    assert json.loads((store.dir / f"{req.id}.json").read_text())["status"] == "approved"
+    assert store.get(req.id).status == "used"
+    with pytest.raises(ApprovalError):
+        store.consume(req.id, sql=sql, agent_id=A)

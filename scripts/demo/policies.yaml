@@ -1,0 +1,14 @@
+version: 1
+connection:
+  type: duckdb
+  path: demo.duckdb
+  usd_per_tib: 6.25       # simulated: DuckDB is free
+  scale_factor: 50000     # each local row stands for 50,000 warehouse rows
+tables:
+  required_filters:
+    events: [event_date]  # no full scans of the fact table
+columns:
+  block: [customers.email]
+cost:
+  approval_usd: 1.00      # hold for a person above $1
+  max_usd: 10.00          # block above $10, approval or not
