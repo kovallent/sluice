@@ -11,6 +11,11 @@ Single use holds across threads and processes: consuming an approval first creat
 ``<id>.used`` with ``O_CREAT | O_EXCL``, which exactly one caller can do. A caller that
 loses that race is refused. The marker is never removed, so a crash after the claim
 leaves the approval used (fail closed), never reusable.
+
+On Windows, replacing or reading a file that another thread has open can raise
+``PermissionError`` for a moment, so those steps are retried briefly. The ``.used``
+marker, not the JSON status, decides whether an approval is used, so a JSON rewrite
+that still fails after the claim does not undo or repeat the single use.
 """
 
 from __future__ import annotations
@@ -57,6 +62,23 @@ class ApprovalError(Exception):
     pass
 
 
+# Windows refuses to replace or open a file while another handle has it open without
+# FILE_SHARE_DELETE, which a concurrent reader or writer can cause. The conflict is brief.
+_SHARING_RETRIES = 50
+_SHARING_DELAY_S = 0.01
+
+
+def _retry_sharing(fn):
+    for attempt in range(_SHARING_RETRIES):
+        try:
+            return fn()
+        except PermissionError:
+            if attempt == _SHARING_RETRIES - 1:
+                raise
+            time.sleep(_SHARING_DELAY_S)
+    raise AssertionError("unreachable")
+
+
 class ApprovalStore:
     def __init__(self, rules: ApprovalRules, *, clock=time.time):
         self.rules = rules
@@ -89,13 +111,13 @@ class ApprovalStore:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(json.dumps(req.to_dict(), indent=2))
-        os.replace(tmp, p)
+        _retry_sharing(lambda: os.replace(tmp, p))
 
     def get(self, approval_id: str) -> ApprovalRequest:
         p = self._path(approval_id)
         if not p.exists():
             raise ApprovalError(f"approval {approval_id} not found")
-        req = ApprovalRequest(**json.loads(p.read_text()))
+        req = ApprovalRequest(**json.loads(_retry_sharing(p.read_text)))
         if self._used_marker(approval_id).exists():
             req.status = "used"
         return req
@@ -125,7 +147,7 @@ class ApprovalStore:
         out = []
         for p in sorted(self.dir.glob("*.json")):
             try:
-                r = ApprovalRequest(**json.loads(p.read_text()))
+                r = ApprovalRequest(**json.loads(_retry_sharing(p.read_text)))
             except (ValueError, TypeError):
                 continue
             if p.with_suffix(".used").exists():
@@ -166,7 +188,12 @@ class ApprovalStore:
             if not self._claim(approval_id):
                 raise ApprovalError(f"approval {approval_id} is used")
             req.status = "used"
-            self._write(req)
+            try:
+                self._write(req)
+            except OSError:
+                # The marker already makes the approval used for every reader (get()
+                # checks it first), so a failed status rewrite cannot let it run twice.
+                pass
         return req
 
     def notify(self, req: ApprovalRequest) -> str | None:
