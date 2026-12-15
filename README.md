@@ -37,7 +37,7 @@ pip install "git+https://github.com/kovallent/stoplog"
 stoplog demo
 ```
 
-Needs Python 3.11 or later. This installs the latest `main`; `pip install --pre stoplog` gets the older `0.1.0a1` pre-release from PyPI.
+Needs Python 3.11 or later. This installs the latest `main`. PyPI has only the older `0.1.0a1` pre-release, which a plain `pip install stoplog` also picks up: it supports four warehouses and predates the live-account fixes, so install from GitHub until the next release. The [quickstart](https://github.com/kovallent/stoplog/blob/main/docs/QUICKSTART.md) covers install extras, the policy, `stoplog doctor` and connecting an agent.
 
 The demo builds a local DuckDB database and runs a scripted agent session against it. You will see a normal query get a `LIMIT`, a `DELETE`, a stacked `DROP`, PII read through a CTE, a cartesian join and a file read get blocked, an expensive scan get blocked by the per-query cap, a cheaper one get held for approval, approved, and run, and the next one stopped by the session budget. Cost in the demo is simulated (DuckDB is free); see [`docs/COST_ESTIMATES.md`](https://github.com/kovallent/stoplog/blob/main/docs/COST_ESTIMATES.md).
 
@@ -48,7 +48,7 @@ stoplog init                       # writes policies.yaml with strict defaults
 stoplog doctor --policy policies.yaml
 ```
 
-The starter policy points at the demo DuckDB database. To govern your own warehouse, edit its `connection:` block: the file has a commented example for every engine, and the install extra each one needs is under [Warehouse support](https://github.com/kovallent/stoplog#warehouse-support). `stoplog doctor` checks the policy and refuses an over-privileged identity before any agent connects. To try a query from the shell, `stoplog check "SQL" --policy policies.yaml` shows the decision without running it, and `stoplog run` runs it through the same path.
+The starter policy points at the demo DuckDB database. To govern your own warehouse, follow its [setup guide](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/README.md): each gives the exact `CREATE ROLE` and `GRANT` statements for a read-only identity, the `connection:` block, what Stoplog enforces there and how accurate its estimates are. The install extra each one needs is under [Warehouse support](https://github.com/kovallent/stoplog#warehouse-support). `stoplog doctor` checks the policy and refuses an over-privileged identity before any agent connects. To try a query from the shell, `stoplog check "SQL" --policy policies.yaml` shows the decision without running it, and `stoplog run` runs it through the same path.
 
 Claude Code:
 
@@ -110,18 +110,18 @@ Every estimate carries an accuracy tier, shown to the agent, the approver and th
 
 | Warehouse | Source | Tier | Hard backstop at run time |
 |---|---|---|---|
-| BigQuery | dry-run job `total_bytes_processed`, billed with the 10 MB minimum per referenced table | `exact` for plain tables, `upper_bound` with clustered tables or views, `heuristic` with external tables (on-demand pricing) | `maximum_bytes_billed` set just above the billed upper bound; dry-run statement type must be `SELECT` before any job runs |
-| Snowflake | `EXPLAIN USING JSON` `bytesAssigned` + 1% (live scans read at most 0.22% more), credits from the warehouse's real size and generation; adaptive warehouses blocked while cost rules are on | `heuristic` (bytes are a planner estimate; prefer USD caps) | `STATEMENT_TIMEOUT_IN_SECONDS`, optional capped routing warehouse |
-| Databricks | `EXPLAIN COST` `sizeInBytes`, DBUs from throughput | `heuristic` | `STATEMENT_TIMEOUT`, optional capped routing warehouse |
-| Postgres | `EXPLAIN (FORMAT JSON)` total cost × block size (page-equivalents) | `heuristic` | `statement_timeout`, `lock_timeout`, read-only transaction |
-| ClickHouse | `EXPLAIN ESTIMATE` rows after index pruning × stored bytes per row | `heuristic` | `max_execution_time`, `max_rows_to_read` set just above the estimate, `readonly=1` |
-| Trino | `EXPLAIN (TYPE IO, FORMAT JSON)` estimated input bytes | `heuristic` | `query_max_execution_time`, `query_max_scan_physical_bytes` set just above the estimate, read-only transaction |
-| MySQL, MariaDB | `EXPLAIN FORMAT=JSON` bytes read (MySQL) or rows × row length (MariaDB) | `heuristic` | `max_execution_time` / `max_statement_time`, read-only transaction |
-| SQL Server | `SHOWPLAN_XML` operator I/O cost turned back into 8 KiB pages | `heuristic` | query timeout (server cancels on attention), `LOCK_TIMEOUT`, `QUERY_GOVERNOR_COST_LIMIT` at twice the checked plan cost, plan must be one `SELECT`, rolled back |
-| Oracle | `EXPLAIN PLAN`: full scans from block statistics, other access from `IO_COST` | `heuristic` | `call_timeout` (server stops the call), plan must be a `SELECT`, read-only transaction |
-| StarRocks | `EXPLAIN COSTS` rows × column width per scan | `heuristic` | `query_timeout`, `sql_select_limit`, plan may only have a `RESULT SINK` |
-| Dremio | `EXPLAIN PLAN` rows × column widths per scan, filtered scans at full size | `heuristic` | job cancelled on the server at the timeout, plan must not write |
-| DuckDB | `EXPLAIN (FORMAT JSON)` + table stats | `heuristic` (simulated pricing) | interrupt on timeout |
+| BigQuery | dry-run job `total_bytes_processed`, billed with the 10 MB minimum per referenced table | `exact` for plain tables, `upper_bound` with clustered tables or views, `heuristic` with external tables (on-demand pricing) | `maximum_bytes_billed` set just above the billed upper bound; dry-run statement type must be `SELECT` before any job runs | [bigquery.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/bigquery.md) |
+| Snowflake | `EXPLAIN USING JSON` `bytesAssigned` + 1% (live scans read at most 0.22% more), credits from the warehouse's real size and generation; adaptive warehouses blocked while cost rules are on | `heuristic` (bytes are a planner estimate; prefer USD caps) | `STATEMENT_TIMEOUT_IN_SECONDS`, optional capped routing warehouse | [snowflake.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/snowflake.md) |
+| Databricks | `EXPLAIN COST` `sizeInBytes`, DBUs from throughput | `heuristic` | `STATEMENT_TIMEOUT`, optional capped routing warehouse | [databricks.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/databricks.md) |
+| Postgres | `EXPLAIN (FORMAT JSON)` total cost × block size (page-equivalents) | `heuristic` | `statement_timeout`, `lock_timeout`, read-only transaction | [postgres.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/postgres.md) |
+| ClickHouse | `EXPLAIN ESTIMATE` rows after index pruning × stored bytes per row | `heuristic` | `max_execution_time`, `max_rows_to_read` set just above the estimate, `readonly=1` | [clickhouse.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/clickhouse.md) |
+| Trino | `EXPLAIN (TYPE IO, FORMAT JSON)` estimated input bytes | `heuristic` | `query_max_execution_time`, `query_max_scan_physical_bytes` set just above the estimate, read-only transaction | [trino.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/trino.md) |
+| MySQL, MariaDB | `EXPLAIN FORMAT=JSON` bytes read (MySQL) or rows × row length (MariaDB) | `heuristic` | `max_execution_time` / `max_statement_time`, read-only transaction | [mysql.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/mysql.md) |
+| SQL Server | `SHOWPLAN_XML` operator I/O cost turned back into 8 KiB pages | `heuristic` | query timeout (server cancels on attention), `LOCK_TIMEOUT`, `QUERY_GOVERNOR_COST_LIMIT` at twice the checked plan cost, plan must be one `SELECT`, rolled back | [sqlserver.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/sqlserver.md) |
+| Oracle | `EXPLAIN PLAN`: full scans from block statistics, other access from `IO_COST` | `heuristic` | `call_timeout` (server stops the call), plan must be a `SELECT`, read-only transaction | [oracle.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/oracle.md) |
+| StarRocks | `EXPLAIN COSTS` rows × column width per scan | `heuristic` | `query_timeout`, `sql_select_limit`, plan may only have a `RESULT SINK` | [starrocks.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/starrocks.md) |
+| Dremio | `EXPLAIN PLAN` rows × column widths per scan, filtered scans at full size | `heuristic` | job cancelled on the server at the timeout, plan must not write | [dremio.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/dremio.md) |
+| DuckDB | `EXPLAIN (FORMAT JSON)` + table stats | `heuristic` (simulated pricing) | interrupt on timeout | [duckdb.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/duckdb.md) |
 
 Postgres, ClickHouse, Trino, MySQL, MariaDB, SQL Server, Oracle, StarRocks and Dremio do not bill per query, so their USD figure is a scan-price proxy (`usd_per_tib`) that lets the same cost rules work on every warehouse; byte caps (`cost.approval_bytes`, `cost.max_bytes`) work too. Rates (`credit_usd`, `usd_per_tib`, `dbu_usd`) come from your connection config: set them to your contract. Details in [`docs/COST_ESTIMATES.md`](https://github.com/kovallent/stoplog/blob/main/docs/COST_ESTIMATES.md).
 
@@ -157,20 +157,22 @@ Secrets are never read from YAML: write `password: env:SNOWFLAKE_PASSWORD`.
 
 ## Warehouse support
 
-| Adapter | Install | Tested against |
-|---|---|---|
-| DuckDB | included | real DuckDB in CI |
-| Postgres | `pip install "stoplog[postgres]"` | real Postgres 17 in CI (Docker) |
-| ClickHouse | `pip install "stoplog[clickhouse]"` | real ClickHouse 25.8 in CI (Docker) |
-| Trino | `pip install "stoplog[trino]"` | real Trino 479 with file-based access control in CI (Docker) |
-| MySQL, MariaDB | `pip install "stoplog[mysql]"` | real MySQL 8.4 and MariaDB 11.8 in CI (Docker) |
-| SQL Server | `pip install "stoplog[sqlserver]"` | real SQL Server 2022 (Developer edition) in CI (Docker) |
-| Oracle | `pip install "stoplog[oracle]"` | real Oracle Database Free (23ai/26ai) in CI (Docker) |
-| StarRocks | `pip install "stoplog[starrocks]"` | real StarRocks 3.5 in CI (Docker) |
-| Dremio | included (REST API) | real Dremio OSS 26 in CI (Docker) |
-| Snowflake | `pip install "stoplog[snowflake]"` | real trial account in the `Live Snowflake` workflow, plus mocks |
-| BigQuery | `pip install "stoplog[bigquery]"` | real BigQuery sandbox project in the `Live BigQuery` workflow (keyless, workload identity federation), plus mocks |
-| Databricks | `pip install "stoplog[databricks]"` | real Free Edition workspace in the `Live Databricks` workflow (OAuth service principals), plus mocks |
+| Adapter | Install | Tested against | Setup guide |
+|---|---|---|---|
+| DuckDB | included | real DuckDB in CI | [duckdb.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/duckdb.md) |
+| Postgres | `pip install "stoplog[postgres]"` | real Postgres 17 in CI (Docker) | [postgres.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/postgres.md) |
+| ClickHouse | `pip install "stoplog[clickhouse]"` | real ClickHouse 25.8 in CI (Docker) | [clickhouse.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/clickhouse.md) |
+| Trino | `pip install "stoplog[trino]"` | real Trino 479 with file-based access control in CI (Docker) | [trino.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/trino.md) |
+| MySQL, MariaDB | `pip install "stoplog[mysql]"` | real MySQL 8.4 and MariaDB 11.8 in CI (Docker) | [mysql.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/mysql.md) |
+| SQL Server | `pip install "stoplog[sqlserver]"` | real SQL Server 2022 (Developer edition) in CI (Docker) | [sqlserver.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/sqlserver.md) |
+| Oracle | `pip install "stoplog[oracle]"` | real Oracle Database Free (23ai/26ai) in CI (Docker) | [oracle.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/oracle.md) |
+| StarRocks | `pip install "stoplog[starrocks]"` | real StarRocks 3.5 in CI (Docker) | [starrocks.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/starrocks.md) |
+| Dremio | included (REST API) | real Dremio OSS 26 in CI (Docker) | [dremio.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/dremio.md) |
+| Snowflake | `pip install "stoplog[snowflake]"` | real trial account in the `Live Snowflake` workflow, plus mocks | [snowflake.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/snowflake.md) |
+| BigQuery | `pip install "stoplog[bigquery]"` | real BigQuery sandbox project in the `Live BigQuery` workflow (keyless, workload identity federation), plus mocks | [bigquery.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/bigquery.md) |
+| Databricks | `pip install "stoplog[databricks]"` | real Free Edition workspace in the `Live Databricks` workflow (OAuth service principals), plus mocks | [databricks.md](https://github.com/kovallent/stoplog/blob/main/docs/warehouses/databricks.md) |
+
+The extras on PyPI arrive with the next release. Until then, install one from GitHub: `pip install "stoplog[postgres] @ git+https://github.com/kovallent/stoplog"`.
 
 The self-hosted adapters run in CI against real servers started from [`tests/live/compose.yaml`](https://github.com/kovallent/stoplog/blob/main/tests/live/compose.yaml); managed versions (RDS, Aurora, Supabase, Neon, ClickHouse Cloud, Starburst Galaxy, PlanetScale, Azure SQL, Fabric Warehouse, Synapse dedicated SQL pools, Autonomous Database, CelerData, Dremio Cloud) use the same adapters or dialects but have not been tested. Snowflake, BigQuery and Databricks run against live accounts in their own workflows (`Live Snowflake`, `Live BigQuery`, `Live Databricks`). See [`docs/TESTING.md`](https://github.com/kovallent/stoplog/blob/main/docs/TESTING.md) for what the mocks cover and the live checks still to do.
 
