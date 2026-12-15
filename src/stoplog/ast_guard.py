@@ -195,6 +195,8 @@ class Analysis:
     functions: set[str] = field(default_factory=set)
     has_star: bool = False
     findings: list[Finding] = field(default_factory=list)
+    #: The rules this analysis ran with, so a rewrite can be checked against the same ones.
+    rules: GuardRules | None = field(default=None, repr=False, compare=False)
 
     @property
     def is_read_only(self) -> bool:
@@ -539,7 +541,7 @@ def _describe_char(c: str) -> str:
 def analyze(sql: str, dialect: str, rules: GuardRules | None = None) -> Analysis:
     """Parse and inspect `sql`. Never raises for bad SQL: problems become findings."""
     rules = rules or GuardRules()
-    a = Analysis(sql=sql, dialect=dialect)
+    a = Analysis(sql=sql, dialect=dialect, rules=rules)
 
     if not sql or not sql.strip():
         a.block("parse_error", "Empty SQL.")
@@ -914,12 +916,91 @@ class Rewrite:
     error: str | None = None
 
 
-def enforce_limit(analysis: Analysis, max_rows: int) -> Rewrite:
+def _limit_bounds_rows(limit: exp.Expression) -> bool:
+    """Whether a LIMIT/FETCH/TOP clause caps the number of rows returned.
+
+    A percentage (`TOP 10 PERCENT`, `FETCH FIRST 10 PERCENT ROWS`, DuckDB `LIMIT 10%`)
+    scales with the table, `WITH TIES` returns every row that ties with the last one
+    (all of them, if the sort key is constant), and ClickHouse `LIMIT n BY col` caps rows
+    per group, not in total. None of them is a row cap, so the query gets an outer LIMIT.
+    """
+    opts = limit.args.get("limit_options")
+    if opts is not None and (opts.args.get("percent") or opts.args.get("with_ties")):
+        return False
+    return not limit.args.get("expressions")  # LIMIT n BY ...
+
+
+def _wrap_with_limit(root: exp.Expression, max_rows: int) -> exp.Expression:
+    return exp.select("*").from_(root.copy().subquery("stoplog_limited")).limit(max_rows)
+
+
+def _render(analysis: Analysis, tree: exp.Expression, max_rows: int, notes: list[str]) -> Rewrite:
+    """Generate the rewritten SQL and check it before anything runs it.
+
+    Decision (2026-12-15): Stoplog sends the warehouse the SQL it checked. It runs the
+    agent's text verbatim when no rewrite is needed. When it must rewrite (the LIMIT), it
+    runs the SQL that sqlglot generates, because that is the only way to change the
+    query, and then treats that text as new input: comments are dropped (they are the
+    main place engines and sqlglot read text differently, and sqlglot re-wraps `--`
+    comments as `/* */`), and the generated text must parse back to a query that
+    generates the same text, pass
+    every guard rule again, and already carry the row cap. Any difference blocks, so a
+    sqlglot generator bug cannot turn a checked query into an unchecked one.
+    """
+    dialect = analysis.dialect
+    try:
+        sql = tree.sql(dialect=dialect, comments=False)
+    except Exception as e:  # generator failure: block, never fall back to the original
+        return Rewrite(analysis.sql, False, error=f"Could not generate the LIMIT rewrite ({type(e).__name__}); blocked.")
+    problem = _check_rewrite(sql, dialect, analysis.rules, max_rows)
+    if problem:
+        return Rewrite(analysis.sql, False, error=f"The LIMIT rewrite did not survive re-checking ({problem}); blocked (fail-closed).")
+    return Rewrite(sql, True, notes)
+
+
+#: Nodes that sqlglot re-spells with a different meaning on the server, found by running
+#: original and rewrite side by side (tests/live/test_rewrite_agreement.py). A rewrite
+#: of a query that contains one is blocked; the same query under the cap runs verbatim.
+#: Trino reads ``0x41`` as the integer 65, but sqlglot reads a hex string and writes
+#: ``X'41'``, which Trino reads as varbinary.
+_REWRITE_HAZARDS: dict[str, tuple[type[exp.Expression], ...]] = {
+    "trino": (exp.HexString,),
+}
+
+
+def _check_rewrite(sql: str, dialect: str, rules: GuardRules | None, max_rows: int) -> str | None:
+    again = analyze(sql, dialect, rules)
+    if again.blocked:
+        return "rule " + ", ".join(sorted({f.rule for f in again.findings if f.severity == "block"}))
+    if again.statement_count != 1 or not again.is_read_only or again.parsed is None:
+        return "not a single read query"
+    if any(node.comments for node in again.parsed.walk()):
+        return "a comment appeared in the generated SQL"
+    hazards = _REWRITE_HAZARDS.get(_norm(dialect))
+    if hazards and again.parsed.find(*hazards):
+        return f"{again.parsed.find(*hazards).key} literals are re-spelled with another meaning in {dialect}"
+    # The generated text must parse back to a tree that generates the same text. Trees are
+    # not compared directly, because sqlglot parses some forms into a different but
+    # equivalent node (a LIMIT it printed as FETCH FIRST, a $$ string it printed quoted).
+    try:
+        regenerated = again.parsed.sql(dialect=dialect, comments=False)
+    except Exception as e:
+        return f"could not regenerate ({type(e).__name__})"
+    if regenerated != sql:
+        return "parses back to a different query"
+    second = enforce_limit(again, max_rows, _check=False)
+    if second.error or second.changed:
+        return "row cap not in place"
+    return None
+
+
+def enforce_limit(analysis: Analysis, max_rows: int, *, _check: bool = True) -> Rewrite:
     """Inject or clamp the OUTERMOST LIMIT of a read query.
 
     Only the outer query is touched, so CTEs, subqueries and aggregations keep their
     meaning; the result is the same rows, truncated. The original SQL is returned
     verbatim when no change is needed, so sqlglot never regenerates SQL unnecessarily.
+    A rewrite is re-checked before it is returned (see `_render`).
     """
     root = analysis.parsed
     if root is None or not isinstance(root, _QUERY_ROOTS):
@@ -927,18 +1008,25 @@ def enforce_limit(analysis: Analysis, max_rows: int) -> Rewrite:
     if max_rows <= 0:
         return Rewrite(analysis.sql, False)
 
+    def done(tree: exp.Expression, note: str) -> Rewrite:
+        if not _check:
+            return Rewrite(analysis.sql, True, [note])
+        return _render(analysis, tree, max_rows, [note])
+
     target = root
     while isinstance(target, exp.Subquery) and not target.args.get("limit"):
         target = target.this  # (SELECT ...) -> SELECT ...
 
     existing = target.args.get("limit")
     if existing is None:
-        new = target.copy() if target is root else root.copy()
         if target is root:
-            new = new.limit(max_rows)
+            new = root.copy().limit(max_rows)
         else:
-            new = exp.select("*").from_(root.copy().subquery("stoplog_limited")).limit(max_rows)
-        return Rewrite(new.sql(dialect=analysis.dialect), True, [f"Added LIMIT {max_rows}."])
+            new = _wrap_with_limit(root, max_rows)
+        return done(new, f"Added LIMIT {max_rows}.")
+
+    if not _limit_bounds_rows(existing):
+        return done(_wrap_with_limit(root, max_rows), f"Added LIMIT {max_rows} around a LIMIT that does not cap total rows.")
 
     if isinstance(existing, exp.Fetch):
         count = existing.args.get("count")
@@ -958,4 +1046,4 @@ def enforce_limit(analysis: Analysis, max_rows: int) -> Rewrite:
         lim.set("count", exp.Literal.number(max_rows))
     else:
         lim.set("expression", exp.Literal.number(max_rows))
-    return Rewrite(new.sql(dialect=analysis.dialect), True, [f"Lowered LIMIT {n} to {max_rows}."])
+    return done(new, f"Lowered LIMIT {n} to {max_rows}.")

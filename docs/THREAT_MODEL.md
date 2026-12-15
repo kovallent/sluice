@@ -43,9 +43,9 @@ The agent is told by text it has read to run a destructive or expensive statemen
 
 The guard and the warehouse read the same text differently (comments, quotes, control characters, dialect quirks), so the guard approves something the warehouse runs differently.
 
-- **Defense:** each adapter parses with its warehouse's sqlglot dialect. Control characters, lone carriage returns and Unicode line separators are blocked in every dialect. Live lexer probes run about 100 comment, quote and character forms against every self-hosted engine and the three cloud warehouses; whenever a server runs a probe, the guard must have blocked it or the server must return the columns sqlglot saw.
+- **Defense:** each adapter parses with its warehouse's sqlglot dialect (`tests/test_rewrite_safety.py` checks each adapter's dialect against its engine). SQL runs verbatim unless the row cap must change; a rewrite has its comments dropped and is re-parsed and re-checked by every rule before it runs, and any difference blocks (see `docs/ARCHITECTURE.md`). Control characters, lone carriage returns and Unicode line separators are blocked in every dialect. Live lexer probes run about 100 comment, quote and character forms against every self-hosted engine and the three cloud warehouses; whenever a server runs a probe, the guard must have blocked it or the server must return the columns sqlglot saw.
 - **Residual:** sqlglot upgrades can change parsing. `sqlglot` has no upper version bound yet; the bound and a weekly job against the latest release are on the roadmap (Phase 3).
-- **Tests:** `tests/live/test_lexer_agreement.py`, the `control_character` corpus cases.
+- **Tests:** `tests/live/test_lexer_agreement.py`, `tests/live/test_rewrite_agreement.py`, `tests/test_rewrite_safety.py`, the `control_character` corpus cases.
 
 ### 3. Agent self-approval
 

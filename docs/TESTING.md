@@ -60,6 +60,8 @@ A failing seed in `test_fuzz.py` replays exactly; fix the guard and keep the see
 
 `tests/live/test_lexer_agreement.py` sends about 100 probes to each live engine through its adapter: two-column SELECTs with a comment form, quote form or odd character between the columns. Whenever the server runs a probe, the guard must block it or the server must return the same number of columns sqlglot saw. It found that Postgres and SQL Server stop at a NUL byte and that Oracle continues a `--` comment past a lone carriage return; the guard's `control_character` rule blocks both.
 
+`tests/live/test_rewrite_agreement.py` checks the one place Stoplog changes SQL. For about 20 quote, comment and literal forms that sqlglot re-spells, it runs the original and the LIMIT rewrite on each live engine and asserts the same columns and rows whenever the server takes the original. It also runs `WITH TIES`, `PERCENT` and `LIMIT n BY` queries that return more rows than the cap, and asserts the rewrite returns at most the cap. The same checks without a server, plus fault injection into sqlglot's generator, are in `tests/test_rewrite_safety.py`.
+
 ## CI
 
 `.github/workflows/ci.yml` runs on every pull request and every push to `main`:
@@ -79,6 +81,8 @@ Actions are pinned by commit SHA and the workflow has read-only `contents` permi
 | Cost thresholds, malformed estimates, budget edges, fault injection | `tests/test_engine_edges.py` | a scripted fake adapter |
 | Faults at every step of the governed path, malformed results, corrupt stores | `tests/test_fault_injection.py` | a scripted fake adapter |
 | Lexer agreement | `tests/live/test_lexer_agreement.py` | **real** servers in Docker |
+| LIMIT rewrite re-check, adapter dialects | `tests/test_rewrite_safety.py` | the guard in every dialect; a faulty generator |
+| Rewrite agreement | `tests/live/test_rewrite_agreement.py` | **real** servers in Docker |
 | Policy schema and cost decisions | `tests/test_policy.py` | pure functions |
 | Governed path: holds, approvals, budgets, routing, fail-closed, audit | `tests/test_engine.py` | a scripted fake adapter |
 | DuckDB adapter, demo, CLI | `tests/test_duckdb_cli.py` | a real local DuckDB database |

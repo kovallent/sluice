@@ -5,7 +5,7 @@ MCP client ─▶ mcp_server.py ─┐
 CLI        ─▶ cli.py ────────┼─▶ engine.Guard.run()
                              │     1. ast_guard.analyze()      parse, walk every node and scope
                              │     2. policy.static_decision() block on any finding
-                             │     3. ast_guard.enforce_limit() outer LIMIT only
+                             │     3. ast_guard.enforce_limit() outer LIMIT only; a rewrite is re-checked
                              │     4. approvals.consume()      validate approval_id, if any
                              │     5. adapter.estimate()       EXPLAIN / dry run → CostEstimate
                              │     6. policy.cost_decision()   cap · hold · route · allow
@@ -26,6 +26,16 @@ CLI        ─▶ cli.py ────────┼─▶ engine.Guard.run()
 6. Estimate above the routing threshold routes to the capped warehouse; on an adapter that cannot route, it blocks.
 7. Budgets reserve the estimate; over budget blocks.
 8. Otherwise allow (or rewrite, if the LIMIT changed).
+
+## Which SQL runs: the original or the regenerated
+
+Decided 2026-12-15. Stoplog sends the warehouse SQL it has checked, and changes it only for the row cap.
+
+- **No rewrite needed:** the agent's text runs verbatim, comments included. sqlglot never regenerates it, so the server reads exactly the bytes the guard read, and the lexer probes (`tests/live/test_lexer_agreement.py`) check that both read them the same way.
+- **The LIMIT is added or lowered:** the SQL that sqlglot generates runs, because that is the only way to change the query. That text is new input, so before it is used it must: carry no comments (they are dropped: sqlglot re-wraps `--` comments as `/* */`, and comments are where engines and sqlglot disagree most), parse back to a query that generates the same text, pass every guard rule again, and already carry the cap (a second `enforce_limit` changes nothing). Any failure blocks with rule `limit`; Stoplog never falls back to the original text.
+- **LIMIT forms that do not cap total rows** get an outer `LIMIT` around the whole query: a percentage (`TOP 10 PERCENT`, `FETCH FIRST 10 PERCENT ROWS`, DuckDB `LIMIT 10%`), `WITH TIES`, and ClickHouse `LIMIT n BY`. Before 2026-12-15 these counted as a cap below `max_rows` and ran unchanged; the engine's own row cap still truncated the result.
+- **Why not always the original:** the cap has to be in the SQL so the warehouse stops early. **Why not always regenerated:** each regeneration is a chance for a sqlglot generator bug, and it drops comments the agent may want in query history.
+- `tests/live/test_rewrite_agreement.py` runs quote, comment and literal forms that sqlglot re-spells on each real server, original and rewrite, and asserts both return the same rows, and that the uncapped LIMIT forms return at most the cap after the rewrite.
 
 ## Identity
 
