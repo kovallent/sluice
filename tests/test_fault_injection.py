@@ -496,5 +496,13 @@ def test_approval_files_are_owner_only(policy_factory):
     p = policy_factory()
     g = Guard(p, FakeAdapter(usd=4.0))
     held = g.run(SQL, agent_id=A, session_id=S)
+    record = g.approvals.dir / f"{held.approval_id}.json"
+    assert record.is_file()
+    if os.name == "nt":
+        # Windows has no POSIX mode bits: os.stat reports 0o777 / 0o666 whatever the ACL
+        # says, and access comes from the directory's inherited ACL (docs/THREAT_MODEL.md).
+        # What can be checked is that Stoplog wrote the record and can read it back.
+        assert g.approvals.get(held.approval_id) is not None
+        return
     assert stat.S_IMODE(os.stat(g.approvals.dir).st_mode) == 0o700
-    assert stat.S_IMODE(os.stat(g.approvals.dir / f"{held.approval_id}.json").st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(record).st_mode) == 0o600

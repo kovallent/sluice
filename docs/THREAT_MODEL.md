@@ -24,7 +24,7 @@ Stoplog sits between an AI agent and a data warehouse. It protects:
 ### Assumptions
 
 - **Stoplog is the agent's only path to the warehouse.** An agent with other credentials (a warehouse password in its environment, another MCP server, a notebook) bypasses Stoplog entirely. This is the largest residual risk and is up to the deployment.
-- **The agent cannot write to Stoplog's files.** Anyone who can write the policy, the approval store, the budget state file or the audit log can change decisions or the record. Run Stoplog as its own OS user, and do not give the agent a shell as that user. Approval files are created owner-only (`0700` directory, `0600` files).
+- **The agent cannot write to Stoplog's files.** Anyone who can write the policy, the approval store, the budget state file or the audit log can change decisions or the record. Run Stoplog as its own OS user, and do not give the agent a shell as that user. Approval files are created owner-only (`0700` directory, `0600` files). Windows has no POSIX mode bits, so there the store inherits its directory's ACL: keep `approvals.store_dir` under the Stoplog user's profile, or set an ACL that only that user can read.
 - **The warehouse identity is least-privilege.** Adapters refuse admin roles and write grants at startup, and most adapters also run in a read-only session; the AST guard is not the only layer.
 
 ## Threats
