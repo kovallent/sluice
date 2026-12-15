@@ -280,6 +280,8 @@ def test_adaptive_warehouse_is_blocked_while_cost_rules_are_on(snowflake_engine,
         assert not e.ok, e
         o = Guard(make_policy(tmp_path), ad).run(sql, agent_id="live", session_id="adaptive")
         assert o.status == "blocked" and not o.executed, o.to_dict()
+        if os.environ.get("SNOWFLAKE_ADAPTIVE_REQUIRED") == "1":
+            assert exists, f"{ADAPTIVE_WH} is required (SNOWFLAKE_ADAPTIVE_REQUIRED=1) but not visible to the read-only role"
         if exists:
             assert "ADAPTIVE" in e.error and "ADAPTIVE" in o.reasons[0]["message"], (e.error, o.reasons)
             assert any("ADAPTIVE" in w for w in ad.preflight())
