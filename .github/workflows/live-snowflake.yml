@@ -62,6 +62,8 @@ jobs:
           STOPLOG_LIVE: "1"
           STOPLOG_LIVE_ENGINES: snowflake
           STOPLOG_LIVE_REPORT_DIR: live-report
+          # The owner ran tests/live/snowflake/adaptive.sql on 2026-12-14: a missing adaptive warehouse is a failure here.
+          SNOWFLAKE_ADAPTIVE_REQUIRED: "1"
           SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
           SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
         run: python -m pytest tests/live -rs -v --junitxml=junit.xml
