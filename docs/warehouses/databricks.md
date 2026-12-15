@@ -3,7 +3,7 @@
 Tested against a live Databricks Free Edition workspace (2X-Small serverless SQL warehouse) in the `Live Databricks` workflow (138 of 138 pass), plus mocks. The statements below follow [`tests/live/databricks/setup.sql`](../../tests/live/databricks/setup.sql), which those runs use, without its test decoys. Unity Catalog is assumed.
 
 ```bash
-pip install "stoplog[databricks] @ git+https://github.com/kovallent/stoplog"
+pip install "stoplog[databricks]"
 ```
 
 ## 1. Create a read-only identity

@@ -3,7 +3,7 @@
 Tested against a real Dremio OSS 26 server in CI (Docker, [`tests/live/compose.yaml`](../../tests/live/compose.yaml), `heavy` profile). Dremio Enterprise and Dremio Cloud are untested. The adapter uses Dremio's REST API through the standard library, so the base install is enough:
 
 ```bash
-pip install "git+https://github.com/kovallent/stoplog"
+pip install stoplog
 ```
 
 ## 1. Create an identity

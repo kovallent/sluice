@@ -3,7 +3,7 @@
 Tested against a real SQL Server 2022 (Developer edition) server in CI (Docker, [`tests/live/compose.yaml`](../../tests/live/compose.yaml), `heavy` profile). Azure SQL, Fabric Warehouse and Synapse dedicated SQL pools use the same T-SQL path but are untested.
 
 ```bash
-pip install "stoplog[sqlserver] @ git+https://github.com/kovallent/stoplog"
+pip install "stoplog[sqlserver]"
 ```
 
 The extra installs `mssql-python`, Microsoft's driver, which bundles its ODBC driver.

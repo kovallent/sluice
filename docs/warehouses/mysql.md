@@ -3,7 +3,7 @@
 One adapter for both (it reads the flavor from `VERSION()`). Tested against real MySQL 8.4 and MariaDB 11.8 servers in CI (Docker, [`tests/live/compose.yaml`](../../tests/live/compose.yaml)). Aurora MySQL, RDS and PlanetScale are untested.
 
 ```bash
-pip install "stoplog[mysql] @ git+https://github.com/kovallent/stoplog"
+pip install "stoplog[mysql]"
 ```
 
 ## 1. Create a read-only identity

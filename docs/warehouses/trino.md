@@ -3,7 +3,7 @@
 Tested against a real Trino 479 server with file-based access control in CI (Docker, [`tests/live/compose.yaml`](../../tests/live/compose.yaml)). Starburst Enterprise and Galaxy use the same adapter but are untested.
 
 ```bash
-pip install "stoplog[trino] @ git+https://github.com/kovallent/stoplog"
+pip install "stoplog[trino]"
 ```
 
 ## 1. Create a read-only identity
