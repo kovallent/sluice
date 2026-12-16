@@ -4,6 +4,13 @@ All notable changes to Stoplog are recorded here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Changed
+- StarRocks estimates size each scan at the rows of exactly the tablets the plan lists, counted live on the backends (`information_schema.be_tablets`, replicas at their partition's visible version), instead of the whole table or the largest partitions. Pruned partitions and point lookups are now estimated at the tablets they read: on the live probe table, a point lookup on a partitioned table dropped from 4.8 MB (whole table) to 1.2 MB, and a one-day filter to 0.5 MB on a server whose `SHOW TABLET` counts had not been refreshed (before, it fell back to 4.8 MB).
+
+### Fixed
+- StarRocks estimates could be below what StarRocks read, by up to 58x, on three kinds of scan, found by new live probes: aggregate-key and unique-key tables whose loads were not yet compacted (the plan counts merged rows, the scan reads every version), columns with `UNKNOWN` statistics (planned at 1 byte), and string columns (the 4-byte offset per row was not counted). Columns without statistics are now sized at their declared type, unbounded types without statistics fail the estimate, and aggregate-key and unique-key tables fail the estimate when `be_tablets` cannot be read.
+- The pruned-scan bound no longer uses `SHOW TABLET` and `SHOW PARTITIONS`. Their row counts are refreshed every `tablet_stat_update_interval_second` (300 s by default), so they could trail a load; this is also why CI saw only zeros.
+
 ## [0.1.0a2] - 2026-12-15
 
 Second pre-release. It brings the PyPI package up to date with `main`: twelve warehouse adapters and every extra (`pip install "stoplog[postgres]"` now works), the live-account fixes for Snowflake, BigQuery and Databricks, and about 21,000 tests. It is still an alpha: Stoplog has not launched, and `0.1.0` is kept for the launch.
