@@ -241,6 +241,25 @@ def test_starrocks_ignores_read_only_settings_so_the_plan_check_refuses_writes(s
     assert starrocks_engine.scratch_count() == before
 
 
+def test_starrocks_sizes_scans_from_the_planned_tablets_as_the_read_only_user(starrocks_engine):
+    """The read-only user can read be_tablets and partitions_meta, so pruned scans are
+    sized at the rows of exactly the tablets the plan keeps, counted live, not at the
+    whole table (and the accuracy report checks they still cover what is read)."""
+    adapter = starrocks_engine.make("ro")
+    try:
+        for sql, tablets in [
+            ("SELECT * FROM stoplog_test.orders WHERE id = 4242", 1),
+            ("SELECT * FROM stoplog_test.orders_p WHERE order_date = '2026-03-01'", 4),
+        ]:
+            est = adapter.estimate(sql)
+            assert est.ok, est.error
+            (scan,) = est.details["scans"]
+            assert scan["rows_bound"] == f"{tablets} scanned tablets (be_tablets)", scan
+            assert est.bytes < 200000 * scan["width_bound"] / 2, scan  # well under the whole table
+    finally:
+        adapter.close()
+
+
 def test_starrocks_server_enforces_the_row_cap_and_timeout(starrocks_engine):
     adapter = starrocks_engine.make("ro")
     try:

@@ -277,6 +277,7 @@ def test_starrocks_scan_without_statistics_fails_closed():
     plan = parse_explain_costs(_SR_NOSTATS)
     assert plan["scans"][0]["no_stats"] is True
     a = StarRocksAdapter(SimpleNamespace(catalog=None, database="shop", usd_per_tib=6.25), lambda: None)
+    a._run = _sr_catalog()
     a._explain = lambda sql: plan
     est = a.estimate("SELECT customer_id, sum(amount) FROM orders GROUP BY customer_id")
     assert not est.ok and "no statistics" in est.error and "fail-closed" in est.error
@@ -287,8 +288,9 @@ def test_starrocks_scan_without_statistics_fails_closed():
     assert analyzed["scans"][0]["no_stats"] is False
     a._explain = lambda sql: analyzed
     est = a.estimate("SELECT customer_id, sum(amount) FROM orders GROUP BY customer_id")
-    # Rows x (width + one null-flag byte per column read).
-    assert est.ok and est.bytes == math.ceil(200000 * (2 + 2) * 1.01)
+    # Rows x (declared width + one null-flag byte per column read): INT 4, DECIMAL(10,2) 8,
+    # though the statistics say 1 byte each.
+    assert est.ok and est.bytes == math.ceil(200000 * (4 + 1 + 8 + 1) * 1.01), est
 
     # A filtered scan's cardinality is after its predicates; StarRocks reads the whole
     # table's predicate columns, so the scan is sized at the unfiltered row count.
@@ -303,43 +305,153 @@ def test_starrocks_scan_without_statistics_fails_closed():
 
     a._explain = explain
     est = a.estimate("SELECT customer_id, amount FROM orders WHERE customer_id = 7")
-    assert est.ok and est.bytes == math.ceil(200000 * (2 + 2) * 1.01), est
+    assert est.ok and est.bytes == math.ceil(200000 * (4 + 1 + 8 + 1) * 1.01), est
     assert "SELECT * FROM `shop`.`orders`" in seen
 
 
-def test_starrocks_bounds_pruned_scans_by_largest_tablets_or_partitions():
+def _sr_catalog(model="DUP_KEYS", columns=None, partitions=(), tablets=(), fail=None):
+    """A fake StarRocks _run for the metadata the estimate reads."""
+    cols = columns or [("customer_id", "int"), ("amount", "decimal(10,2)")]
+
+    def run(sql, params=None, **kw):
+        if fail and fail in sql:
+            raise RuntimeError("Access denied")
+        if "tables_config" in sql:
+            return ["TABLE_MODEL"], [(model,)]
+        if sql.startswith("DESC "):
+            return ["Field", "Type"], cols
+        if "partitions_meta" in sql:
+            return ["PARTITION_ID", "VISIBLE_VERSION"], list(partitions)
+        if "be_tablets" in sql:
+            want = set(params or ())
+            return ["TABLET_ID", "PARTITION_ID", "MAX_VERSION", "NUM_ROW"], [t for t in tablets if t[0] in want]
+        raise AssertionError(sql)
+
+    return run
+
+
+_SR_SCAN = """PLAN FRAGMENT 0(F00)
+  RESULT SINK
+  0:OlapScanNode
+     table: orders, rollup: orders
+     Predicates: [1: id, INT, true] = 4242
+     partitionsRatio=1/2, tabletsRatio=2/4
+     tabletList=11,12
+     actualRows=0, avgRowSize=12.0
+     cardinality: 1
+     column statistics: 
+     * id-->[1.0, 200000.0, 0.0, 4.0, 200000.0] ESTIMATE
+     * note-->[-Infinity, Infinity, 0.0, 30.0, 900.0] ESTIMATE
+"""
+
+
+def _sr_adapter(run, scan_plan=_SR_SCAN, full_rows=200000):
     from types import SimpleNamespace
 
     from stoplog.adapters.starrocks import StarRocksAdapter
 
     a = StarRocksAdapter(SimpleNamespace(catalog=None, database="shop", usd_per_tib=6.25), lambda: None)
-    tablets = [("1", 60000), ("2", 50000), ("3", 50000), ("4", 40000)]
-    partitions = [("p1", 150000), ("p2", 50000)]
+    a._run = run
+    full = parse_explain_costs(scan_plan.replace("cardinality: 1\n", f"cardinality: {full_rows}\n"))
+    plan = parse_explain_costs(scan_plan)
+    a._explain = lambda sql: full if sql.startswith("SELECT * FROM `shop`.`orders`") else plan
+    return a
 
-    def run(sql):
-        if sql.startswith("SHOW TABLET"):
-            return ["TabletId", "ReplicaId", "RowCount"], [(t, 1, n) for t, n in tablets] + [
-                (t, 2, n) for t, n in tablets
-            ]
-        return ["PartitionName", "RowCount"], partitions
 
-    a._run = lambda sql, *args, **kw: run(sql)
-    scan = {"tablets": (1, 4), "partitions": (1, 1)}
-    assert a._pruned_rows(["`shop`.`t`"], scan, 200000) == (60000, "largest 1 of 4 tablets")
-    # Partitions pruned: the tablet ratio counts only the surviving partitions' tablets.
-    scan = {"tablets": (4, 4), "partitions": (1, 2)}
-    assert a._pruned_rows(["`shop`.`t`"], scan, 200000) == (150000, "largest 1 of 2 partitions")
-    # Stale counts (backends not reported yet) fall back to the whole table.
-    tablets = [("1", 0), ("2", 0), ("3", 0), ("4", 0)]
-    rows, how = a._pruned_rows(["`shop`.`t`"], {"tablets": (1, 4), "partitions": (1, 1)}, 200000)
-    assert rows == 200000 and how.startswith("table (tablets: 4 listed for 4, 0 rows")
+SR_COLS = [("id", "int"), ("note", "varchar(200)")]
+SR_WIDTH = (4 + 1) + (30 + 4 + 1)  # INT + null flag; VARCHAR average + offset + null flag
 
-    def denied(sql):
-        raise RuntimeError("Access denied")
 
-    a._run = lambda sql, *args, **kw: denied(sql)
-    rows, how = a._pruned_rows(["`shop`.`t`"], {"tablets": (1, 4), "partitions": (1, 2)}, 200000)
-    assert rows == 200000 and "Access denied" in how
+def test_starrocks_sizes_scans_from_the_planned_tablets_live_row_counts():
+    partitions = [(101, 7), (102, 9)]
+    tablets = [  # tablet, partition, replica version, rows (replicas of a tablet can differ)
+        (11, 101, 7, 30000),
+        (11, 101, 7, 31000),
+        (12, 101, 7, 20000),
+        (13, 102, 9, 90000),  # not in the plan's list: pruned
+    ]
+    a = _sr_adapter(_sr_catalog(columns=SR_COLS, partitions=partitions, tablets=tablets))
+    est = a.estimate("SELECT * FROM orders WHERE id = 4242")
+    assert est.ok, est.error
+    scan = est.details["scans"][0]
+    assert scan["tablet_ids"] == [11, 12] and scan["rows_bound"] == "2 scanned tablets (be_tablets)"
+    assert est.bytes == math.ceil((31000 + 20000) * SR_WIDTH * 1.01)
+
+    # A replica behind its partition's visible version does not count; with no other
+    # replica of that tablet, the whole table is used.
+    behind = [(11, 101, 6, 30000), (12, 101, 7, 20000)]
+    est = _sr_adapter(_sr_catalog(columns=SR_COLS, partitions=partitions, tablets=behind)).estimate(
+        "SELECT * FROM orders WHERE id = 4242"
+    )
+    assert est.ok and est.bytes == math.ceil(200000 * SR_WIDTH * 1.01)
+    assert "no up-to-date replica of 1 of 2 tablets" in est.details["scans"][0]["rows_bound"]
+
+    # be_tablets unreadable: whole table for duplicate keys.
+    est = _sr_adapter(_sr_catalog(columns=SR_COLS, partitions=partitions, tablets=tablets, fail="be_tablets")).estimate(
+        "SELECT * FROM orders WHERE id = 4242"
+    )
+    assert est.ok and est.bytes == math.ceil(200000 * SR_WIDTH * 1.01)
+    assert "Access denied" in est.details["scans"][0]["rows_bound"]
+
+    # A tablet list that does not match the ratio is not trusted.
+    est = _sr_adapter(
+        _sr_catalog(columns=SR_COLS, partitions=partitions, tablets=tablets),
+        scan_plan=_SR_SCAN.replace("tabletsRatio=2/4", "tabletsRatio=3/4"),
+    ).estimate("SELECT * FROM orders WHERE id = 4242")
+    assert est.ok and est.bytes == math.ceil(200000 * SR_WIDTH * 1.01)
+
+
+@pytest.mark.parametrize("model", ["AGG_KEYS", "UNIQUE_KEYS", None])
+def test_starrocks_merge_on_read_tables_fail_closed_without_live_tablet_counts(model):
+    # Measured live: before compaction a scan of an aggregate or unique key table reads
+    # every loaded version (measured: up to 4x the planned rows), so the whole-table row count from
+    # the plan is not a bound for them.
+    run = _sr_catalog(model=model or "", columns=SR_COLS, fail="be_tablets")
+    est = _sr_adapter(run).estimate("SELECT * FROM orders WHERE id = 4242")
+    assert not est.ok and "unmerged rows" in est.error and "fail-closed" in est.error
+    # With live counts they are sized like any other table.
+    run = _sr_catalog(
+        model=model or "", columns=SR_COLS, partitions=[(101, 7)], tablets=[(11, 101, 7, 5), (12, 101, 7, 5)]
+    )
+    assert _sr_adapter(run).estimate("SELECT * FROM orders WHERE id = 4242").ok
+
+
+def test_starrocks_column_widths_never_trust_unknown_statistics():
+    from stoplog.adapters.starrocks import _scan_width, _type_width
+
+    assert [_type_width(t) for t in ("int", "bigint", "largeint", "date", "datetime", "boolean")] == [4, 8, 16, 4, 8, 1]
+    assert [_type_width(t) for t in ("decimal(9,2)", "decimal(10,2)", "decimal(30,4)", "decimal(76,2)")] == [
+        4,
+        8,
+        16,
+        32,
+    ]
+    assert _type_width("varchar(100)") == 104 and _type_width("char(10)") == 14
+    assert _type_width("string") is None and _type_width("json") is None and _type_width("array<int>") is None
+
+    def scan(*cols):
+        return {"width": 1.0, "column_stats": [{"name": n, "size": z, "kind": k} for n, z, k in cols]}
+
+    # UNKNOWN statistics are planned at 1 byte: use the declared size instead.
+    assert _scan_width(scan(("v", 1.0, "UNKNOWN")), {"v": "bigint"}) == (9.0, "columns")
+    assert _scan_width(scan(("s", 1.0, "UNKNOWN")), {"s": "varchar(20)"}) == (25.0, "columns")
+    w, why = _scan_width(scan(("s", 1.0, "UNKNOWN")), {"s": "string"})
+    assert w is None and "no declared length" in why
+    w, why = _scan_width(scan(("x", 1.0, "UNKNOWN")), {})
+    assert w is None and "no known type" in why
+    # Known string statistics: average length + a 4-byte offset (measured: CHAR(10) holding
+    # 'abc' read 8 bytes a row, 3 + 4 + 1).
+    assert _scan_width(scan(("ch", 3.0, "ESTIMATE")), {"ch": "char(10)"}) == (8.0, "columns")
+
+
+def test_starrocks_parses_tablet_lists_and_column_statistics():
+    plan = parse_explain_costs(_SR_SCAN)
+    sc = plan["scans"][0]
+    assert sc["tablet_ids"] == [11, 12] and sc["tablets"] == (2, 4)
+    assert sc["column_stats"] == [
+        {"name": "id", "size": 4.0, "kind": "ESTIMATE"},
+        {"name": "note", "size": 30.0, "kind": "ESTIMATE"},
+    ]
 
 
 def test_starrocks_parses_pruning_ratios():

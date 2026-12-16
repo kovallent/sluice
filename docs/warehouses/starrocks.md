@@ -46,10 +46,11 @@ Then run `stoplog doctor --policy policies.yaml`.
 
 ## 4. Cost estimates and accuracy
 
-- **Source:** `EXPLAIN COSTS` lists every scan node with its rows and the width of the columns it reads. The rows are after predicates, but StarRocks reads the predicate columns of every row (a one-day filter read 75x its row estimate), so each scan is sized at the table's **unfiltered** rows × (width + one null-flag byte per column) + 1%.
-- **Measured live** (seven query shapes against StarRocks's `BytesRead`): no whole-table estimate is below what StarRocks read; the closest ratio is 1.01.
-- **Tighter bound on pruned scans: unverified.** When the plan prunes partitions or tablets (`partitionsRatio`, `tabletsRatio`), the rows are bounded by the largest that many partitions or tablets (`SHOW PARTITIONS`, `SHOW TABLET`), since the plan says how many survive but not which. **This bound has not been verified on a real cluster:** the all-in-one CI image reported every partition and tablet row count as 0, so the live suite exercised only the fallback. Counts that add up to less than the table, or a listing the user may not read, fall back to the whole table, so a stale or missing count can only make the estimate larger.
-- Statistics go stale after loads too: the estimate is only as good as the last `ANALYZE`.
+- **Source:** `EXPLAIN COSTS` gives each scan's exact tablet list (`tabletList`) and the statistics of the columns it reads. Each scan is sized at the rows held by exactly those tablets, counted live on the backends (`information_schema.be_tablets`, replicas at their partition's visible version only), × (column width + a 4-byte offset per string column + a null-flag byte per column) + 1%. Pruned partitions and tablets are left out exactly; a point lookup is sized at one tablet. The read-only user above can read `be_tablets` and `partitions_meta` with no extra grant.
+- **Merge-on-read tables:** aggregate-key and unique-key tables are read before their versions are merged (measured: 4x the rows the plan counts until compaction). `be_tablets` counts those rows; when it cannot be read, their estimate fails (fail-closed). Duplicate-key and primary-key tables fall back to the whole table instead.
+- **Columns without statistics** are sized at their declared type (`VARCHAR(n)` at n + 4 bytes); an unbounded type with no statistics (`STRING`, `JSON`, arrays) fails the estimate. Run `ANALYZE TABLE` to size strings at their average length.
+- **Measured live** (16 query shapes against StarRocks's `BytesRead`, 4 runs): no estimate is below what StarRocks read. Closest 1.01 (full scans, strings, aggregate keys); point lookup 14.8x and partitioned one-day filter 4.3x, because StarRocks also skips pages and columns inside the tablets it reads, which the plan does not show.
+- String widths still come from statistics: strings loaded after the last `ANALYZE` that are longer than the average can make a string-heavy scan wider than estimated.
 - **Tier:** `heuristic`. StarRocks does not bill per query, so USD is a scan-price proxy.
 
 Details: [`docs/COST_ESTIMATES.md`](../COST_ESTIMATES.md#starrocks).

@@ -973,6 +973,21 @@ def starrocks_engine() -> Engine:
         f"CREATE TABLE stoplog_test.users_pii (customer_id INT, ssn VARCHAR(9)) DUPLICATE KEY(customer_id) DISTRIBUTED BY HASH(customer_id) BUCKETS 1 {props}",
         "INSERT INTO stoplog_test.users_pii SELECT id, lpad(CAST(id AS VARCHAR), 9, '0') FROM stoplog_test.orders WHERE id <= 100",
         f"CREATE TABLE stoplog_test.scratch (x INT) DUPLICATE KEY(x) DISTRIBUTED BY HASH(x) BUCKETS 1 {props}",
+        # Merge-on-read tables, loaded four times over the same keys: until compaction a
+        # scan reads every version (measured: up to 4x the rows the plan counts).
+        f"CREATE TABLE stoplog_test.orders_agg (id INT, amount BIGINT SUM) AGGREGATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 4 {props}",
+        f"CREATE TABLE stoplog_test.orders_uniq (id INT, amount BIGINT, note VARCHAR(40)) UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 4 {props}",
+        *[
+            stmt
+            for n in range(4)
+            for stmt in (
+                f"INSERT INTO stoplog_test.orders_agg SELECT id, {n} FROM stoplog_test.orders WHERE id <= 50000",
+                f"INSERT INTO stoplog_test.orders_uniq SELECT id, {n}, repeat('n', id % 40) FROM stoplog_test.orders WHERE id <= 50000",
+            )
+        ],
+        # Strings; ANALYZE skips the string columns below, so they stay UNKNOWN.
+        f"CREATE TABLE stoplog_test.notes (id INT, body VARCHAR(120), code CHAR(8), at DATETIME) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 2 {props}",
+        "INSERT INTO stoplog_test.notes SELECT id, repeat('b', 20 + id % 100), 'ab', '2026-01-01 00:00:00' FROM stoplog_test.orders WHERE id <= 40000",
         "DROP USER IF EXISTS stoplog_ro",
         "DROP USER IF EXISTS stoplog_rw",
         "DROP ROLE IF EXISTS stoplog_writer",
@@ -996,15 +1011,18 @@ def starrocks_engine() -> Engine:
         return True
 
     _wait(stats_ready, "starrocks row counts", timeout=180)
+
     # Collect column statistics only now: an ANALYZE run before the row counts arrive
     # records an empty table, and the optimizer then plans aggregates over orders as free.
     # On a freshly started cluster the statistics service takes a while to come up, and
     # ANALYZE fails until it does, so retry until every table has a successful job.
-    tables = ("orders", "orders_p", "customers", "users_pii")
+    tables = ("orders", "orders_p", "customers", "users_pii", "orders_agg", "orders_uniq", "notes")
+    # notes: only id and at, so its string columns keep UNKNOWN statistics (planned at 1 byte).
+    columns = {"notes": " (id, at)"}
 
     def analyzed():
         for t in tables:
-            cur.execute(f"ANALYZE FULL TABLE stoplog_test.{t} WITH SYNC MODE")
+            cur.execute(f"ANALYZE FULL TABLE stoplog_test.{t}{columns.get(t, '')} WITH SYNC MODE")
             cur.fetchall()
         cur.execute("SHOW ANALYZE STATUS")
         latest: dict[str, tuple[int, str]] = {}
@@ -1132,6 +1150,12 @@ def starrocks_engine() -> Engine:
                 for k, v in accuracy_probes("stoplog_test.orders_p").items()
                 if k in ("point-lookup", "one-day", "one-month")
             },
+            "aggregate-key-full-scan": "SELECT * FROM stoplog_test.orders_agg",
+            "aggregate-key-point-lookup": "SELECT * FROM stoplog_test.orders_agg WHERE id = 4242",
+            "unique-key-full-scan": "SELECT * FROM stoplog_test.orders_uniq",
+            "unique-key-one-column": "SELECT max(note) FROM stoplog_test.orders_uniq",
+            "strings-full-scan": "SELECT * FROM stoplog_test.notes",
+            "strings-one-column": "SELECT max(code) FROM stoplog_test.notes",
         },
     )
 
