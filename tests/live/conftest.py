@@ -985,7 +985,7 @@ def starrocks_engine() -> Engine:
                 f"INSERT INTO stoplog_test.orders_uniq SELECT id, {n}, repeat('n', id % 40) FROM stoplog_test.orders WHERE id <= 50000",
             )
         ],
-        # Strings, never analyzed (columns can stay UNKNOWN, which the plan sizes at 1 byte).
+        # Strings; ANALYZE skips the string columns below, so they stay UNKNOWN.
         f"CREATE TABLE stoplog_test.notes (id INT, body VARCHAR(120), code CHAR(8), at DATETIME) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 2 {props}",
         "INSERT INTO stoplog_test.notes SELECT id, repeat('b', 20 + id % 100), 'ab', '2026-01-01 00:00:00' FROM stoplog_test.orders WHERE id <= 40000",
         "DROP USER IF EXISTS stoplog_ro",
@@ -1016,11 +1016,13 @@ def starrocks_engine() -> Engine:
     # records an empty table, and the optimizer then plans aggregates over orders as free.
     # On a freshly started cluster the statistics service takes a while to come up, and
     # ANALYZE fails until it does, so retry until every table has a successful job.
-    tables = ("orders", "orders_p", "customers", "users_pii")
+    tables = ("orders", "orders_p", "customers", "users_pii", "orders_agg", "orders_uniq", "notes")
+    # notes: only id and at, so its string columns keep UNKNOWN statistics (planned at 1 byte).
+    columns = {"notes": " (id, at)"}
 
     def analyzed():
         for t in tables:
-            cur.execute(f"ANALYZE FULL TABLE stoplog_test.{t} WITH SYNC MODE")
+            cur.execute(f"ANALYZE FULL TABLE stoplog_test.{t}{columns.get(t, '')} WITH SYNC MODE")
             cur.fetchall()
         cur.execute("SHOW ANALYZE STATUS")
         latest: dict[str, tuple[int, str]] = {}
